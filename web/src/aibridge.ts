@@ -177,7 +177,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       champ.onclick = () => {
         strategy = EVOLVED_STRATEGY;
         save(STRATEGY_KEY, JSON.stringify(strategy));
-        status.textContent = '유비 보호 진화 챔피언(승률 96.9%, 유비사망 2/64, +414 EXP/+2.03 Lv)을 적용했습니다.';
+        status.textContent = '지형·사정거리·유비보호 챔피언(승률 97.2%, 유비사망 2/72, 최소HP 76%, +411 EXP/+1.99 Lv)을 적용했습니다.';
         write(`전략 변경: ${strategy.summary}`);
         show();
       };
