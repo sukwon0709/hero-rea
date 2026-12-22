@@ -66,8 +66,9 @@ function makeDump(turn: number, turnLimit: number, exp: number, oursCount: numbe
 }
 
 describe('recursive strategy evolver', () => {
-  it('provides 8 diverse scenarios and 8 seeds and avoids intel=94 Lv.99 MP overflow', () => {
-    expect(DEFAULT_BENCHMARKS).toHaveLength(8);
+  it('provides 9 diverse scenarios and 8 seeds and avoids intel=94 Lv.99 MP overflow', () => {
+    expect(DEFAULT_BENCHMARKS).toHaveLength(9);
+    expect(DEFAULT_BENCHMARKS.some((b) => b.id === 'tactic_marsh')).toBe(true);
     expect(DEFAULT_SEEDS).toHaveLength(8);
     const capTrap = DEFAULT_BENCHMARKS.find((b) => b.id === 'cap_trap')!;
     const m = simulateBattle(capTrap, FARMING_STRATEGY, 7);
@@ -76,7 +77,7 @@ describe('recursive strategy evolver', () => {
     expect(m.mpOverflowCount).toBe(0);
   });
 
-  it('sanitizes and executes new farming genes (balanced, safe-follow, bossMargin, allowEarlyFarm, midCombat, leaderRole)', () => {
+  it('sanitizes and executes new farming genes (balanced, safe-follow, bossMargin, allowEarlyFarm, midCombat, leaderRole, terrainSense)', () => {
     const fp = sanitizeFarmingParams({
       spareEnemies: 2,
       finishTurns: 4,
@@ -86,6 +87,7 @@ describe('recursive strategy evolver', () => {
       allowEarlyFarm: true,
       midCombat: 'focus-commander',
       leaderRole: 'safe-rear',
+      terrainSense: 'cautious',
     });
     expect(fp).toEqual({
       spareEnemies: 2,
@@ -96,6 +98,7 @@ describe('recursive strategy evolver', () => {
       allowEarlyFarm: true,
       midCombat: 'focus-commander',
       leaderRole: 'safe-rear',
+      terrainSense: 'cautious',
     });
 
     const s = makeDump(2, 20, 0, 2, 4, 800);
@@ -104,6 +107,33 @@ describe('recursive strategy evolver', () => {
     expect(orders[0]).toMatchObject({ mode: 0, target: 15 });
     expect(decideActions(s, { ...FARMING_STRATEGY, farmingParams: { ...fp, allowEarlyFarm: false } }, orders)).toEqual([]);
     expect(genomeKey(st)).not.toBe(genomeKey(FARMING_STRATEGY));
+  });
+
+  it('avoids rain-boosted 탁류 plains/water in favor of tactic-immune fortress/village tiles', () => {
+    const s = makeDump(2, 24, 0, 2, 3, 800);
+    s.weather = 4; // rain: water/탁류 +25% dmg on plain(0) and river(4)
+    const u = s.bySlot.get(0)!;
+    u.x = 3;
+    u.y = 5;
+    u.cls = 1; // move 4, reach 2
+    // Enemy sorcerer at (8,5) with MP and water tactic (#5) threatening plains/river in front.
+    const foe = s.bySlot.get(15)!;
+    foe.x = 8;
+    foe.y = 5;
+    foe.cls = 15;
+    foe.mp = 40;
+    s.learnTable = new Uint8Array(s.learnTable.length).fill(0xff);
+    s.learnTable[5 * CLASS_COUNT + 15] = 1;
+
+    const terrain = new Uint8Array(s.width * s.height); // all plain (0) — vulnerable to 탁류!
+    terrain[5 * s.width + 5] = 4; // river right in front
+    terrain[4 * s.width + 4] = 13; // immune fortress (+30% DEF) slightly north-east
+
+    const orders = decide(s, terrain, EVOLVED_STRATEGY);
+    const uOrder = orders.find((o) => o.slot === 0)!;
+    expect(uOrder.mode).toBe(4); // MODE_MOVE_ONLY onto safe immune tile (not blindly rushing onto river!)
+    expect(terrain[uOrder.ty * s.width + uOrder.tx]).toBe(13);
+    expect(uOrder.text).toMatch(/탁류|면역/);
   });
 
   it('emergency-protects hurt Liu Bei with actual HP heal (#24) instead of morale heal (#21)', () => {
@@ -151,7 +181,7 @@ describe('recursive strategy evolver', () => {
     expect(recheck.avgFitness).toBe(result.best.avgFitness);
   });
 
-  it('exports EVOLVED_STRATEGY beating FARMING_STRATEGY with drastically fewer Liu Bei deaths', () => {
+  it('exports EVOLVED_STRATEGY beating FARMING_STRATEGY across all 9 scenarios × 8 seeds with high leader HP', () => {
     const base = evaluateStrategy(FARMING_STRATEGY, DEFAULT_BENCHMARKS, DEFAULT_SEEDS);
     const champ = evaluateStrategy(EVOLVED_STRATEGY, DEFAULT_BENCHMARKS, DEFAULT_SEEDS);
     expect(champ.totalOverflows).toBe(0);
@@ -159,6 +189,7 @@ describe('recursive strategy evolver', () => {
     expect(champ.winRate).toBeGreaterThanOrEqual(0.95);
     expect(champ.leaderDeaths).toBeLessThan(base.leaderDeaths);
     expect(champ.leaderDeaths).toBeLessThanOrEqual(2);
+    expect(champ.leaderMinHpRatio).toBeGreaterThanOrEqual(0.74);
     expect(champ.avgLevels).toBeGreaterThan(base.avgLevels);
   });
 

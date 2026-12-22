@@ -23,22 +23,31 @@
 
 import { healUseful } from './engine/battle/combat';
 import { rangeCells, type Field } from './engine/battle/hex';
-import { castableTactics, healKind, maxHp } from './engine/battle/rules';
+import { castableTactics, healKind, maxHp, tacticTerrainOk } from './engine/battle/rules';
 import {
   CLASS_BAND,
   CLASS_COUNT,
+  CLASS_MOVE,
+  CLASS_MOVE_TYPE,
+  CLASS_RANGE,
+  CLASS_SORCERER,
   CLASS_SUPPLY,
   LEARN_TABLE_OFFSET,
+  moveCost,
   NONE,
   PLAYER_SLOTS,
+  RAIN,
   TACTIC_COUNT,
   TACTIC_MP,
   TACTIC_POWER,
   TERRAIN_BARRACKS,
+  TERRAIN_FOREST,
   TERRAIN_FORTRESS,
   TERRAIN_VILLAGE,
+  terrainDefence,
   UNIT_SLOTS,
   UnitFlag,
+  WEATHER_TYPE,
 } from './engine/battle/types';
 import { cstr } from './formats/tables';
 
@@ -110,6 +119,8 @@ export interface BattleState {
   leader: number;
   /** DS:0x4510 tactic learn table (36 * 19 bytes). */
   learnTable: Uint8Array;
+  /** DS:0xe196 + 4 battle weather (0..5, see WEATHER_TYPE). */
+  weather?: number;
 }
 
 /** Direct tactic cast sent in extended AIORDER.BIN (executed by aiblob.asm via 1cb6:b2d6). */
@@ -178,6 +189,7 @@ export function parseState(file: Uint8Array): BattleState | null {
     playerRecords: ds.slice(UNITS, UNITS + PLAYER_SLOTS * UNIT_SIZE),
     leader: ds[0] < PLAYER_SLOTS ? ds[0] : NONE,
     learnTable: ds.slice(LEARN_TABLE_OFFSET, LEARN_TABLE_OFFSET + TACTIC_COUNT * CLASS_COUNT),
+    weather: ds[BATTLE + 4] < WEATHER_TYPE.length ? ds[BATTLE + 4] : 0,
   };
 }
 
@@ -222,6 +234,8 @@ export type MidCombatMode = 'clear-adds' | 'attack-nearest' | 'focus-commander';
 export const MID_COMBAT_MODES: MidCombatMode[] = ['clear-adds', 'attack-nearest', 'focus-commander'];
 export type LeaderRole = 'normal' | 'safe-rear' | 'evasive';
 export const LEADER_ROLES: LeaderRole[] = ['normal', 'safe-rear', 'evasive'];
+export type TerrainSense = 'off' | 'smart' | 'cautious';
+export const TERRAIN_SENSES: TerrainSense[] = ['off', 'smart', 'cautious'];
 
 export interface FarmingParams {
   /** Stop killing enemies when at most this many remain (1..4). */
@@ -240,6 +254,8 @@ export interface FarmingParams {
   midCombat?: MidCombatMode;
   /** How strictly the player leader (유비) avoids danger (game over if leader falls). */
   leaderRole?: LeaderRole;
+  /** Avoid enemy tactic-vulnerable terrain (plains/wasteland/water/forest) and stage outside enemy range. */
+  terrainSense?: TerrainSense;
 }
 
 export const DEFAULT_FARMING_PARAMS: Required<FarmingParams> = {
@@ -251,6 +267,7 @@ export const DEFAULT_FARMING_PARAMS: Required<FarmingParams> = {
   allowEarlyFarm: false,
   midCombat: 'clear-adds',
   leaderRole: 'normal',
+  terrainSense: 'smart',
 };
 
 /**
@@ -351,23 +368,24 @@ export const FARMING_STRATEGY: Strategy = {
   ignored: [],
 };
 
-/** Champion strategy evolved across 8 scenarios × 8 seeds (G732/8192 converged, 5,555 unique genomes, -60k leader death penalty): 96.9% win, 2/64 leader deaths, +414 EXP (+2.03 Lv), 0 MP overflows. */
+/** Champion strategy evolved across 9 scenarios × 8 seeds (G480/8192 converged, 4,296 unique genomes, terrainSense: 'smart'): 97.2% win (70/72), 2/72 leader deaths, 76% leader min HP, +411 EXP (+1.99 Lv), 0 MP overflows. */
 export const EVOLVED_STRATEGY: Strategy = {
-  summary: '진화 챔피언 (유비 보호·8×8): 승률 96.9%, 유비사망 2/64, 평균 +414 EXP (+2.03 Lv) · 긴급HP치유 / 혼란호위 / support-first',
-  focus: 'nearest',
-  chaseRange: 1,
-  retreatAt: 0.05,
-  leaderRetreatAt: 0.35,
+  summary: '진화 챔피언 (지형·사정거리·유비보호 9×8): 승률 97.2%, 유비사망 2/72 (최소HP 76%), +411 EXP (+1.99 Lv)',
+  focus: 'commander',
+  chaseRange: 11,
+  retreatAt: 0.15,
+  leaderRetreatAt: 0.75,
   farming: true,
   farmingParams: {
     spareEnemies: 1,
-    finishTurns: 8,
-    tacticOrder: 'support-first',
+    finishTurns: 4,
+    tacticOrder: 'balanced',
     bandRole: 'hold',
-    bossMargin: 0.15,
+    bossMargin: 0.3,
     allowEarlyFarm: false,
-    midCombat: 'clear-adds',
-    leaderRole: 'normal',
+    midCombat: 'attack-nearest',
+    leaderRole: 'safe-rear',
+    terrainSense: 'smart',
   },
   units: [],
   rules: [],
@@ -429,6 +447,7 @@ export function sanitizeFarmingParams(raw: unknown): FarmingParams {
   if (o.allowEarlyFarm !== undefined) out.allowEarlyFarm = o.allowEarlyFarm === true;
   if (o.midCombat !== undefined) out.midCombat = MID_COMBAT_MODES.includes(o.midCombat as MidCombatMode) ? (o.midCombat as MidCombatMode) : d.midCombat;
   if (o.leaderRole !== undefined) out.leaderRole = LEADER_ROLES.includes(o.leaderRole as LeaderRole) ? (o.leaderRole as LeaderRole) : d.leaderRole;
+  if (o.terrainSense !== undefined) out.terrainSense = TERRAIN_SENSES.includes(o.terrainSense as TerrainSense) ? (o.terrainSense as TerrainSense) : d.terrainSense;
   return out;
 }
 
@@ -539,6 +558,246 @@ function minEnemyDist(s: BattleState, cell: { x: number; y: number }): number {
   let d = Infinity;
   for (const e of s.enemies) d = Math.min(d, dist(e, cell));
   return d;
+}
+
+/** Max Manhattan attack distance matching hex.ts rangeCells for CLASS_RANGE 0..4. */
+function classReach(cls: number): number {
+  const r = CLASS_RANGE[cls] ?? 0;
+  if (r === 0xff) return 0;
+  return [1, 2, 2, 3, 4][r] ?? 1;
+}
+
+interface EnemyThreatInfo {
+  unit: BattleUnit;
+  move: number;
+  atkReach: number;
+  tacReach: number;
+  elems: number[]; // castable attack elements: 0 fire, 1 water(탁류), 2 rock
+}
+
+interface TacticalMap {
+  rain: boolean;
+  threats: EnemyThreatInfo[];
+  defAt(idx: number): number;
+  attackersAt(x: number, y: number): number;
+  elemHazardAt(x: number, y: number, idx: number): number;
+}
+
+function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalMap {
+  const rain = WEATHER_TYPE[s.weather ?? 0] === RAIN;
+  const threats: EnemyThreatInfo[] = s.enemies.map((e) => {
+    const move = CLASS_MOVE[e.cls] ?? 4;
+    const atkReach = classReach(e.cls);
+    const elems: number[] = [];
+    if (e.mp >= 4 && (e.flags & UnitFlag.Confused) === 0) {
+      const avail = castableTactics({ cls: e.cls, level: e.level } as Parameters<typeof castableTactics>[0], e.mp, s.learnTable);
+      if (!rain && avail.some((t) => t >= 0 && t <= 4)) elems.push(0); // Fire (fails in rain)
+      if (avail.some((t) => t >= 5 && t <= 9)) elems.push(1); // Water / 탁류 (+25% in rain)
+      if (avail.some((t) => t >= 10 && t <= 14)) elems.push(2); // Rock
+      // Fallback: if learnTable wasn't populated for an enemy sorcerer with MP, still respect fire/water risk.
+      if (!elems.length && e.cls === CLASS_SORCERER && s.learnTable.every((v) => v === 0xff)) {
+        if (!rain) elems.push(0);
+        elems.push(1);
+      }
+    }
+    return { unit: e, move, atkReach, tacReach: elems.length ? move + 2 : 0, elems };
+  });
+
+  const defAt = (idx: number) => {
+    const d = terrainDefence(terrain[idx]);
+    return d >= 255 ? -1 : d;
+  };
+
+  const attackersAt = (x: number, y: number) => {
+    let n = 0;
+    for (const th of threats) {
+      if (th.atkReach <= 0) continue;
+      if ((th.unit.flags & UnitFlag.Confused) !== 0) continue;
+      const d = Math.abs(th.unit.x - x) + Math.abs(th.unit.y - y);
+      if (d <= th.move + th.atkReach) n++;
+    }
+    return n;
+  };
+
+  const elemHazardAt = (x: number, y: number, idx: number) => {
+    const t = terrain[idx];
+    if (RECOVERY.has(t)) return 0; // Village, fortress, barracks are immune to fire/water/rock.
+    let haz = 0;
+    for (const th of threats) {
+      if (!th.elems.length) continue;
+      const d = Math.abs(th.unit.x - x) + Math.abs(th.unit.y - y);
+      if (d > th.tacReach) continue;
+      let worst = 0;
+      for (const el of th.elems) {
+        if (!tacticTerrainOk(el, t)) continue;
+        const pts = el === 1 ? (rain ? 38 : 24) : el === 0 ? (t === TERRAIN_FOREST ? 30 : 20) : 18;
+        if (pts > worst) worst = pts;
+      }
+      haz += worst;
+    }
+    return Math.min(haz, 60);
+  };
+
+  return { rain, threats, defAt, attackersAt, elemHazardAt };
+}
+
+/** BFS reachable tiles for `u` respecting moveCost, CLASS_MOVE, and occupied cells. */
+function reachableCells(
+  u: BattleUnit,
+  s: BattleState,
+  terrain: Uint8Array,
+  occupied: Set<number>,
+  claimed: Set<number>,
+): { x: number; y: number; idx: number }[] {
+  const mt = CLASS_MOVE_TYPE[u.cls] ?? 0;
+  const maxCost = CLASS_MOVE[u.cls] ?? 4;
+  const startIdx = u.y * s.width + u.x;
+  const best = new Map<number, number>([[startIdx, 0]]);
+  const queue: { x: number; y: number; cost: number }[] = [{ x: u.x, y: u.y, cost: 0 }];
+  const enemyCells = new Set(s.enemies.map((e) => e.y * s.width + e.x));
+  const out: { x: number; y: number; idx: number }[] = [{ x: u.x, y: u.y, idx: startIdx }];
+
+  for (let qi = 0; qi < queue.length; qi++) {
+    const cur = queue[qi];
+    for (const [dx, dy] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) {
+      const nx = cur.x + dx;
+      const ny = cur.y + dy;
+      if (nx < 0 || ny < 0 || nx >= s.width || ny >= s.height) continue;
+      const nIdx = ny * s.width + nx;
+      if (enemyCells.has(nIdx)) continue;
+      const step = moveCost(mt, terrain[nIdx]);
+      if (step >= 255) continue;
+      const nc = cur.cost + step;
+      if (nc > maxCost) continue;
+      const prev = best.get(nIdx);
+      if (prev !== undefined && prev <= nc) continue;
+      best.set(nIdx, nc);
+      queue.push({ x: nx, y: ny, cost: nc });
+      if (!occupied.has(nIdx) && !claimed.has(nIdx)) out.push({ x: nx, y: ny, idx: nIdx });
+    }
+  }
+  return out;
+}
+
+/**
+ * Picks a terrain- and range-aware order for `u`:
+ * - If already in attack range on high-DEF / tactic-immune ground, WAIT (fight from cover, don't walk off).
+ * - If not yet in attack range and advancing blindly walks onto tactic-vulnerable ground or eats a free hit,
+ *   stage on the best safe/high-DEF tile (preferring outside enemy range so we strike first next turn).
+ */
+function tacticalAdvanceOrder(
+  u: BattleUnit,
+  s: BattleState,
+  terrain: Uint8Array,
+  tmap: TacticalMap,
+  occupied: Set<number>,
+  claimed: Set<number>,
+  sense: TerrainSense,
+): Order | null {
+  if (sense === 'off' || !s.enemies.length) return null;
+  const myReach = classReach(u.cls);
+  const myMove = CLASS_MOVE[u.cls] ?? 4;
+  const curIdx = u.y * s.width + u.x;
+  const curEnemyDist = minEnemyDist(s, u);
+  const curDef = tmap.defAt(curIdx);
+  const curHaz = tmap.elemHazardAt(u.x, u.y, curIdx);
+  const curAtk = tmap.attackersAt(u.x, u.y);
+
+  // Already in attack range: stay on a tactic-immune recovery tile (village/fortress/barracks); otherwise attack normally!
+  if (myReach > 0 && curEnemyDist <= myReach) {
+    if (RECOVERY.has(terrain[curIdx]) && curHaz === 0) {
+      return { slot: u.slot, mode: MODE_WAIT, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 면역 회복 지형(방어+${curDef}%) 사수` };
+    }
+    return null;
+  }
+
+  // Only perform tactical staging while advancing in the first half of the battle so we never time out.
+  const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+  if (remaining <= 6) return null;
+
+  const closest = s.enemies.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
+  const closestThreat = tmap.threats.find((th) => th.unit.slot === closest.slot);
+  const enemyMaxThreat = closestThreat ? closestThreat.move + Math.max(closestThreat.atkReach, closestThreat.elems.length ? 2 : 0) : 5;
+  const cautious = sense === 'cautious';
+
+  // Far away with zero hazard -> advance normally without wasting turns.
+  if (curEnemyDist > enemyMaxThreat + myMove && curHaz === 0) return null;
+
+  // Support/casters (band, supply, sorcerer): prioritize immune recovery / safe rear cover without eating hits.
+  const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+  if (!isSupport && curAtk === 0 && curHaz === 0 && curEnemyDist > enemyMaxThreat + 1) return null;
+
+  const cells = reachableCells(u, s, terrain, occupied, claimed);
+  const progressW = cautious ? 5.0 : 6.5;
+  const defW = cautious ? 1.0 : 0.8;
+  const hazW = cautious ? 1.3 : 1.0;
+  const threatW = cautious ? 10 : 6;
+
+  let bestCell: { x: number; y: number; idx: number } | null = null;
+  let bestScore = -Infinity;
+  let bestInfo = { def: 0, haz: 0, atk: 0, canHit: false, forward: false };
+
+  for (const c of cells) {
+    if (c.idx === curIdx) continue;
+    const t = terrain[c.idx];
+    const def = Math.max(0, tmap.defAt(c.idx));
+    const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
+    const atk = tmap.attackersAt(c.x, c.y);
+    const ed = minEnemyDist(s, c);
+    const canHit = myReach > 0 && ed <= myReach;
+    const forward = dist(c, closest) < curEnemyDist;
+    // Must either advance closer to the enemy OR escape a tactic-hazard tile onto immune/high-DEF ground.
+    if (!forward && !(curHaz > 0 && haz < curHaz && (RECOVERY.has(t) || def >= 10))) continue;
+
+    const progress = (curEnemyDist - dist(c, closest)) * progressW;
+    const rec = RECOVERY.has(t) ? 14 : 0;
+    const baitBonus = atk === 0 && ed <= enemyMaxThreat + 2 ? (cautious ? 16 : 10) : 0;
+    const freeHitPen = atk >= 1 && !canHit ? (cautious ? 16 : 10) : 0;
+    const hitBonus = canHit && haz === 0 ? 14 : canHit ? 6 : 0;
+    const score = progress + def * defW + rec + baitBonus + hitBonus - haz * hazW - atk * threatW - freeHitPen;
+    if (score > bestScore) {
+      bestScore = score;
+      bestCell = c;
+      bestInfo = { def, haz, atk, canHit, forward };
+    }
+  }
+
+  // Never issue MODE_MOVE_ONLY onto a tile where we could have attacked!
+  if (!bestCell || bestInfo.canHit) return null;
+
+  // One-turn bait: only hold OUTSIDE enemy range on odd turns when already right at the edge (prevents infinite mutual camping).
+  if (curAtk === 0 && curHaz === 0 && bestInfo.atk > 0 && s.turn % 2 === 0 && curEnemyDist <= enemyMaxThreat + 1 && !isSupport) {
+    return {
+      slot: u.slot,
+      mode: MODE_WAIT,
+      target: NONE,
+      tx: u.x,
+      ty: u.y,
+      text: `${u.name}: 적 사정거리 밖(${curEnemyDist}칸) 유인 대기`,
+    };
+  }
+
+  // Only step with MODE_MOVE_ONLY when it is genuinely SAFE (outside enemy strike range AND zero tactic hazard),
+  // OR when escaping an active high-hazard tile onto a tactic-immune recovery tile.
+  const safeStaging = bestInfo.atk === 0 && bestInfo.haz === 0 && bestInfo.forward;
+  const escapeHazard = curHaz >= 20 && bestInfo.haz === 0 && RECOVERY.has(terrain[bestCell.idx]);
+  if (safeStaging || escapeHazard) {
+    claimed.add(bestCell.idx);
+    const tag = escapeHazard
+      ? '탁류·화계 회피(면역 지형)'
+      : RECOVERY.has(terrain[bestCell.idx])
+        ? '면역 지형·사정거리 밖 선점'
+        : `사정거리 밖 대기(방어+${bestInfo.def}%)`;
+    return {
+      slot: u.slot,
+      mode: MODE_MOVE_ONLY,
+      target: NONE,
+      tx: bestCell.x,
+      ty: bestCell.y,
+      text: `${u.name}: ${tag} (${bestCell.x},${bestCell.y})`,
+    };
+  }
+  return null;
 }
 
 function safeLeaderRetreat(
@@ -671,6 +930,8 @@ function decideFarming(
     return;
   }
 
+  const tmap = terrain && params.terrainSense !== 'off' ? buildTacticalMap(s, terrain) : null;
+
   // Only <= spareEnemies enemies left: spare them, form a battery around the 군악대 (class 12), and avoid accidental clears.
   if (s.enemies.length <= params.spareEnemies) {
     const band = [...s.bySlot.values()].find((u) => u.slot < PLAYER_SLOTS && u.cls === CLASS_BAND);
@@ -716,7 +977,16 @@ function decideFarming(
           return !occupied.has(idx) && !claimed.has(idx);
         });
         if (open.length) {
-          const best = open.reduce((a, c) => (dist(u, c) < dist(u, a) ? c : a));
+          const scoreAdj = (c: { x: number; y: number }) => {
+            const idx = c.y * s.width + c.x;
+            const dPen = dist(u, c) * 2;
+            if (!tmap) return -dPen;
+            const def = Math.max(0, tmap.defAt(idx));
+            const haz = tmap.elemHazardAt(c.x, c.y, idx);
+            const atk = tmap.attackersAt(c.x, c.y);
+            return def * 0.5 - haz - atk * 10 - dPen;
+          };
+          const best = open.reduce((a, c) => (scoreAdj(c) > scoreAdj(a) ? c : a));
           claimed.add(best.y * s.width + best.x);
           orders.push({ slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: best.x, ty: best.y, text: `${u.name}: 군악대 곁 (${best.x},${best.y}) 집결` });
           continue;
@@ -727,7 +997,7 @@ function decideFarming(
     return;
   }
 
-  // Mid-battle: follow the evolved midCombat mode (clear-adds, attack-nearest, or focus-commander).
+  // Mid-battle: follow terrain- & range-aware staging when advancing, and evolved midCombat mode when engaging.
   const pool = s.enemies.filter((e) => e.slot !== ENEMY_COMMANDER);
   const cx = fighters.reduce((a, u) => a + u.x, 0) / fighters.length;
   const cy = fighters.reduce((a, u) => a + u.y, 0) / fighters.length;
@@ -747,6 +1017,13 @@ function decideFarming(
     if (lp) {
       orders.push(lp);
       continue;
+    }
+    if (terrain && tmap) {
+      const smart = tacticalAdvanceOrder(u, s, terrain, tmap, occupied, claimed, params.terrainSense);
+      if (smart) {
+        orders.push(smart);
+        continue;
+      }
     }
     if (params.midCombat === 'attack-nearest') {
       orders.push({ slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.tx, ty: u.ty, text: `${u.name}: 가까운 적 교전` });
@@ -787,9 +1064,10 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
       for (let i = 0; i < terrain.length; i++) {
         if (!RECOVERY.has(terrain[i]) || occupied.has(i) || claimed.has(i)) continue;
         const cell = { x: i % s.width, y: Math.floor(i / s.width) };
-        // Avoid cells next to the enemy: each cell closer than 4 to an enemy counts as 3 more.
+        // Avoid cells next to the enemy: each cell closer than 4 to an enemy counts as 3 more; prefer high-DEF fortress.
         const threat = Math.max(0, 4 - Math.min(...s.enemies.map((e) => dist(e, cell))));
-        const d = dist(u, cell) + 3 * threat;
+        const defBonus = terrainDefence(terrain[i]) * 0.08;
+        const d = dist(u, cell) + 3 * threat - defBonus;
         if (d < bestD) [best, bestD] = [i, d];
       }
     }
@@ -1106,7 +1384,7 @@ export function describeStrategy(st: Strategy): string[] {
   if (st.farming) {
     const fp = getFarmingParams(st);
     lines.push(
-      `파밍 모드: 켜짐 (적 보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 전 / 교전 ${fp.midCombat} / 책략 ${fp.tacticOrder} / 군악대 ${fp.bandRole} / 유비보호 ${fp.leaderRole} / 보스양보 ${Math.round(fp.bossMargin * 100)}% / 조기파밍 ${fp.allowEarlyFarm ? 'ON' : 'OFF'})`,
+      `파밍 모드: 켜짐 (적 보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 전 / 교전 ${fp.midCombat} / 지형·사정거리 ${fp.terrainSense} / 책략 ${fp.tacticOrder} / 군악대 ${fp.bandRole} / 유비보호 ${fp.leaderRole} / 보스양보 ${Math.round(fp.bossMargin * 100)}% / 조기파밍 ${fp.allowEarlyFarm ? 'ON' : 'OFF'})`,
     );
   }
   if (st.units.length) lines.push('장수별 역할:', ...st.units.map((u) => `  ${describeUnit(u)}`));

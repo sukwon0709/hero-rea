@@ -19,6 +19,7 @@ import {
   LEADER_ROLES,
   MID_COMBAT_MODES,
   TACTIC_ORDERS,
+  TERRAIN_SENSES,
   type BandRole,
   type BattleState,
   type BattleUnit,
@@ -28,6 +29,7 @@ import {
   type MidCombatMode,
   type Strategy,
   type TacticOrder,
+  type TerrainSense,
 } from './commander';
 import { actionOrder, aiTakeTurn, createAiState, rebuildUnitMap } from './engine/battle/ai';
 import { castTactic, unitLeaves } from './engine/battle/combat';
@@ -205,6 +207,9 @@ function makeLearnTable(): Uint8Array {
   }
   for (const cls of [15]) {
     set(0, cls, 1); // fire
+    set(5, cls, 1); // water / 탁류
+    set(6, cls, 6); // stronger water / 탁류
+    set(10, cls, 4); // rock
     set(24, cls, 3); // heal
     set(30, cls, 6); // area morale heal
     set(33, cls, 10); // area HP heal
@@ -219,7 +224,7 @@ function makeTerrain(w: number, h: number, marks: [number, number, number][]): U
   return t;
 }
 
-/** Eight diverse multi-unit tactical scenarios covering clearing, farming, terrain, rain ambush, double-band, choke point, low-level power leveling, and Lv.98 cap trap. */
+/** Nine diverse multi-unit tactical scenarios covering clearing, farming, terrain, rain ambush, double-band, choke point, low-level power leveling, Lv.98 cap trap, and tactic-terrain trap. */
 export const DEFAULT_BENCHMARKS: BattleScenario[] = (() => {
   const learn = makeLearnTable();
   return [
@@ -458,6 +463,45 @@ export const DEFAULT_BENCHMARKS: BattleScenario[] = (() => {
         { slot: 17, name: '도적2', x: 7, y: 6, cls: 10, level: 8, lead: 54, force: 58, intel: 40 },
       ],
     },
+    {
+      id: 'tactic_marsh',
+      name: '탁류·화계 지형 함정전',
+      width: 14,
+      height: 11,
+      turnLimit: 24,
+      victoryBonusExp: 45,
+      weather: 4, // rain (+25% water/탁류 dmg on terrain 0/4)
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(14, 11, [
+        [2, 5, TERRAIN_FORTRESS],
+        [4, 4, TERRAIN_VILLAGE],
+        [4, 6, TERRAIN_BARRACKS],
+        [5, 3, TERRAIN_FOREST],
+        [5, 5, 6], // wasteland
+        [6, 4, 4], // river/shallows (탁류)
+        [6, 5, 4],
+        [6, 6, 4],
+        [7, 4, 6], // wasteland
+        [7, 5, 6],
+        [7, 6, 6],
+        [8, 3, TERRAIN_FORTRESS],
+        [8, 7, TERRAIN_BARRACKS],
+        [10, 5, TERRAIN_FORTRESS],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 3, y: 5, cls: 1, level: 18, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '관우', x: 4, y: 5, cls: 7, level: 18, lead: 95, force: 97, intel: 78 },
+        { slot: 2, name: '조운', x: 3, y: 4, cls: 7, level: 18, lead: 92, force: 96, intel: 76 },
+        { slot: 3, name: '군악대', x: 2, y: 5, cls: 12, level: 18, lead: 68, force: 42, intel: 80 },
+        { slot: 4, name: '수송대', x: 3, y: 6, cls: 18, level: 18, lead: 70, force: 40, intel: 78 },
+        { slot: 15, name: '책사대장', x: 10, y: 5, cls: 15, level: 20, lead: 78, force: 45, intel: 90 },
+        { slot: 16, name: '적술사1', x: 8, y: 4, cls: 15, level: 18, lead: 62, force: 42, intel: 86 },
+        { slot: 17, name: '적술사2', x: 8, y: 6, cls: 15, level: 18, lead: 62, force: 42, intel: 86 },
+        { slot: 18, name: '적창병1', x: 9, y: 4, cls: 1, level: 16, lead: 60, force: 64, intel: 45 },
+        { slot: 19, name: '적궁병', x: 9, y: 6, cls: 4, level: 16, lead: 56, force: 60, intel: 45 },
+      ],
+    },
   ];
 })();
 
@@ -469,6 +513,7 @@ function toBattleState(
   names: string[],
   sc: BattleScenario,
   turn: number,
+  weather: number,
 ): BattleState {
   const ours: BattleUnit[] = [];
   const enemies: BattleUnit[] = [];
@@ -513,6 +558,7 @@ function toBattleState(
     playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
     leader: sc.leaderSlot,
     learnTable: sc.learn,
+    weather,
   };
 }
 
@@ -651,7 +697,7 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
 
     // Player pass
     runRegen(true);
-    const bs = toBattleState(units, officers, names, scenario, turn);
+    const bs = toBattleState(units, officers, names, scenario, turn, state.weather);
     const orders = decide(bs, state.terrain, strategy);
     for (const o of orders) {
       const u = units[o.slot];
@@ -828,12 +874,13 @@ export function genomeKey(st: Strategy): string {
     fp.allowEarlyFarm ? 1 : 0,
     fp.midCombat,
     fp.leaderRole,
+    fp.terrainSense,
   ].join('|');
 }
 
 function nicheKey(st: Strategy): string {
   const fp = fpOf(st);
-  return `${fp.leaderRole}|${fp.midCombat}|${fp.tacticOrder}|band:${fp.bandRole}`;
+  return `${fp.terrainSense}|${fp.leaderRole}|${fp.midCombat}|${fp.tacticOrder}`;
 }
 
 function cloneStrategy(st: Strategy): Strategy {
@@ -866,6 +913,7 @@ function randomStrategy(base: Strategy, rng: Rng): Strategy {
     allowEarlyFarm: rng.rand(2) === 1,
     midCombat: MID_COMBAT_MODES[rng.rand(MID_COMBAT_MODES.length)] as MidCombatMode,
     leaderRole: LEADER_ROLES[rng.rand(LEADER_ROLES.length)] as LeaderRole,
+    terrainSense: TERRAIN_SENSES[rng.rand(TERRAIN_SENSES.length)] as TerrainSense,
   };
   return s;
 }
@@ -887,6 +935,7 @@ function mutateStrategy(parent: Strategy, rng: Rng, scale: number): Strategy {
   if (rng.rand(100) < 35) fp.allowEarlyFarm = !fp.allowEarlyFarm;
   if (rng.rand(100) < 40) fp.midCombat = MID_COMBAT_MODES[rng.rand(MID_COMBAT_MODES.length)] as MidCombatMode;
   if (rng.rand(100) < 40) fp.leaderRole = LEADER_ROLES[rng.rand(LEADER_ROLES.length)] as LeaderRole;
+  if (rng.rand(100) < 45) fp.terrainSense = TERRAIN_SENSES[rng.rand(TERRAIN_SENSES.length)] as TerrainSense;
   if (rng.rand(100) < 30) s.focus = FOCUS_RULES[rng.rand(FOCUS_RULES.length)] as FocusRule;
   s.farmingParams = fp;
   return s;
@@ -894,7 +943,7 @@ function mutateStrategy(parent: Strategy, rng: Rng, scale: number): Strategy {
 
 function formatSummary(st: Strategy, res: EvalResult): string {
   const fp = fpOf(st);
-  return `진화 전략: 승률 ${Math.round(res.winRate * 100)}%, 유비사망 ${res.leaderDeaths}건, 평균 +${res.avgExp} EXP (+${res.avgLevels} Lv) · 유비 ${fp.leaderRole} / 교전 ${fp.midCombat} / 적보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 / ${fp.tacticOrder}`;
+  return `진화 전략: 승률 ${Math.round(res.winRate * 100)}%, 유비사망 ${res.leaderDeaths}건, 평균 +${res.avgExp} EXP (+${res.avgLevels} Lv) · 지형 ${fp.terrainSense} / 유비 ${fp.leaderRole} / 교전 ${fp.midCombat} / 적보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴`;
 }
 
 interface EvolutionRunnerState {
@@ -957,16 +1006,17 @@ function createRunner(seedStrategy: Strategy, opts: EvolutionOptions): Evolution
   state.globalBest = { strategy: cloneStrategy(seedBase), eval: ev };
   state.pool.push({ strategy: seedBase, eval: ev });
 
-  // Seed diverse initial population covering tacticOrder, midCombat, leaderRole, and bandRole niches
+  // Seed diverse initial population covering tacticOrder, midCombat, leaderRole, terrainSense, and bandRole niches
   for (let i = 0; i < TACTIC_ORDERS.length && state.pool.length < population; i++) {
     const s = cloneStrategy(seedBase);
-    s.leaderRetreatAt = Math.max(0.65, s.leaderRetreatAt);
+    s.leaderRetreatAt = Math.max(0.5, s.leaderRetreatAt);
     s.farmingParams = {
       ...fpOf(s),
       tacticOrder: TACTIC_ORDERS[i],
       midCombat: MID_COMBAT_MODES[i % MID_COMBAT_MODES.length],
       bandRole: BAND_ROLES[i % BAND_ROLES.length],
       leaderRole: LEADER_ROLES[i % LEADER_ROLES.length],
+      terrainSense: TERRAIN_SENSES[i % TERRAIN_SENSES.length],
       allowEarlyFarm: i % 2 === 1,
     };
     state.pool.push({ strategy: s, eval: evalCached(state, s) });
