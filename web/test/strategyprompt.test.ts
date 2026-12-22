@@ -35,7 +35,7 @@ describe('strategy prompt', () => {
     expect(body.fallbacks).toBe('default');
     const format = (body.output_config as { format: { type: string; schema: { required: string[] } } }).format;
     expect(format.type).toBe('json_schema');
-    expect(format.schema.required).toEqual(expect.arrayContaining(['rules', 'ignored']));
+    expect(format.schema.required).toEqual(expect.arrayContaining(['farming', 'rules', 'ignored']));
     expect(st.rules).toEqual([]);
     expect(JSON.stringify(body.messages)).toContain('유비, 관우');
     expect(headers.get('anthropic-beta')).toContain('server-side-fallback-2026-07-01');

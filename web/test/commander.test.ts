@@ -131,6 +131,7 @@ describe('commander strategy', () => {
       chaseRange: 40,
       retreatAt: 0,
       leaderRetreatAt: 0.5,
+      farming: false,
       units: [
         { name: '관우', role: 'charge', retreatAt: null },
         { name: '장비', role: 'free', retreatAt: 1 },
@@ -235,5 +236,156 @@ describe('commander strategy', () => {
     expect(lines).toContain('  관우: 돌격, 후퇴 안 함');
     expect(lines).toContain('  1. 관우 퇴각 → 장비: 유비 호위');
     expect(lines).toContain('  - 책략은 쓸 수 없음');
+  });
+});
+
+import { decideActions, FARMING_STRATEGY, hasMpOverflowRisk } from '../src/commander';
+import { CLASS_BAND, CLASS_COUNT, LEARN_TABLE_OFFSET, TACTIC_COUNT } from '../src/engine/battle/types';
+
+function dumpFarm(
+  units: {
+    slot: number;
+    officer: number;
+    x: number;
+    y: number;
+    cls?: number;
+    level?: number;
+    exp?: number;
+    intel?: number;
+    mp?: number;
+    troops?: number;
+    morale?: number;
+  }[],
+  mask: number,
+  turn = 5,
+  turnLimit = 30,
+  learnPairs: [number, number, number][] = [],
+) {
+  const file = new Uint8Array(STATE_SIZE);
+  file[0] = 9;
+  const ds = file.subarray(1);
+  ds[0xe194] = 20;
+  ds[0xe195] = 20;
+  ds[0xe196] = 3;
+  ds[0xe198] = turn;
+  ds[0xe199] = turnLimit;
+  ds[0x3ad5] = mask & 0xff;
+  ds[0x3ad6] = mask >> 8;
+  ds.fill(0xff, LEARN_TABLE_OFFSET, LEARN_TABLE_OFFSET + TACTIC_COUNT * CLASS_COUNT);
+  for (const [t, c, lvl] of learnPairs) ds[LEARN_TABLE_OFFSET + t * CLASS_COUNT + c] = lvl;
+  for (const u of units) {
+    const cls = u.cls ?? 0;
+    const level = u.level ?? 10;
+    const max = maxHp({ cls, level } as Parameters<typeof maxHp>[0]);
+    const troops = u.troops ?? max;
+    const r = 0xe2a2 + u.slot * 14;
+    ds[r] = u.officer;
+    ds[r + 3] = u.x;
+    ds[r + 4] = u.y;
+    ds[r + 5] = 0xff;
+    ds[r + 9] = 2;
+    ds[r + 0xb] = 1;
+    ds[r + 0xc] = u.morale ?? 100;
+    ds[r + 0xd] = u.mp ?? 40;
+    const o = 0x7a94 + u.officer * 0x2c;
+    ds.set(NAMES[u.officer] ?? [0xc0, 0xaf, 0xba, 0xf1], o + 6);
+    ds[o + 0x1a] = u.intel ?? 70;
+    ds[o + 0x1e] = troops & 0xff;
+    ds[o + 0x1f] = troops >> 8;
+    ds[o + 0x20] = cls;
+    ds[o + 0x21] = level;
+    ds[o + 0x22] = u.exp ?? 0;
+  }
+  return file;
+}
+
+describe('EXP farming mode (step 1 + step 2)', () => {
+  it('detects the intel=94 / Lv.98 maxMp=256 overflow hazard', () => {
+    expect(hasMpOverflowRisk({ intel: 94, level: 98 })).toBe(true);
+    expect(hasMpOverflowRisk({ intel: 94, level: 97 })).toBe(false);
+    expect(hasMpOverflowRisk({ intel: 95, level: 98 })).toBe(false);
+  });
+
+  it('spares the last enemy and gathers around the 군악대 battery', () => {
+    const s = parseState(
+      dumpFarm(
+        [
+          { slot: 0, officer: 1, x: 5, y: 5, cls: CLASS_BAND, level: 10 },
+          { slot: 1, officer: 2, x: 8, y: 5, cls: 0, level: 10 }, // far -> move next to band
+          { slot: 2, officer: 3, x: 5, y: 6, cls: 15, level: 10 }, // adjacent -> hold
+          { slot: 15, officer: 4, x: 12, y: 12, level: 10 },
+        ],
+        0b111,
+        5,
+        30,
+      ),
+    )!;
+    expect(s.turnLimit).toBe(30);
+    const orders = decide(s, null, FARMING_STRATEGY);
+    const by = new Map(orders.map((o) => [o.slot, o]));
+    expect(by.get(0)).toMatchObject({ mode: 2 }); // 군악대 holds
+    expect(by.get(1)).toMatchObject({ mode: 4, tx: 6, ty: 5 }); // moves right next to band without attacking
+    expect(by.get(2)).toMatchObject({ mode: 2 }); // already adjacent -> holds
+  });
+
+  it('converges on the enemy commander with <= 3 turns remaining', () => {
+    const s = parseState(
+      dumpFarm(
+        [
+          { slot: 0, officer: 1, x: 5, y: 5, level: 98, exp: 90, intel: 70 },
+          { slot: 1, officer: 2, x: 6, y: 5, level: 98, exp: 50, intel: 94 }, // overflow risk
+          { slot: 15, officer: 3, x: 7, y: 5, troops: 100, level: 10 },
+        ],
+        0b11,
+        27,
+        30, // 30 - 28 = 2 turns left -> finish phase
+      ),
+    )!;
+    const by = new Map(decide(s, null, FARMING_STRATEGY).map((o) => [o.slot, o]));
+    expect(by.get(0)).toMatchObject({ mode: 0, target: 15 });
+    expect(by.get(1)).toMatchObject({ mode: 4 }); // intel=94 Lv.98 retreats non-violently to avoid maxMp=256->0 wrap
+    expect(decideActions(s, FARMING_STRATEGY)).toEqual([]);
+  });
+
+  it('prioritizes +12 support heals, +8 area heals, and +8 debuffs, skipping intel=94 Lv.98 and moving units', () => {
+    const s = parseState(
+      dumpFarm(
+        [
+          // slot 0: 군악대 can cast single heal #24 (troops, MP 6) on wounded ally slot 1 -> +12 EXP
+          { slot: 0, officer: 1, x: 5, y: 5, cls: CLASS_BAND, level: 20, mp: 30 },
+          // slot 1: wounded ally, knows area heal #30 (MP 16) -> +8 EXP even when full
+          { slot: 1, officer: 2, x: 6, y: 5, cls: 15, level: 20, mp: 30, troops: 100 },
+          // slot 2: intel=94 Lv.98 -> skipped to prevent maxMp=256->0 wrap at Lv.99!
+          { slot: 2, officer: 3, x: 4, y: 5, cls: 15, level: 98, intel: 94, mp: 30 },
+          // slot 3: far away, knows confusion #15 (MP 8) -> skipped while MODE_MOVE_ONLY
+          { slot: 3, officer: 4, x: 10, y: 10, cls: 15, level: 20, mp: 30 },
+          // slot 15: enemy in confusion range of slot 1 if needed
+          { slot: 15, officer: 5, x: 7, y: 5, cls: 0, level: 20 },
+        ],
+        0b1111,
+        5,
+        30,
+        [
+          [24, CLASS_BAND, 1],
+          [30, 15, 1],
+          [15, 15, 1],
+        ],
+      ),
+    )!;
+    const orders = decide(s, null, FARMING_STRATEGY);
+    const actions = decideActions(s, FARMING_STRATEGY, orders);
+    expect(actions).toMatchObject([
+      { slot: 0, tactic: 24, target: 1, exp: 12 },
+      { slot: 1, tactic: 30, target: 1, exp: 8 },
+    ]);
+
+    const file = orderFile(s, orders, actions);
+    expect(file.length).toBe(1 + 15 * 14 + 1 + actions.length * 3);
+    expect(file[1 + 15 * 14]).toBe(2);
+    expect([...file.subarray(1 + 15 * 14 + 1)]).toEqual([0, 24, 1, 1, 30, 1]);
+  });
+
+  it('describes farming mode in Korean', () => {
+    expect(describeStrategy(FARMING_STRATEGY).some((l) => l.includes('파밍 모드: 켜짐'))).toBe(true);
   });
 });
