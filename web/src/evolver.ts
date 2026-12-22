@@ -16,6 +16,7 @@ import {
   FARMING_STRATEGY,
   FOCUS_RULES,
   hasMpOverflowRisk,
+  LEADER_ROLES,
   MID_COMBAT_MODES,
   TACTIC_ORDERS,
   type BandRole,
@@ -23,6 +24,7 @@ import {
   type BattleUnit,
   type FarmingParams,
   type FocusRule,
+  type LeaderRole,
   type MidCombatMode,
   type Strategy,
   type TacticOrder,
@@ -90,6 +92,8 @@ export interface SimMetrics {
   totalPlayerUnits: number;
   mpOverflowCount: number;
   commanderHpRatio: number;
+  leaderAlive: boolean;
+  leaderMinHpRatio: number;
   fitness: number;
 }
 
@@ -101,6 +105,8 @@ export interface EvalResult {
   avgTurns: number;
   avgSurvivors: number;
   totalOverflows: number;
+  leaderDeaths: number;
+  leaderMinHpRatio: number;
 }
 
 export interface GenerationLog {
@@ -510,10 +516,11 @@ function toBattleState(
   };
 }
 
-/** Fitness tuned for: Clear first, maximize Levels & EXP gained, keep survivors, zero overflows. */
+/** Fitness tuned for: NEVER let 유비 die, clear battles, maximize Levels & EXP gained, keep survivors, zero overflows. */
 function calcFitness(m: Omit<SimMetrics, 'fitness'>): number {
   return (
     (m.won ? 15000 : 0) +
+    (m.leaderAlive ? Math.round(m.leaderMinHpRatio * 800) : -60000) +
     m.survivors * 500 +
     m.totalLevels * 900 +
     m.totalExp * 6.0 +
@@ -587,8 +594,21 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
   let timeout = false;
   let tacticExp = 0;
   let turn = 0;
+  let leaderMinHpRatio = 1;
+
+  const updateLeaderHp = () => {
+    const lu = units[scenario.leaderSlot];
+    if (lu.status !== Status.Field) {
+      leaderMinHpRatio = 0;
+      return;
+    }
+    const lo = officers[lu.officer];
+    const lm = maxHp(lo);
+    if (lm > 0) leaderMinHpRatio = Math.min(leaderMinHpRatio, Math.max(0, lo.hp / lm));
+  };
 
   const checkBattleEnd = () => {
+    updateLeaderHp();
     const aliveEnemies = units.slice(PLAYER_SLOTS).filter((u) => u.status === Status.Field);
     const cmdDead = units[commanderSlot].status !== Status.Field;
     if (aliveEnemies.length === 0 || cmdDead) won = true;
@@ -718,6 +738,9 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
       ? Math.max(0, officers[units[commanderSlot].officer].hp / commanderInitMax)
       : 0;
 
+  const leaderAlive = units[scenario.leaderSlot].status === Status.Field;
+  if (!leaderAlive) leaderMinHpRatio = 0;
+
   const base: Omit<SimMetrics, 'fitness'> = {
     won,
     timeout,
@@ -730,6 +753,8 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
     totalPlayerUnits: playerSlots.length,
     mpOverflowCount,
     commanderHpRatio,
+    leaderAlive,
+    leaderMinHpRatio,
   };
   return { ...base, fitness: calcFitness(base) };
 }
@@ -747,12 +772,16 @@ export function evaluateStrategy(
   let turns = 0;
   let survivors = 0;
   let overflows = 0;
+  let leaderDeaths = 0;
+  let leaderMinHp = 0;
   let count = 0;
   for (const sc of scenarios) {
     for (const seed of seeds) {
       const m = simulateBattle(sc, strategy, seed);
       fitness += m.fitness;
       if (m.won) wins++;
+      if (!m.leaderAlive) leaderDeaths++;
+      leaderMinHp += m.leaderMinHpRatio;
       exp += m.totalExp;
       levels += m.totalLevels;
       turns += m.turnsUsed;
@@ -770,6 +799,8 @@ export function evaluateStrategy(
     avgTurns: Number((turns / d).toFixed(1)),
     avgSurvivors: Number((survivors / d).toFixed(2)),
     totalOverflows: overflows,
+    leaderDeaths,
+    leaderMinHpRatio: Number((leaderMinHp / d).toFixed(2)),
   };
 }
 
@@ -796,12 +827,13 @@ export function genomeKey(st: Strategy): string {
     Math.round(fp.bossMargin * 20),
     fp.allowEarlyFarm ? 1 : 0,
     fp.midCombat,
+    fp.leaderRole,
   ].join('|');
 }
 
 function nicheKey(st: Strategy): string {
   const fp = fpOf(st);
-  return `${fp.midCombat}|${fp.tacticOrder}|early:${fp.allowEarlyFarm ? 1 : 0}|band:${fp.bandRole}`;
+  return `${fp.leaderRole}|${fp.midCombat}|${fp.tacticOrder}|band:${fp.bandRole}`;
 }
 
 function cloneStrategy(st: Strategy): Strategy {
@@ -824,7 +856,7 @@ function randomStrategy(base: Strategy, rng: Rng): Strategy {
   s.focus = FOCUS_RULES[rng.rand(FOCUS_RULES.length)] as FocusRule;
   s.chaseRange = 1 + rng.rand(24);
   s.retreatAt = quantize(rng.rand(16) * 0.05);
-  s.leaderRetreatAt = quantize(rng.rand(18) * 0.05);
+  s.leaderRetreatAt = quantize(0.35 + rng.rand(12) * 0.05);
   s.farmingParams = {
     spareEnemies: 1 + rng.rand(4),
     finishTurns: 1 + rng.rand(8),
@@ -833,6 +865,7 @@ function randomStrategy(base: Strategy, rng: Rng): Strategy {
     bossMargin: quantize(0.15 + rng.rand(8) * 0.05),
     allowEarlyFarm: rng.rand(2) === 1,
     midCombat: MID_COMBAT_MODES[rng.rand(MID_COMBAT_MODES.length)] as MidCombatMode,
+    leaderRole: LEADER_ROLES[rng.rand(LEADER_ROLES.length)] as LeaderRole,
   };
   return s;
 }
@@ -844,7 +877,7 @@ function mutateStrategy(parent: Strategy, rng: Rng, scale: number): Strategy {
 
   s.farming = true;
   if (rng.rand(100) < 60) s.retreatAt = quantize(clamp(s.retreatAt + step(0.25), 0, 0.75));
-  if (rng.rand(100) < 60) s.leaderRetreatAt = quantize(clamp(s.leaderRetreatAt + step(0.25), 0, 0.85));
+  if (rng.rand(100) < 60) s.leaderRetreatAt = quantize(clamp(s.leaderRetreatAt + step(0.2), 0.35, 0.9));
   if (rng.rand(100) < 55) s.chaseRange = Math.round(clamp(s.chaseRange + step(8), 1, 24));
   if (rng.rand(100) < 55) fp.spareEnemies = Math.round(clamp(fp.spareEnemies + step(2.5), 1, 4));
   if (rng.rand(100) < 60) fp.finishTurns = Math.round(clamp(fp.finishTurns + step(3.5), 1, 8));
@@ -853,6 +886,7 @@ function mutateStrategy(parent: Strategy, rng: Rng, scale: number): Strategy {
   if (rng.rand(100) < 40) fp.bossMargin = quantize(clamp(fp.bossMargin + step(0.2), 0.15, 0.5));
   if (rng.rand(100) < 35) fp.allowEarlyFarm = !fp.allowEarlyFarm;
   if (rng.rand(100) < 40) fp.midCombat = MID_COMBAT_MODES[rng.rand(MID_COMBAT_MODES.length)] as MidCombatMode;
+  if (rng.rand(100) < 40) fp.leaderRole = LEADER_ROLES[rng.rand(LEADER_ROLES.length)] as LeaderRole;
   if (rng.rand(100) < 30) s.focus = FOCUS_RULES[rng.rand(FOCUS_RULES.length)] as FocusRule;
   s.farmingParams = fp;
   return s;
@@ -860,7 +894,7 @@ function mutateStrategy(parent: Strategy, rng: Rng, scale: number): Strategy {
 
 function formatSummary(st: Strategy, res: EvalResult): string {
   const fp = fpOf(st);
-  return `진화 전략: 승률 ${Math.round(res.winRate * 100)}%, 평균 +${res.avgExp} EXP (+${res.avgLevels} Lv) · 교전 ${fp.midCombat} / 적보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 / ${fp.tacticOrder} / 군악대 ${fp.bandRole} / 조기파밍 ${fp.allowEarlyFarm ? 'ON' : 'OFF'}`;
+  return `진화 전략: 승률 ${Math.round(res.winRate * 100)}%, 유비사망 ${res.leaderDeaths}건, 평균 +${res.avgExp} EXP (+${res.avgLevels} Lv) · 유비 ${fp.leaderRole} / 교전 ${fp.midCombat} / 적보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 / ${fp.tacticOrder}`;
 }
 
 interface EvolutionRunnerState {
@@ -912,8 +946,8 @@ function createRunner(seedStrategy: Strategy, opts: EvolutionOptions): Evolution
     cacheHits: 0,
     hall,
     pool: [],
-    baseline: { avgFitness: 0, winRate: 0, avgExp: 0, avgLevels: 0, avgTurns: 0, avgSurvivors: 0, totalOverflows: 0 },
-    globalBest: { strategy: seedBase, eval: { avgFitness: -Infinity, winRate: 0, avgExp: 0, avgLevels: 0, avgTurns: 0, avgSurvivors: 0, totalOverflows: 0 } },
+    baseline: { avgFitness: 0, winRate: 0, avgExp: 0, avgLevels: 0, avgTurns: 0, avgSurvivors: 0, totalOverflows: 0, leaderDeaths: 0, leaderMinHpRatio: 1 },
+    globalBest: { strategy: seedBase, eval: { avgFitness: -Infinity, winRate: 0, avgExp: 0, avgLevels: 0, avgTurns: 0, avgSurvivors: 0, totalOverflows: 0, leaderDeaths: 0, leaderMinHpRatio: 1 } },
     history: [],
     seedBase,
   };
@@ -923,14 +957,16 @@ function createRunner(seedStrategy: Strategy, opts: EvolutionOptions): Evolution
   state.globalBest = { strategy: cloneStrategy(seedBase), eval: ev };
   state.pool.push({ strategy: seedBase, eval: ev });
 
-  // Seed diverse initial population covering tacticOrder, midCombat, allowEarlyFarm, and bandRole niches
+  // Seed diverse initial population covering tacticOrder, midCombat, leaderRole, and bandRole niches
   for (let i = 0; i < TACTIC_ORDERS.length && state.pool.length < population; i++) {
     const s = cloneStrategy(seedBase);
+    s.leaderRetreatAt = Math.max(0.65, s.leaderRetreatAt);
     s.farmingParams = {
       ...fpOf(s),
       tacticOrder: TACTIC_ORDERS[i],
       midCombat: MID_COMBAT_MODES[i % MID_COMBAT_MODES.length],
       bandRole: BAND_ROLES[i % BAND_ROLES.length],
+      leaderRole: LEADER_ROLES[i % LEADER_ROLES.length],
       allowEarlyFarm: i % 2 === 1,
     };
     state.pool.push({ strategy: s, eval: evalCached(state, s) });
@@ -1121,10 +1157,22 @@ export function adaptFromTurn(
   } else if (prev && snap.turn > prev.turn) {
     const expGain = snap.totalExp - prev.totalExp;
     const lostUnits = Math.max(0, prev.oursCount - snap.oursCount);
+    const leaderUnit = s.bySlot.get(s.leader);
+    const leaderHp = leaderUnit && leaderUnit.maxTroops ? leaderUnit.troops / leaderUnit.maxTroops : 1;
+
+    if (leaderHp < 0.45 && fp.leaderRole !== 'evasive') {
+      fp.leaderRole = 'evasive';
+      st.leaderRetreatAt = Math.max(st.leaderRetreatAt, 0.75);
+      notes.push(`유비 위기(${Math.round(leaderHp * 100)}%) → 'evasive' 절대 보호 및 후퇴 기준 ${Math.round(st.leaderRetreatAt * 100)}%로 상향`);
+    } else if (leaderHp < 0.65 && (fp.leaderRole === 'normal' || st.leaderRetreatAt < 0.65)) {
+      if (fp.leaderRole === 'normal') fp.leaderRole = 'safe-rear';
+      st.leaderRetreatAt = Math.max(st.leaderRetreatAt, 0.65);
+      notes.push(`유비 HP 주의(${Math.round(leaderHp * 100)}%) → 후방 보호('${fp.leaderRole}')·후퇴 ${Math.round(st.leaderRetreatAt * 100)}%로 강화`);
+    }
 
     if (lostUnits > 0) {
       const nextRetreat = quantize(clamp(st.retreatAt + 0.05, 0.2, 0.75));
-      const nextLeader = quantize(clamp(st.leaderRetreatAt + 0.05, 0.3, 0.85));
+      const nextLeader = quantize(clamp(st.leaderRetreatAt + 0.05, 0.5, 0.9));
       if (nextRetreat !== st.retreatAt || nextLeader !== st.leaderRetreatAt) {
         st.retreatAt = nextRetreat;
         st.leaderRetreatAt = nextLeader;

@@ -220,6 +220,8 @@ export type BandRole = 'hold' | 'safe-follow';
 export const BAND_ROLES: BandRole[] = ['hold', 'safe-follow'];
 export type MidCombatMode = 'clear-adds' | 'attack-nearest' | 'focus-commander';
 export const MID_COMBAT_MODES: MidCombatMode[] = ['clear-adds', 'attack-nearest', 'focus-commander'];
+export type LeaderRole = 'normal' | 'safe-rear' | 'evasive';
+export const LEADER_ROLES: LeaderRole[] = ['normal', 'safe-rear', 'evasive'];
 
 export interface FarmingParams {
   /** Stop killing enemies when at most this many remain (1..4). */
@@ -236,6 +238,8 @@ export interface FarmingParams {
   allowEarlyFarm?: boolean;
   /** Mid-battle targeting mode while more than spareEnemies remain. */
   midCombat?: MidCombatMode;
+  /** How strictly the player leader (유비) avoids danger (game over if leader falls). */
+  leaderRole?: LeaderRole;
 }
 
 export const DEFAULT_FARMING_PARAMS: Required<FarmingParams> = {
@@ -246,6 +250,7 @@ export const DEFAULT_FARMING_PARAMS: Required<FarmingParams> = {
   bossMargin: 0.25,
   allowEarlyFarm: false,
   midCombat: 'clear-adds',
+  leaderRole: 'normal',
 };
 
 /**
@@ -346,22 +351,23 @@ export const FARMING_STRATEGY: Strategy = {
   ignored: [],
 };
 
-/** Champion strategy evolved across 8 scenarios × 8 seeds (G478/8192 converged, 4,211 unique genomes): 92.2% win, +409 EXP (+2.13 Lv), 0 MP overflows. */
+/** Champion strategy evolved across 8 scenarios × 8 seeds (G732/8192 converged, 5,555 unique genomes, -60k leader death penalty): 96.9% win, 2/64 leader deaths, +414 EXP (+2.03 Lv), 0 MP overflows. */
 export const EVOLVED_STRATEGY: Strategy = {
-  summary: '진화 챔피언 (8×8 검증): 승률 92.2%, 평균 +409 EXP (+2.13 Lv) · 가까운 적 교전 / 적보존 1기 / balanced / 마무리 3턴',
+  summary: '진화 챔피언 (유비 보호·8×8): 승률 96.9%, 유비사망 2/64, 평균 +414 EXP (+2.03 Lv) · 긴급HP치유 / 혼란호위 / support-first',
   focus: 'nearest',
-  chaseRange: 10,
-  retreatAt: 0.3,
-  leaderRetreatAt: 0.3,
+  chaseRange: 1,
+  retreatAt: 0.05,
+  leaderRetreatAt: 0.35,
   farming: true,
   farmingParams: {
     spareEnemies: 1,
-    finishTurns: 3,
-    tacticOrder: 'balanced',
+    finishTurns: 8,
+    tacticOrder: 'support-first',
     bandRole: 'hold',
-    bossMargin: 0.2,
+    bossMargin: 0.15,
     allowEarlyFarm: false,
-    midCombat: 'attack-nearest',
+    midCombat: 'clear-adds',
+    leaderRole: 'normal',
   },
   units: [],
   rules: [],
@@ -422,6 +428,7 @@ export function sanitizeFarmingParams(raw: unknown): FarmingParams {
   if (o.bossMargin !== undefined) out.bossMargin = Number(clamp(o.bossMargin, 0.15, 0.5, d.bossMargin).toFixed(2));
   if (o.allowEarlyFarm !== undefined) out.allowEarlyFarm = o.allowEarlyFarm === true;
   if (o.midCombat !== undefined) out.midCombat = MID_COMBAT_MODES.includes(o.midCombat as MidCombatMode) ? (o.midCombat as MidCombatMode) : d.midCombat;
+  if (o.leaderRole !== undefined) out.leaderRole = LEADER_ROLES.includes(o.leaderRole as LeaderRole) ? (o.leaderRole as LeaderRole) : d.leaderRole;
   return out;
 }
 
@@ -528,8 +535,82 @@ function inFinishPhase(s: BattleState, params: Required<FarmingParams>): boolean
   return remaining <= params.finishTurns || !s.ours.some(needsExp);
 }
 
+function minEnemyDist(s: BattleState, cell: { x: number; y: number }): number {
+  let d = Infinity;
+  for (const e of s.enemies) d = Math.min(d, dist(e, cell));
+  return d;
+}
+
+function safeLeaderRetreat(
+  u: BattleUnit,
+  s: BattleState,
+  terrain: Uint8Array | null,
+  occupied: Set<number>,
+  claimed: Set<number>,
+  reason: string,
+): Order {
+  const here = u.y * s.width + u.x;
+  const hereEnemyDist = minEnemyDist(s, u);
+  // On a recovery tile: hold so 유비 gets terrain DEF + HP regen + counterattack/self-heal!
+  if (terrain && RECOVERY.has(terrain[here])) {
+    claimed.add(here);
+    return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 회복 지형 방어 대기 (${reason})` };
+  }
+
+  let bestIdx = -1;
+  let bestScore = Infinity;
+  if (terrain) {
+    for (let i = 0; i < terrain.length; i++) {
+      if (!RECOVERY.has(terrain[i]) || (i !== here && (occupied.has(i) || claimed.has(i)))) continue;
+      const cell = { x: i % s.width, y: Math.floor(i / s.width) };
+      const ed = minEnemyDist(s, cell);
+      const threat = Math.max(0, 4 - ed);
+      const score = dist(u, cell) + 3 * threat;
+      if (score < bestScore) {
+        bestIdx = i;
+        bestScore = score;
+      }
+    }
+  }
+  if (bestIdx >= 0) {
+    claimed.add(bestIdx);
+    const tx = bestIdx % s.width;
+    const ty = Math.floor(bestIdx / s.width);
+    return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx, ty, text: `${u.name}: 회복 지형 (${tx},${ty}) 후퇴 (${reason})` };
+  }
+
+  // Fallback when no recovery tile exists: hold in place unless critically hurt and adjacent.
+  if (hereEnemyDist <= 1 && ratio(u) < 0.45) {
+    const allies = s.ours.filter((a) => a.slot !== u.slot && !hasMpOverflowRisk(a));
+    let fleeX = u.x;
+    let fleeY = u.y;
+    let fleeScore = -Infinity;
+    for (const [dx, dy] of [[0, -1], [1, 0], [0, 1], [-1, 0], [-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+      const x = u.x + dx;
+      const y = u.y + dy;
+      if (x < 0 || y < 0 || x >= s.width || y >= s.height) continue;
+      const idx = y * s.width + x;
+      if (occupied.has(idx) || claimed.has(idx)) continue;
+      const ed = minEnemyDist(s, { x, y });
+      const allyDist = allies.length ? Math.min(...allies.map((a) => dist(a, { x, y }))) : 0;
+      const score = ed * 4 - allyDist;
+      if (score > fleeScore) {
+        fleeScore = score;
+        fleeX = x;
+        fleeY = y;
+      }
+    }
+    if (fleeX !== u.x || fleeY !== u.y) {
+      claimed.add(fleeY * s.width + fleeX);
+      return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: fleeX, ty: fleeY, text: `${u.name}: 위기 이탈 (${fleeX},${fleeY}) (${reason})` };
+    }
+  }
+  return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 방어 대기 (${reason})` };
+}
+
 function decideFarming(
   s: BattleState,
+  terrain: Uint8Array | null,
   st: Strategy,
   fighters: BattleUnit[],
   occupied: Set<number>,
@@ -538,6 +619,7 @@ function decideFarming(
 ): void {
   const params = getFarmingParams(st);
   const commander = s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
+  const hasBodyguards = fighters.some((a) => a.slot !== s.leader && !hasMpOverflowRisk(a));
 
   const safeAwayOrder = (u: BattleUnit): Order => {
     const far = s.enemies.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
@@ -548,15 +630,39 @@ function decideFarming(
     return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx, ty, text: `${u.name}: 지력94·Lv.98 보호 이동 (공격·책략 금지)` };
   };
 
+  const guardLeaderOrder = (u: BattleUnit, phase: 'finish' | 'farm' | 'mid'): Order | null => {
+    if (u.slot !== s.leader || params.leaderRole === 'normal' || !hasBodyguards) return null;
+    const ed = minEnemyDist(s, u);
+    const hp = ratio(u);
+    if (params.leaderRole === 'evasive') {
+      if (hp < 0.75 || ed <= 1) return safeLeaderRetreat(u, s, terrain, occupied, claimed, '유비 보호');
+      if (phase === 'finish') return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 대기 (아군 마무리)` };
+      return null;
+    }
+    // safe-rear: let 유비 stay in formation and fight when healthy; hold/retreat only when hurt or finishing.
+    if (phase === 'finish' && hp < 0.7) return safeLeaderRetreat(u, s, terrain, occupied, claimed, '마무리 보호');
+    if (phase === 'mid' && hp < 0.6) return safeLeaderRetreat(u, s, terrain, occupied, claimed, '전선 보호');
+    return null;
+  };
+
   // Finish phase: converge on the enemy commander so the highest-level non-overflow officer can take the +48 kill bonus.
   if (inFinishPhase(s, params)) {
     const target = commander ?? s.enemies[0];
-    const finishers = fighters.filter(needsExp).sort((a, b) => b.level - a.level || b.exp - a.exp);
+    const finishers = fighters
+      .filter((u) => needsExp(u) && (params.leaderRole === 'normal' || !hasBodyguards || u.slot !== s.leader))
+      .sort((a, b) => b.level - a.level || b.exp - a.exp);
     const preferred = finishers[0]?.slot ?? null;
     for (const u of fighters) {
       if (hasMpOverflowRisk(u)) {
         orders.push(safeAwayOrder(u));
-      } else if (preferred !== null && u.slot !== preferred && ratio(target) <= params.bossMargin && dist(u, target) <= 2) {
+        continue;
+      }
+      const lp = guardLeaderOrder(u, 'finish');
+      if (lp) {
+        orders.push(lp);
+        continue;
+      }
+      if (preferred !== null && u.slot !== preferred && ratio(target) <= params.bossMargin && dist(u, target) <= 2) {
         orders.push({ slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 막타 양보 대기 (${target.name})` });
       } else {
         orders.push({ slot: u.slot, mode: MODE_MOVE, target: target.slot, tx: target.x, ty: target.y, text: `${u.name}: 마무리 돌격 → ${target.name}` });
@@ -579,6 +685,11 @@ function decideFarming(
     for (const u of fighters) {
       if (hasMpOverflowRisk(u)) {
         orders.push(safeAwayOrder(u));
+        continue;
+      }
+      const lp = guardLeaderOrder(u, 'farm');
+      if (lp) {
+        orders.push(lp);
         continue;
       }
       if (band && u.slot === band.slot) {
@@ -630,7 +741,14 @@ function decideFarming(
   for (const u of fighters) {
     if (hasMpOverflowRisk(u)) {
       orders.push(safeAwayOrder(u));
-    } else if (params.midCombat === 'attack-nearest') {
+      continue;
+    }
+    const lp = guardLeaderOrder(u, 'mid');
+    if (lp) {
+      orders.push(lp);
+      continue;
+    }
+    if (params.midCombat === 'attack-nearest') {
       orders.push({ slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.tx, ty: u.ty, text: `${u.name}: 가까운 적 교전` });
     } else if (dist(u, target) <= st.chaseRange) {
       orders.push({ slot: u.slot, mode: MODE_MOVE, target: target.slot, tx: target.x, ty: target.y, text: `${u.name}: ${target.name} ${params.midCombat === 'focus-commander' ? '집중' : '정리 (보스 보존)'}` });
@@ -687,7 +805,7 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
   if (!fighters.length) return orders;
 
   if (st.farming) {
-    decideFarming(s, st, fighters, occupied, claimed, orders);
+    decideFarming(s, terrain, st, fighters, occupied, claimed, orders);
     return orders;
   }
 
@@ -746,14 +864,13 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
 export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY, orders: Order[] = []): TacticAction[] {
   const st = resolveStrategy(s, base).strategy;
   const params = getFarmingParams(st);
-  if (!st.farming || !s.enemies.length || inFinishPhase(s, params)) return [];
-  const inEarlyCombat = s.enemies.length > params.spareEnemies;
-  if (inEarlyCombat && !params.allowEarlyFarm) return [];
+  if (!st.farming || !s.enemies.length) return [];
 
   const movingOnly = new Set(orders.filter((o) => o.mode === MODE_MOVE_ONLY).map((o) => o.slot));
   const gridField = { width: s.width, height: s.height } as Field;
   const allies = [...s.bySlot.values()].filter((u) => u.slot < PLAYER_SLOTS);
   const actions: TacticAction[] = [];
+  const usedCasters = new Set<number>();
 
   const unitsInShape = (u: BattleUnit, shape: number, wantAllies: boolean): BattleUnit[] => {
     const cells = new Set(rangeCells(gridField, u.x, u.y, shape, wantAllies).map(([x, y]) => y * s.width + x));
@@ -769,9 +886,69 @@ export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY,
       (t.flags & UnitFlag.Confused) !== 0,
     );
 
+  // Emergency protection pass (runs in ALL phases, even before allowEarlyFarm):
+  // Only use support/casters (or critically hurt leader himself) and ACTUAL HP heals (24..29, NOT morale-only 21..23!).
+  const leader = s.bySlot.get(s.leader);
+  const needLeaderHp = leader && ratio(leader) < 0.65;
+  const leaderConfused = leader && (leader.flags & UnitFlag.Confused) !== 0;
+  if (leader && (needLeaderHp || leaderConfused)) {
+    for (const u of s.ours) {
+      if (actions.length >= MAX_ACTIONS) break;
+      if (!needsExp(u) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
+      const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+      const isCaster = isSupport || u.cls === 15;
+      if (!isCaster && u.slot !== leader.slot) continue;
+      if (u.slot === leader.slot && ratio(leader) >= 0.5) continue;
+      const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
+      if (!avail.length) continue;
+      const hpHeals = avail.filter((t) => t >= 24 && t <= 29).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+      if (needLeaderHp) {
+        for (const t of hpHeals) {
+          if (unitsInShape(u, TACTIC_POWER[t] | 0x80, true).some((a) => a.slot === leader.slot) && canHeal(leader, t)) {
+            const exp = isSupport ? 12 : 8;
+            actions.push({ slot: u.slot, tactic: t, target: leader.slot, exp, text: `${u.name}: [유비 긴급 치유] #${t} → ${leader.name} (+${exp} EXP)` });
+            usedCasters.add(u.slot);
+            break;
+          }
+        }
+        if (usedCasters.has(u.slot)) continue;
+      }
+      if (leaderConfused) {
+        const cureHeals = avail.filter((t) => t >= 21 && t <= 29).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+        for (const t of cureHeals) {
+          if (unitsInShape(u, TACTIC_POWER[t] | 0x80, true).some((a) => a.slot === leader.slot) && canHeal(leader, t)) {
+            const exp = isSupport ? 12 : 8;
+            actions.push({ slot: u.slot, tactic: t, target: leader.slot, exp, text: `${u.name}: [유비 혼란 해제] #${t} → ${leader.name} (+${exp} EXP)` });
+            usedCasters.add(u.slot);
+            break;
+          }
+        }
+        if (usedCasters.has(u.slot)) continue;
+      }
+      if (isCaster && ratio(leader) < 0.65) {
+        const threats = s.enemies.filter((e) => dist(e, leader) <= 2 && (e.flags & UnitFlag.Confused) === 0);
+        if (threats.length) {
+          const confusions = avail.filter((t) => t >= 15 && t <= 17).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+          for (const t of confusions) {
+            const foe = unitsInShape(u, TACTIC_POWER[t] | 0x80, false).find((e) => threats.some((th) => th.slot === e.slot));
+            if (foe) {
+              actions.push({ slot: u.slot, tactic: t, target: foe.slot, exp: 8, text: `${u.name}: [유비 보호 혼란] #${t} → ${foe.name} (+8 EXP)` });
+              usedCasters.add(u.slot);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (inFinishPhase(s, params)) return actions;
+  const inEarlyCombat = s.enemies.length > params.spareEnemies;
+  if (inEarlyCombat && !params.allowEarlyFarm) return actions;
+
   for (const u of s.ours) {
     if (actions.length >= MAX_ACTIONS) break;
-    if (!needsExp(u) || movingOnly.has(u.slot)) continue;
+    if (usedCasters.has(u.slot) || !needsExp(u) || movingOnly.has(u.slot)) continue;
     if (u.flags & (UnitFlag.Confused | UnitFlag.Acted)) continue;
 
     const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
@@ -929,7 +1106,7 @@ export function describeStrategy(st: Strategy): string[] {
   if (st.farming) {
     const fp = getFarmingParams(st);
     lines.push(
-      `파밍 모드: 켜짐 (적 보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 전 / 교전 ${fp.midCombat} / 책략 ${fp.tacticOrder} / 군악대 ${fp.bandRole} / 보스양보 ${Math.round(fp.bossMargin * 100)}% / 조기파밍 ${fp.allowEarlyFarm ? 'ON' : 'OFF'})`,
+      `파밍 모드: 켜짐 (적 보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 전 / 교전 ${fp.midCombat} / 책략 ${fp.tacticOrder} / 군악대 ${fp.bandRole} / 유비보호 ${fp.leaderRole} / 보스양보 ${Math.round(fp.bossMargin * 100)}% / 조기파밍 ${fp.allowEarlyFarm ? 'ON' : 'OFF'})`,
     );
   }
   if (st.units.length) lines.push('장수별 역할:', ...st.units.map((u) => `  ${describeUnit(u)}`));

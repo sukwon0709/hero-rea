@@ -177,7 +177,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       champ.onclick = () => {
         strategy = EVOLVED_STRATEGY;
         save(STRATEGY_KEY, JSON.stringify(strategy));
-        status.textContent = '8×8 진화 챔피언 전략(승률 92.2%, +409 EXP/+2.13 Lv)을 적용했습니다.';
+        status.textContent = '유비 보호 진화 챔피언(승률 96.9%, 유비사망 2/64, +414 EXP/+2.03 Lv)을 적용했습니다.';
         write(`전략 변경: ${strategy.summary}`);
         show();
       };
@@ -220,14 +220,14 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
           const stopLabel =
             res.stoppedReason === 'aborted' ? '중단됨' : res.stoppedReason === 'converged' ? '조기 수렴' : '최대 세대 완료';
           status.textContent =
-            `진화 ${stopLabel} (G${res.generationsRun}/${maxGen}, ${res.baseline.avgFitness} → ${res.best.avgFitness}). 승률 ${Math.round(res.best.winRate * 100)}%, 평균 +${res.best.avgExp} EXP (+${res.best.avgLevels} Lv)`;
+            `진화 ${stopLabel} (G${res.generationsRun}/${maxGen}, ${res.baseline.avgFitness} → ${res.best.avgFitness}). 승률 ${Math.round(res.best.winRate * 100)}%, 유비사망 ${res.best.leaderDeaths}건, 평균 +${res.best.avgExp} EXP (+${res.best.avgLevels} Lv)`;
           const topNiches = res.hallOfFame.slice(0, 5).map(
-            (n) => `  [니치] ${n.key}: fit ${n.eval.avgFitness} / 승률 ${Math.round(n.eval.winRate * 100)}% / +${n.eval.avgExp} EXP (+${n.eval.avgLevels} Lv)`,
+            (n) => `  [니치] ${n.key}: fit ${n.eval.avgFitness} / 승률 ${Math.round(n.eval.winRate * 100)}% / 유비사망 ${n.eval.leaderDeaths} / +${n.eval.avgExp} EXP (+${n.eval.avgLevels} Lv)`,
           );
           write(
             `자동 진화 ${stopLabel} (${res.improved ? '성능 향상' : '최적 유지'}, G${res.generationsRun}/${maxGen}, 고유 ${res.uniqueEvaluated}·캐시 ${res.cacheHits})`,
-            `  기준: fit ${res.baseline.avgFitness} / 승률 ${Math.round(res.baseline.winRate * 100)}% / +${res.baseline.avgExp} EXP (+${res.baseline.avgLevels} Lv)`,
-            `  결과: fit ${res.best.avgFitness} / 승률 ${Math.round(res.best.winRate * 100)}% / +${res.best.avgExp} EXP (+${res.best.avgLevels} Lv)`,
+            `  기준: fit ${res.baseline.avgFitness} / 승률 ${Math.round(res.baseline.winRate * 100)}% / 유비사망 ${res.baseline.leaderDeaths} / +${res.baseline.avgExp} EXP (+${res.baseline.avgLevels} Lv)`,
+            `  결과: fit ${res.best.avgFitness} / 승률 ${Math.round(res.best.winRate * 100)}% / 유비사망 ${res.best.leaderDeaths} / +${res.best.avgExp} EXP (+${res.best.avgLevels} Lv)`,
             ...topNiches,
           );
           show();
