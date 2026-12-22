@@ -4,9 +4,12 @@
 import { AI_BLOB } from './autobattle';
 import {
   decide,
+  decideActions,
   DEFAULT_STRATEGY,
   describeChanges,
   describeStrategy,
+  FARMING_STRATEGY,
+  hasMpOverflowRisk,
   orderFile,
   ORDER_FILE,
   ORDERS_OFF,
@@ -117,6 +120,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const text = panel.querySelector<HTMLTextAreaElement>('.aiprompt')!;
     const key = panel.querySelector<HTMLInputElement>('.aikey')!;
     const apply = panel.querySelector<HTMLButtonElement>('.aiapply')!;
+    const farm = panel.querySelector<HTMLButtonElement>('.aifarm');
     const reset = panel.querySelector<HTMLButtonElement>('.aireset')!;
     const status = panel.querySelector<HTMLElement>('.aistatus')!;
     const shown = panel.querySelector<HTMLElement>('.aistrategy')!;
@@ -134,6 +138,15 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     key.value = load(API_KEY) ?? '';
     show();
     key.onchange = () => save(API_KEY, key.value.trim() || null);
+    if (farm) {
+      farm.onclick = () => {
+        strategy = FARMING_STRATEGY;
+        save(STRATEGY_KEY, JSON.stringify(strategy));
+        status.textContent = 'Lv.99 파밍 전략을 적용했습니다. 다음 자동전투 턴부터 동작합니다.';
+        write(`전략 변경: ${strategy.summary}`);
+        show();
+      };
+    }
     reset.onclick = () => {
       strategy = DEFAULT_STRATEGY;
       save(STRATEGY_KEY, null);
@@ -186,12 +199,18 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       if (!s) return;
       lastUnits = s.ours.map((u) => u.name);
       const orders = decide(s, terrain(s.map), strategy);
-      await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders));
+      const actions = decideActions(s, strategy, orders);
+      await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions));
       lastSeq = s.seq;
       const { active } = resolveStrategy(s, strategy);
+      const expSum = actions.reduce((acc, a) => acc + a.exp, 0);
+      const mpWarnings = s.ours.filter(hasMpOverflowRisk).map((u) => `  [주의] ${u.name}: 지력94·Lv.${u.level} (Lv.99 시 maxMp=0 버그 방지)`);
+      const turnInfo = s.turnLimit > 0 ? `${s.turn + 1}/${s.turnLimit}턴` : `${s.turn + 1}턴`;
       write(
-        `${s.turn + 1}턴`,
+        actions.length ? `${turnInfo} (책략 ${actions.length}건, 예상 +${expSum} EXP)` : turnInfo,
+        ...mpWarnings,
         ...active.map((r) => `  [규칙] ${r.note || describeChanges(r)}`),
+        ...actions.map((a) => `  ${a.text}`),
         ...orders.map((o) => `  ${o.text}`),
       );
     } finally {
