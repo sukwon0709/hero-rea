@@ -35,6 +35,7 @@ canvas.game { image-rendering: pixelated; background: #000; max-width: 100%; }
 .customai .aiprompt { width: 100%; box-sizing: border-box; margin-top: 4px; font: inherit; }
 .customai .airow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .customai .aikey { flex: 1 1 220px; min-width: 0; font: inherit; }
+.customai .aigens { font: inherit; padding: 6px 10px; border: 1px solid var(--border); background: var(--panel); color: var(--fg); border-radius: 6px; }
 .customai .aistatus { font-size: 13px; margin-top: 2px; }
 .customai .aijson { font-size: 12px; max-height: 160px; overflow: auto; margin: 2px 0; }
 .customai .aisettings { font: inherit; font-size: 13px; white-space: pre-wrap; margin: 2px 0; }

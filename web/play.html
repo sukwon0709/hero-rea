@@ -41,7 +41,15 @@
         <input class="aikey" type="password" autocomplete="off" placeholder="Anthropic API 키 (이 브라우저에만 저장)" />
         <button type="button" class="aiapply">전략 적용</button>
         <button type="button" class="aifarm">Lv.99 파밍</button>
+        <button type="button" class="aichamp">진화 챔피언</button>
+        <select class="aigens" aria-label="진화 최대 세대">
+          <option value="64">64세대</option>
+          <option value="512" selected>512세대</option>
+          <option value="2048">2048세대</option>
+          <option value="8192">8192세대</option>
+        </select>
         <button type="button" class="aievolve">자동 진화</button>
+        <button type="button" class="aistop" hidden>중지</button>
         <button type="button" class="aireset">기본 전략</button>
       </div>
       <div class="aistatus"></div>

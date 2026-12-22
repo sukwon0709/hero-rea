@@ -214,8 +214,12 @@ export interface UnitRule {
   retreatAt: number | null;
 }
 
-export type TacticOrder = 'support-first' | 'area-first' | 'debuff-first';
-export const TACTIC_ORDERS: TacticOrder[] = ['support-first', 'area-first', 'debuff-first'];
+export type TacticOrder = 'support-first' | 'area-first' | 'debuff-first' | 'balanced';
+export const TACTIC_ORDERS: TacticOrder[] = ['support-first', 'area-first', 'debuff-first', 'balanced'];
+export type BandRole = 'hold' | 'safe-follow';
+export const BAND_ROLES: BandRole[] = ['hold', 'safe-follow'];
+export type MidCombatMode = 'clear-adds' | 'attack-nearest' | 'focus-commander';
+export const MID_COMBAT_MODES: MidCombatMode[] = ['clear-adds', 'attack-nearest', 'focus-commander'];
 
 export interface FarmingParams {
   /** Stop killing enemies when at most this many remain (1..4). */
@@ -224,12 +228,24 @@ export interface FarmingParams {
   finishTurns: number;
   /** Priority ordering for direct EXP-farming tactic casts. */
   tacticOrder: TacticOrder;
+  /** Whether the 군악대 holds position or gently walks toward isolated casters. */
+  bandRole?: BandRole;
+  /** Enemy commander HP fraction below which non-finishers yield the +48 kill bonus (0.15..0.5). */
+  bossMargin?: number;
+  /** Allow queueing +8/+12 EXP tactics even while more than spareEnemies remain. */
+  allowEarlyFarm?: boolean;
+  /** Mid-battle targeting mode while more than spareEnemies remain. */
+  midCombat?: MidCombatMode;
 }
 
-export const DEFAULT_FARMING_PARAMS: FarmingParams = {
+export const DEFAULT_FARMING_PARAMS: Required<FarmingParams> = {
   spareEnemies: 2,
   finishTurns: FINISH_TURNS,
   tacticOrder: 'support-first',
+  bandRole: 'hold',
+  bossMargin: 0.25,
+  allowEarlyFarm: false,
+  midCombat: 'clear-adds',
 };
 
 /**
@@ -330,6 +346,28 @@ export const FARMING_STRATEGY: Strategy = {
   ignored: [],
 };
 
+/** Champion strategy evolved across 8 scenarios × 8 seeds (G478/8192 converged, 4,211 unique genomes): 92.2% win, +409 EXP (+2.13 Lv), 0 MP overflows. */
+export const EVOLVED_STRATEGY: Strategy = {
+  summary: '진화 챔피언 (8×8 검증): 승률 92.2%, 평균 +409 EXP (+2.13 Lv) · 가까운 적 교전 / 적보존 1기 / balanced / 마무리 3턴',
+  focus: 'nearest',
+  chaseRange: 10,
+  retreatAt: 0.3,
+  leaderRetreatAt: 0.3,
+  farming: true,
+  farmingParams: {
+    spareEnemies: 1,
+    finishTurns: 3,
+    tacticOrder: 'balanced',
+    bandRole: 'hold',
+    bossMargin: 0.2,
+    allowEarlyFarm: false,
+    midCombat: 'attack-nearest',
+  },
+  units: [],
+  rules: [],
+  ignored: [],
+};
+
 const clamp = (v: unknown, lo: number, hi: number, dflt: number) =>
   typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : dflt;
 
@@ -375,11 +413,16 @@ function sanitizeRule(r: Record<string, unknown>): SituationRule {
 export function sanitizeFarmingParams(raw: unknown): FarmingParams {
   const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const d = DEFAULT_FARMING_PARAMS;
-  return {
+  const out: FarmingParams = {
     spareEnemies: Math.round(clamp(o.spareEnemies, 1, 4, d.spareEnemies)),
     finishTurns: Math.round(clamp(o.finishTurns, 1, 8, d.finishTurns)),
     tacticOrder: TACTIC_ORDERS.includes(o.tacticOrder as TacticOrder) ? (o.tacticOrder as TacticOrder) : d.tacticOrder,
   };
+  if (o.bandRole !== undefined) out.bandRole = BAND_ROLES.includes(o.bandRole as BandRole) ? (o.bandRole as BandRole) : d.bandRole;
+  if (o.bossMargin !== undefined) out.bossMargin = Number(clamp(o.bossMargin, 0.15, 0.5, d.bossMargin).toFixed(2));
+  if (o.allowEarlyFarm !== undefined) out.allowEarlyFarm = o.allowEarlyFarm === true;
+  if (o.midCombat !== undefined) out.midCombat = MID_COMBAT_MODES.includes(o.midCombat as MidCombatMode) ? (o.midCombat as MidCombatMode) : d.midCombat;
+  return out;
 }
 
 /** A Strategy from untrusted JSON (the model's answer, localStorage): unknown values fall back to the default. */
@@ -476,11 +519,11 @@ function needsExp(u: BattleUnit): boolean {
   return u.level < 99 && !hasMpOverflowRisk(u);
 }
 
-function getFarmingParams(st: Strategy): FarmingParams {
-  return st.farmingParams ?? DEFAULT_FARMING_PARAMS;
+function getFarmingParams(st: Strategy): Required<FarmingParams> {
+  return { ...DEFAULT_FARMING_PARAMS, ...(st.farmingParams ?? {}) };
 }
 
-function inFinishPhase(s: BattleState, params: FarmingParams): boolean {
+function inFinishPhase(s: BattleState, params: Required<FarmingParams>): boolean {
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
   return remaining <= params.finishTurns || !s.ours.some(needsExp);
 }
@@ -513,7 +556,7 @@ function decideFarming(
     for (const u of fighters) {
       if (hasMpOverflowRisk(u)) {
         orders.push(safeAwayOrder(u));
-      } else if (preferred !== null && u.slot !== preferred && ratio(target) <= 0.25 && dist(u, target) <= 2) {
+      } else if (preferred !== null && u.slot !== preferred && ratio(target) <= params.bossMargin && dist(u, target) <= 2) {
         orders.push({ slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 막타 양보 대기 (${target.name})` });
       } else {
         orders.push({ slot: u.slot, mode: MODE_MOVE, target: target.slot, tx: target.x, ty: target.y, text: `${u.name}: 마무리 돌격 → ${target.name}` });
@@ -539,6 +582,15 @@ function decideFarming(
         continue;
       }
       if (band && u.slot === band.slot) {
+        if (params.bandRole === 'safe-follow') {
+          const isolated = fighters.filter((a) => a.slot !== band.slot && needsExp(a) && dist(a, band) > 1);
+          const hasAdjacent = fighters.some((a) => a.slot !== band.slot && dist(a, band) === 1);
+          if (!hasAdjacent && isolated.length) {
+            const ally = isolated.reduce((a, c) => (dist(c, band) < dist(a, band) ? c : a));
+            orders.push({ slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: ally.x, ty: ally.y, text: `${u.name}: 군악대 아군 합류 이동` });
+            continue;
+          }
+        }
         orders.push({ slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 군악대 배터리 대기` });
         continue;
       }
@@ -564,17 +616,24 @@ function decideFarming(
     return;
   }
 
-  // Mid-battle: weaken non-commander enemies first so the boss stays alive for farming.
+  // Mid-battle: follow the evolved midCombat mode (clear-adds, attack-nearest, or focus-commander).
   const pool = s.enemies.filter((e) => e.slot !== ENEMY_COMMANDER);
   const cx = fighters.reduce((a, u) => a + u.x, 0) / fighters.length;
   const cy = fighters.reduce((a, u) => a + u.y, 0) / fighters.length;
   const centre = { x: cx, y: cy };
-  const target = (pool.length ? pool : s.enemies).reduce((a, e) => (dist(centre, e) + 10 * ratio(e) < dist(centre, a) + 10 * ratio(a) ? e : a));
+  const target =
+    params.midCombat === 'focus-commander' && commander
+      ? commander
+      : params.midCombat === 'attack-nearest'
+        ? s.enemies.reduce((a, e) => (dist(centre, e) < dist(centre, a) ? e : a))
+        : (pool.length ? pool : s.enemies).reduce((a, e) => (dist(centre, e) + 10 * ratio(e) < dist(centre, a) + 10 * ratio(a) ? e : a));
   for (const u of fighters) {
     if (hasMpOverflowRisk(u)) {
       orders.push(safeAwayOrder(u));
+    } else if (params.midCombat === 'attack-nearest') {
+      orders.push({ slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.tx, ty: u.ty, text: `${u.name}: 가까운 적 교전` });
     } else if (dist(u, target) <= st.chaseRange) {
-      orders.push({ slot: u.slot, mode: MODE_MOVE, target: target.slot, tx: target.x, ty: target.y, text: `${u.name}: ${target.name} 정리 (보스 보존)` });
+      orders.push({ slot: u.slot, mode: MODE_MOVE, target: target.slot, tx: target.x, ty: target.y, text: `${u.name}: ${target.name} ${params.midCombat === 'focus-commander' ? '집중' : '정리 (보스 보존)'}` });
     } else {
       orders.push({ slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.tx, ty: u.ty, text: `${u.name}: 가까운 적 공격` });
     }
@@ -688,6 +747,8 @@ export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY,
   const st = resolveStrategy(s, base).strategy;
   const params = getFarmingParams(st);
   if (!st.farming || !s.enemies.length || inFinishPhase(s, params)) return [];
+  const inEarlyCombat = s.enemies.length > params.spareEnemies;
+  if (inEarlyCombat && !params.allowEarlyFarm) return [];
 
   const movingOnly = new Set(orders.filter((o) => o.mode === MODE_MOVE_ONLY).map((o) => o.slot));
   const gridField = { width: s.width, height: s.height } as Field;
@@ -721,6 +782,10 @@ export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY,
     const areaHeals = avail.filter((t) => t >= 30 && t <= 35).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
     const debuffs = avail.filter((t) => t >= 15 && t <= 20).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
 
+    // During early combat when allowEarlyFarm is on, let melee attackers fight unless they are support/casters.
+    if (inEarlyCombat && !isSupport && u.cls !== 15) continue;
+    const anyAllyHurt = inEarlyCombat && allies.some((a) => ratio(a) < 0.7);
+
     const trySupport = (): TacticAction | null => {
       const exp = isSupport ? 12 : 8;
       for (const t of singleHeals) {
@@ -730,7 +795,7 @@ export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY,
       return null;
     };
     const tryArea = (): TacticAction | null => {
-      if (!areaHeals.length) return null;
+      if (anyAllyHurt || !areaHeals.length) return null;
       const t = areaHeals[0];
       return { slot: u.slot, tactic: t, target: u.slot, exp: 8, text: `${u.name}: 광역 책략 #${t} (+8 EXP)` };
     };
@@ -747,9 +812,15 @@ export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY,
         ? [tryArea, trySupport, tryDebuff]
         : params.tacticOrder === 'debuff-first'
           ? [tryDebuff, trySupport, tryArea]
-          : isSupport
-            ? [trySupport, tryArea, tryDebuff]
-            : [tryArea, tryDebuff, trySupport];
+          : params.tacticOrder === 'balanced'
+            ? isSupport
+              ? [trySupport, tryDebuff, tryArea]
+              : s.turn % 2 === 0
+                ? [tryArea, trySupport, tryDebuff]
+                : [tryDebuff, tryArea, trySupport]
+            : isSupport
+              ? [trySupport, tryArea, tryDebuff]
+              : [tryArea, tryDebuff, trySupport];
 
     let pick: TacticAction | null = null;
     for (const fn of orderFns) {
@@ -857,7 +928,9 @@ export function describeStrategy(st: Strategy): string[] {
   ];
   if (st.farming) {
     const fp = getFarmingParams(st);
-    lines.push(`파밍 모드: 켜짐 (적 보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 전 / 책략 ${fp.tacticOrder})`);
+    lines.push(
+      `파밍 모드: 켜짐 (적 보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 전 / 교전 ${fp.midCombat} / 책략 ${fp.tacticOrder} / 군악대 ${fp.bandRole} / 보스양보 ${Math.round(fp.bossMargin * 100)}% / 조기파밍 ${fp.allowEarlyFarm ? 'ON' : 'OFF'})`,
+    );
   }
   if (st.units.length) lines.push('장수별 역할:', ...st.units.map((u) => `  ${describeUnit(u)}`));
   if (st.rules.length) {

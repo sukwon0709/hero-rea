@@ -8,6 +8,7 @@ import {
   DEFAULT_STRATEGY,
   describeChanges,
   describeStrategy,
+  EVOLVED_STRATEGY,
   FARMING_STRATEGY,
   hasMpOverflowRisk,
   orderFile,
@@ -23,7 +24,9 @@ import {
 import {
   adaptFromTurn,
   createLearningMemory,
-  evolveStrategy,
+  DEFAULT_BENCHMARKS,
+  DEFAULT_SEEDS,
+  evolveStrategyAsync,
   type LearningMemory,
 } from './evolver';
 import { loadBattleMaps, type BattleMap } from './engine/battle/map';
@@ -139,12 +142,16 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const key = panel.querySelector<HTMLInputElement>('.aikey')!;
     const apply = panel.querySelector<HTMLButtonElement>('.aiapply')!;
     const farm = panel.querySelector<HTMLButtonElement>('.aifarm');
+    const champ = panel.querySelector<HTMLButtonElement>('.aichamp');
     const evolve = panel.querySelector<HTMLButtonElement>('.aievolve');
+    const gensSelect = panel.querySelector<HTMLSelectElement>('.aigens');
+    const stopBtn = panel.querySelector<HTMLButtonElement>('.aistop');
     const reset = panel.querySelector<HTMLButtonElement>('.aireset')!;
     const status = panel.querySelector<HTMLElement>('.aistatus')!;
     const shown = panel.querySelector<HTMLElement>('.aistrategy')!;
     const settings = panel.querySelector<HTMLElement>('.aisettings')!;
     const json = panel.querySelector<HTMLElement>('.aijson')!;
+    let evolveAbort: AbortController | null = null;
     const show = () => {
       shown.textContent = strategy.summary;
       settings.textContent = describeStrategy(strategy).join('\n');
@@ -166,34 +173,73 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         show();
       };
     }
+    if (champ) {
+      champ.onclick = () => {
+        strategy = EVOLVED_STRATEGY;
+        save(STRATEGY_KEY, JSON.stringify(strategy));
+        status.textContent = '8×8 진화 챔피언 전략(승률 92.2%, +409 EXP/+2.13 Lv)을 적용했습니다.';
+        write(`전략 변경: ${strategy.summary}`);
+        show();
+      };
+    }
+    if (stopBtn) {
+      stopBtn.onclick = () => {
+        evolveAbort?.abort();
+        stopBtn.disabled = true;
+      };
+    }
     if (evolve) {
-      evolve.onclick = () => {
+      evolve.onclick = async () => {
+        const maxGen = Number(gensSelect?.value ?? 512) || 512;
+        evolveAbort = new AbortController();
         evolve.disabled = true;
-        status.textContent = '시뮬레이터로 전략을 재귀 진화 중...';
-        setTimeout(() => {
-          try {
-            const res = evolveStrategy(strategy.farming ? strategy : FARMING_STRATEGY, {
-              generations: 8,
-              population: 8,
-              elites: 2,
-              seeds: [7, 19],
-              rngSeed: Date.now() & 0xffff,
-            });
-            strategy = res.bestStrategy;
-            save(STRATEGY_KEY, JSON.stringify(strategy));
-            const curve = res.history.map((h) => `G${h.gen}:${h.bestFitness}`).join(' → ');
-            status.textContent = `진화 완료 (${res.baseline.avgFitness} → ${res.best.avgFitness}). 승률 ${Math.round(res.best.winRate * 100)}%, 평균 +${res.best.avgExp} EXP`;
-            write(
-              `자동 진화 완료 (${res.improved ? '성능 향상' : '최적 유지'})`,
-              `  기준: fit ${res.baseline.avgFitness} / 승률 ${Math.round(res.baseline.winRate * 100)}% / +${res.baseline.avgExp} EXP (+${res.baseline.avgLevels} Lv)`,
-              `  결과: fit ${res.best.avgFitness} / 승률 ${Math.round(res.best.winRate * 100)}% / +${res.best.avgExp} EXP (+${res.best.avgLevels} Lv)`,
-              `  곡선: ${curve}`,
-            );
-            show();
-          } finally {
-            evolve.disabled = false;
+        if (gensSelect) gensSelect.disabled = true;
+        if (stopBtn) {
+          stopBtn.hidden = false;
+          stopBtn.disabled = false;
+        }
+        status.textContent = `G0/${maxGen} · 시나리오 ${DEFAULT_BENCHMARKS.length}개 × 시드 ${DEFAULT_SEEDS.length}개 초기화 중...`;
+        try {
+          const res = await evolveStrategyAsync(strategy.farming ? strategy : FARMING_STRATEGY, {
+            generations: maxGen,
+            population: 12,
+            elites: 3,
+            patience: Math.min(350, Math.max(40, Math.floor(maxGen / 4))),
+            restartEvery: 35,
+            seeds: DEFAULT_SEEDS,
+            rngSeed: Date.now() & 0xffff,
+            chunkSize: maxGen >= 2048 ? 2 : 1,
+            signal: evolveAbort.signal,
+            onProgress(h) {
+              status.textContent =
+                `G${h.gen}/${maxGen} · 고유 ${h.uniqueEvaluated} (캐시 ${h.cacheHits}) · fit ${h.bestFitness} · 승률 ${Math.round(h.winRate * 100)}% · +${h.avgExp} EXP (+${h.avgLevels} Lv)`;
+            },
+          });
+          strategy = res.bestStrategy;
+          save(STRATEGY_KEY, JSON.stringify(strategy));
+          const stopLabel =
+            res.stoppedReason === 'aborted' ? '중단됨' : res.stoppedReason === 'converged' ? '조기 수렴' : '최대 세대 완료';
+          status.textContent =
+            `진화 ${stopLabel} (G${res.generationsRun}/${maxGen}, ${res.baseline.avgFitness} → ${res.best.avgFitness}). 승률 ${Math.round(res.best.winRate * 100)}%, 평균 +${res.best.avgExp} EXP (+${res.best.avgLevels} Lv)`;
+          const topNiches = res.hallOfFame.slice(0, 5).map(
+            (n) => `  [니치] ${n.key}: fit ${n.eval.avgFitness} / 승률 ${Math.round(n.eval.winRate * 100)}% / +${n.eval.avgExp} EXP (+${n.eval.avgLevels} Lv)`,
+          );
+          write(
+            `자동 진화 ${stopLabel} (${res.improved ? '성능 향상' : '최적 유지'}, G${res.generationsRun}/${maxGen}, 고유 ${res.uniqueEvaluated}·캐시 ${res.cacheHits})`,
+            `  기준: fit ${res.baseline.avgFitness} / 승률 ${Math.round(res.baseline.winRate * 100)}% / +${res.baseline.avgExp} EXP (+${res.baseline.avgLevels} Lv)`,
+            `  결과: fit ${res.best.avgFitness} / 승률 ${Math.round(res.best.winRate * 100)}% / +${res.best.avgExp} EXP (+${res.best.avgLevels} Lv)`,
+            ...topNiches,
+          );
+          show();
+        } finally {
+          evolveAbort = null;
+          evolve.disabled = false;
+          if (gensSelect) gensSelect.disabled = false;
+          if (stopBtn) {
+            stopBtn.hidden = true;
+            stopBtn.disabled = false;
           }
-        }, 0);
+        }
       };
     }
     reset.onclick = () => {

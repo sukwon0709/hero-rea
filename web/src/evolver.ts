@@ -1,26 +1,31 @@
 // Recursive self-evolving strategy optimizer for hero-rea.
 //
 // Reuses the repository's exact TypeScript battle engine (engine/battle/*) to:
-//   1. Simulate full multi-turn battles deterministically (simulateBattle).
-//   2. Evolve Strategy + FarmingParams across generations via elitist (mu + lambda) ES
-//      with adaptive decaying mutations (evolveStrategy).
+//   1. Simulate full multi-turn battles deterministically across diverse scenarios & seeds.
+//   2. Evolve Strategy + FarmingParams up to 8192 generations via elitist (mu + lambda) ES
+//      with genome memoization caching, periodic hyper-mutation restarts, and a diverse niche
+//      Hall of Fame archive (support-first / area-first / debuff-first / balanced).
 //   3. Adapt live strategies recursively turn-by-turn and battle-by-battle from real
-//      AISTATE.BIN snapshots (adaptFromTurn / recordBattleOutcome).
+//      AISTATE.BIN snapshots (adaptFromTurn).
 
 import {
+  BAND_ROLES,
   decide,
   decideActions,
   DEFAULT_FARMING_PARAMS,
   FARMING_STRATEGY,
+  FOCUS_RULES,
   hasMpOverflowRisk,
+  MID_COMBAT_MODES,
+  TACTIC_ORDERS,
+  type BandRole,
   type BattleState,
   type BattleUnit,
   type FarmingParams,
   type FocusRule,
+  type MidCombatMode,
   type Strategy,
   type TacticOrder,
-  FOCUS_RULES,
-  TACTIC_ORDERS,
 } from './commander';
 import { actionOrder, aiTakeTurn, createAiState, rebuildUnitMap } from './engine/battle/ai';
 import { castTactic, unitLeaves } from './engine/battle/combat';
@@ -106,7 +111,15 @@ export interface GenerationLog {
   avgExp: number;
   avgLevels: number;
   avgTurns: number;
+  uniqueEvaluated: number;
+  cacheHits: number;
   bestStrategy: Strategy;
+}
+
+export interface NicheEntry {
+  key: string;
+  eval: EvalResult;
+  strategy: Strategy;
 }
 
 export interface EvolutionResult {
@@ -114,6 +127,11 @@ export interface EvolutionResult {
   baseline: EvalResult;
   best: EvalResult;
   history: GenerationLog[];
+  hallOfFame: NicheEntry[];
+  generationsRun: number;
+  uniqueEvaluated: number;
+  cacheHits: number;
+  stoppedReason: 'max-generations' | 'converged' | 'aborted';
   improved: boolean;
 }
 
@@ -121,9 +139,13 @@ export interface EvolutionOptions {
   generations?: number;
   population?: number;
   elites?: number;
+  patience?: number;
+  restartEvery?: number;
   seeds?: number[];
   rngSeed?: number;
   scenarios?: BattleScenario[];
+  onProgress?: (log: GenerationLog) => void;
+  signal?: AbortSignal;
 }
 
 export interface TurnSnapshot {
@@ -145,6 +167,8 @@ export interface LearningMemory {
   notes: string[];
 }
 
+export const DEFAULT_SEEDS = [7, 19, 31, 47, 83, 101, 137, 193];
+
 export function createLearningMemory(): LearningMemory {
   return {
     battlesPlayed: 0,
@@ -162,7 +186,6 @@ function makeLearnTable(): Uint8Array {
   const set = (tactic: number, cls: number, lvl: number) => {
     t[tactic * CLASS_COUNT + cls] = lvl;
   };
-  // Common EXP-farming tactics across support/caster classes
   for (const cls of [12, 18]) {
     set(21, cls, 1); // single morale heal
     set(24, cls, 1); // single HP heal
@@ -190,7 +213,7 @@ function makeTerrain(w: number, h: number, marks: [number, number, number][]): U
   return t;
 }
 
-/** Three representative multi-unit scenarios (skirmish, siege, and intel=94 Lv.99 cap trap). */
+/** Eight diverse multi-unit tactical scenarios covering clearing, farming, terrain, rain ambush, double-band, choke point, low-level power leveling, and Lv.98 cap trap. */
 export const DEFAULT_BENCHMARKS: BattleScenario[] = (() => {
   const learn = makeLearnTable();
   return [
@@ -277,6 +300,158 @@ export const DEFAULT_BENCHMARKS: BattleScenario[] = (() => {
         { slot: 17, name: '호위2', x: 7, y: 6, cls: 5, level: 45, lead: 65, force: 70, intel: 48 },
       ],
     },
+    {
+      id: 'river_ambush',
+      name: '우천 숲 기습전',
+      width: 13,
+      height: 11,
+      turnLimit: 22,
+      victoryBonusExp: 45,
+      weather: 4, // rain
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(13, 11, [
+        [1, 5, TERRAIN_VILLAGE],
+        [3, 4, TERRAIN_FOREST],
+        [3, 6, TERRAIN_FOREST],
+        [5, 5, TERRAIN_BARRACKS],
+        [7, 4, TERRAIN_FOREST],
+        [7, 6, TERRAIN_FOREST],
+        [10, 5, TERRAIN_FORTRESS],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 4, y: 5, cls: 1, level: 22, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '조운', x: 5, y: 4, cls: 7, level: 22, lead: 92, force: 96, intel: 76 },
+        { slot: 2, name: '군악대', x: 3, y: 5, cls: 12, level: 20, lead: 66, force: 40, intel: 80 },
+        { slot: 3, name: '주술사', x: 4, y: 6, cls: 15, level: 22, lead: 65, force: 42, intel: 90 },
+        { slot: 4, name: '위연', x: 5, y: 6, cls: 1, level: 21, lead: 82, force: 90, intel: 55 },
+        { slot: 15, name: '매복대장', x: 10, y: 5, cls: 4, level: 24, lead: 78, force: 76, intel: 62 },
+        { slot: 16, name: '매복병1', x: 7, y: 3, cls: 10, level: 19, lead: 62, force: 66, intel: 45 },
+        { slot: 17, name: '매복병2', x: 7, y: 7, cls: 10, level: 19, lead: 62, force: 66, intel: 45 },
+        { slot: 18, name: '적궁병1', x: 9, y: 4, cls: 4, level: 18, lead: 56, force: 58, intel: 45 },
+        { slot: 19, name: '적궁병2', x: 9, y: 6, cls: 4, level: 18, lead: 56, force: 58, intel: 45 },
+      ],
+    },
+    {
+      id: 'double_band',
+      name: '쌍군악대 배터리전',
+      width: 14,
+      height: 12,
+      turnLimit: 26,
+      victoryBonusExp: 50,
+      weather: 0,
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(14, 12, [
+        [2, 5, TERRAIN_FORTRESS],
+        [4, 5, TERRAIN_BARRACKS],
+        [3, 7, TERRAIN_VILLAGE],
+        [10, 5, TERRAIN_FORTRESS],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 4, y: 5, cls: 1, level: 18, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '군악대1', x: 3, y: 5, cls: 12, level: 22, lead: 68, force: 40, intel: 82 },
+        { slot: 2, name: '군악대2', x: 4, y: 6, cls: 12, level: 22, lead: 68, force: 40, intel: 82 },
+        { slot: 3, name: '수송대', x: 3, y: 6, cls: 18, level: 18, lead: 72, force: 42, intel: 78 },
+        { slot: 4, name: '주술사1', x: 3, y: 4, cls: 15, level: 18, lead: 62, force: 40, intel: 88 },
+        { slot: 5, name: '주술사2', x: 4, y: 4, cls: 15, level: 18, lead: 62, force: 40, intel: 88 },
+        { slot: 15, name: '수비대장', x: 10, y: 5, cls: 1, level: 20, lead: 82, force: 78, intel: 55 },
+        { slot: 16, name: '수비병1', x: 8, y: 4, cls: 1, level: 17, lead: 60, force: 60, intel: 42 },
+        { slot: 17, name: '수비병2', x: 8, y: 6, cls: 1, level: 17, lead: 60, force: 60, intel: 42 },
+        { slot: 18, name: '수비병3', x: 9, y: 5, cls: 3, level: 17, lead: 55, force: 58, intel: 42 },
+      ],
+    },
+    {
+      id: 'boss_gauntlet',
+      name: '고레벨 보스 결전',
+      width: 14,
+      height: 12,
+      turnLimit: 24,
+      victoryBonusExp: 60,
+      weather: 2,
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(14, 12, [
+        [2, 5, TERRAIN_FORTRESS],
+        [4, 4, TERRAIN_VILLAGE],
+        [5, 7, TERRAIN_BARRACKS],
+        [9, 5, TERRAIN_FOREST],
+        [11, 5, TERRAIN_FORTRESS],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 4, y: 5, cls: 2, level: 35, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '관우', x: 5, y: 4, cls: 8, level: 35, lead: 95, force: 97, intel: 78 },
+        { slot: 2, name: '장비', x: 5, y: 6, cls: 14, level: 35, lead: 86, force: 99, intel: 35 },
+        { slot: 3, name: '군악대', x: 3, y: 5, cls: 12, level: 32, lead: 70, force: 44, intel: 82 },
+        { slot: 4, name: '수송대', x: 3, y: 6, cls: 18, level: 32, lead: 72, force: 42, intel: 78 },
+        { slot: 5, name: '제갈량', x: 4, y: 6, cls: 15, level: 35, lead: 90, force: 38, intel: 99 },
+        { slot: 15, name: '대보스', x: 11, y: 5, cls: 8, level: 38, lead: 90, force: 92, intel: 72 },
+        { slot: 16, name: '친위1', x: 9, y: 4, cls: 8, level: 32, lead: 75, force: 78, intel: 55 },
+        { slot: 17, name: '친위2', x: 9, y: 6, cls: 8, level: 32, lead: 75, force: 78, intel: 55 },
+        { slot: 18, name: '투석1', x: 10, y: 3, cls: 5, level: 30, lead: 62, force: 70, intel: 50 },
+        { slot: 19, name: '투석2', x: 10, y: 7, cls: 5, level: 30, lead: 62, force: 70, intel: 50 },
+      ],
+    },
+    {
+      id: 'mountain_pass',
+      name: '협곡 방어전',
+      width: 14,
+      height: 11,
+      turnLimit: 24,
+      victoryBonusExp: 45,
+      weather: 0,
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(14, 11, [
+        [2, 5, TERRAIN_FORTRESS],
+        [4, 5, TERRAIN_BARRACKS],
+        [6, 3, TERRAIN_FOREST],
+        [6, 4, TERRAIN_FOREST],
+        [6, 6, TERRAIN_FOREST],
+        [6, 7, TERRAIN_FOREST],
+        [10, 5, TERRAIN_FORTRESS],
+        [8, 5, TERRAIN_VILLAGE],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 3, y: 5, cls: 1, level: 24, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '장비', x: 5, y: 5, cls: 14, level: 24, lead: 86, force: 99, intel: 35 },
+        { slot: 2, name: '황충', x: 4, y: 4, cls: 4, level: 24, lead: 84, force: 94, intel: 60 },
+        { slot: 3, name: '군악대', x: 3, y: 6, cls: 12, level: 22, lead: 68, force: 42, intel: 82 },
+        { slot: 4, name: '수송대', x: 2, y: 6, cls: 18, level: 22, lead: 70, force: 40, intel: 78 },
+        { slot: 15, name: '협곡장수', x: 10, y: 5, cls: 7, level: 25, lead: 82, force: 82, intel: 58 },
+        { slot: 16, name: '돌격기병1', x: 8, y: 4, cls: 7, level: 21, lead: 64, force: 68, intel: 45 },
+        { slot: 17, name: '돌격기병2', x: 8, y: 6, cls: 7, level: 21, lead: 64, force: 68, intel: 45 },
+        { slot: 18, name: '적노병', x: 9, y: 5, cls: 4, level: 21, lead: 58, force: 62, intel: 46 },
+      ],
+    },
+    {
+      id: 'low_level_power',
+      name: '저레벨 급성장전',
+      width: 12,
+      height: 11,
+      turnLimit: 26,
+      victoryBonusExp: 35,
+      weather: 0,
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(12, 11, [
+        [2, 5, TERRAIN_VILLAGE],
+        [4, 5, TERRAIN_BARRACKS],
+        [7, 3, TERRAIN_FOREST],
+        [7, 7, TERRAIN_FOREST],
+        [9, 5, TERRAIN_FORTRESS],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 3, y: 5, cls: 0, level: 6, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '관평', x: 4, y: 4, cls: 0, level: 5, lead: 72, force: 76, intel: 55 },
+        { slot: 2, name: '군악대', x: 3, y: 6, cls: 12, level: 16, lead: 68, force: 42, intel: 80 },
+        { slot: 3, name: '수송대', x: 2, y: 6, cls: 18, level: 16, lead: 70, force: 40, intel: 78 },
+        { slot: 4, name: '책사', x: 4, y: 6, cls: 15, level: 6, lead: 62, force: 40, intel: 86 },
+        { slot: 15, name: '토벌대장', x: 9, y: 5, cls: 1, level: 12, lead: 74, force: 70, intel: 52 },
+        { slot: 16, name: '도적1', x: 7, y: 4, cls: 10, level: 8, lead: 54, force: 58, intel: 40 },
+        { slot: 17, name: '도적2', x: 7, y: 6, cls: 10, level: 8, lead: 54, force: 58, intel: 40 },
+      ],
+    },
   ];
 })();
 
@@ -335,16 +510,17 @@ function toBattleState(
   };
 }
 
+/** Fitness tuned for: Clear first, maximize Levels & EXP gained, keep survivors, zero overflows. */
 function calcFitness(m: Omit<SimMetrics, 'fitness'>): number {
   return (
-    (m.won ? 10000 : 0) +
-    m.survivors * 450 +
-    m.totalLevels * 320 +
-    m.totalExp * 1.6 +
-    (m.won ? Math.min(m.turnsUsed, m.turnLimit - 1) * 12 : 0) -
-    m.mpOverflowCount * 5000 -
-    (m.timeout ? 2500 : 0) -
-    (!m.won ? Math.round(m.commanderHpRatio * 1200) : 0)
+    (m.won ? 15000 : 0) +
+    m.survivors * 500 +
+    m.totalLevels * 900 +
+    m.totalExp * 6.0 +
+    (m.won ? Math.min(m.turnsUsed, m.turnLimit - 1) * 14 : 0) -
+    m.mpOverflowCount * 10000 -
+    (m.timeout ? 4000 : 0) -
+    (!m.won ? Math.round(m.commanderHpRatio * 1500) : 0)
   );
 }
 
@@ -403,7 +579,6 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
   const aiState = createAiState(field, rng, NO_ITEMS, scenario.learn, scenario.weather);
   const state = Object.assign(aiState, { closeup: false, officerIds });
 
-  const leaderInitOfficer = units[scenario.leaderSlot].officer;
   const commanderSlot = 15;
   const commanderInitMax = units[commanderSlot].status === Status.Field ? maxHp(officers[units[commanderSlot].officer]) : 1;
 
@@ -514,7 +689,6 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
     lost = true;
   }
 
-  // Victory bonus EXP to all surviving player units on the field (docs/BATTLE.md 4a30)
   if (won && scenario.victoryBonusExp > 0) {
     for (const slot of playerSlots) {
       const u = units[slot];
@@ -544,9 +718,6 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
       ? Math.max(0, officers[units[commanderSlot].officer].hp / commanderInitMax)
       : 0;
 
-  // Keep lint-friendly reference for leader check
-  void leaderInitOfficer;
-
   const base: Omit<SimMetrics, 'fitness'> = {
     won,
     timeout,
@@ -563,11 +734,11 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
   return { ...base, fitness: calcFitness(base) };
 }
 
-/** Evaluates a strategy across multiple scenarios and RNG seeds. */
+/** Evaluates a strategy across scenarios and RNG seeds. */
 export function evaluateStrategy(
   strategy: Strategy,
   scenarios: BattleScenario[] = DEFAULT_BENCHMARKS,
-  seeds: number[] = [7, 19],
+  seeds: number[] = DEFAULT_SEEDS,
 ): EvalResult {
   let fitness = 0;
   let wins = 0;
@@ -606,96 +777,298 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
+function fpOf(st: Strategy): Required<FarmingParams> {
+  return { ...DEFAULT_FARMING_PARAMS, ...(st.farmingParams ?? {}) };
+}
+
+/** Discrete canonical genome key for fast memoized evaluation across thousands of generations. */
+export function genomeKey(st: Strategy): string {
+  const fp = fpOf(st);
+  return [
+    st.focus,
+    st.chaseRange,
+    Math.round(st.retreatAt * 20),
+    Math.round(st.leaderRetreatAt * 20),
+    fp.spareEnemies,
+    fp.finishTurns,
+    fp.tacticOrder,
+    fp.bandRole,
+    Math.round(fp.bossMargin * 20),
+    fp.allowEarlyFarm ? 1 : 0,
+    fp.midCombat,
+  ].join('|');
+}
+
+function nicheKey(st: Strategy): string {
+  const fp = fpOf(st);
+  return `${fp.midCombat}|${fp.tacticOrder}|early:${fp.allowEarlyFarm ? 1 : 0}|band:${fp.bandRole}`;
+}
+
 function cloneStrategy(st: Strategy): Strategy {
   return {
     ...st,
-    farmingParams: { ...(st.farmingParams ?? DEFAULT_FARMING_PARAMS) },
+    farmingParams: fpOf(st),
     units: st.units.map((u) => ({ ...u })),
     rules: st.rules.map((r) => ({ ...r, when: r.when.map((c) => ({ ...c })), units: r.units.map((u) => ({ ...u })) })),
     ignored: [...st.ignored],
   };
 }
 
+function quantize(v: number, step = 0.05): number {
+  return Number((Math.round(v / step) * step).toFixed(2));
+}
+
+function randomStrategy(base: Strategy, rng: Rng): Strategy {
+  const s = cloneStrategy(base);
+  s.farming = true;
+  s.focus = FOCUS_RULES[rng.rand(FOCUS_RULES.length)] as FocusRule;
+  s.chaseRange = 1 + rng.rand(24);
+  s.retreatAt = quantize(rng.rand(16) * 0.05);
+  s.leaderRetreatAt = quantize(rng.rand(18) * 0.05);
+  s.farmingParams = {
+    spareEnemies: 1 + rng.rand(4),
+    finishTurns: 1 + rng.rand(8),
+    tacticOrder: TACTIC_ORDERS[rng.rand(TACTIC_ORDERS.length)] as TacticOrder,
+    bandRole: BAND_ROLES[rng.rand(BAND_ROLES.length)] as BandRole,
+    bossMargin: quantize(0.15 + rng.rand(8) * 0.05),
+    allowEarlyFarm: rng.rand(2) === 1,
+    midCombat: MID_COMBAT_MODES[rng.rand(MID_COMBAT_MODES.length)] as MidCombatMode,
+  };
+  return s;
+}
+
 function mutateStrategy(parent: Strategy, rng: Rng, scale: number): Strategy {
   const s = cloneStrategy(parent);
-  const fp = s.farmingParams!;
+  const fp = fpOf(s);
   const step = (mag: number) => (rng.rand(201) / 100 - 1) * mag * scale;
 
   s.farming = true;
-  if (rng.rand(100) < 60) s.retreatAt = Number(clamp(s.retreatAt + step(0.22), 0.15, 0.75).toFixed(2));
-  if (rng.rand(100) < 60) s.leaderRetreatAt = Number(clamp(s.leaderRetreatAt + step(0.22), 0.25, 0.85).toFixed(2));
-  if (rng.rand(100) < 55) s.chaseRange = Math.round(clamp(s.chaseRange + step(6), 3, 20));
-  if (rng.rand(100) < 55) fp.spareEnemies = Math.round(clamp(fp.spareEnemies + step(2), 1, 4));
-  if (rng.rand(100) < 60) fp.finishTurns = Math.round(clamp(fp.finishTurns + step(3), 1, 8));
-  if (rng.rand(100) < 35) fp.tacticOrder = TACTIC_ORDERS[rng.rand(TACTIC_ORDERS.length)] as TacticOrder;
-  if (rng.rand(100) < 25) s.focus = FOCUS_RULES[rng.rand(FOCUS_RULES.length)] as FocusRule;
+  if (rng.rand(100) < 60) s.retreatAt = quantize(clamp(s.retreatAt + step(0.25), 0, 0.75));
+  if (rng.rand(100) < 60) s.leaderRetreatAt = quantize(clamp(s.leaderRetreatAt + step(0.25), 0, 0.85));
+  if (rng.rand(100) < 55) s.chaseRange = Math.round(clamp(s.chaseRange + step(8), 1, 24));
+  if (rng.rand(100) < 55) fp.spareEnemies = Math.round(clamp(fp.spareEnemies + step(2.5), 1, 4));
+  if (rng.rand(100) < 60) fp.finishTurns = Math.round(clamp(fp.finishTurns + step(3.5), 1, 8));
+  if (rng.rand(100) < 40) fp.tacticOrder = TACTIC_ORDERS[rng.rand(TACTIC_ORDERS.length)] as TacticOrder;
+  if (rng.rand(100) < 35) fp.bandRole = BAND_ROLES[rng.rand(BAND_ROLES.length)] as BandRole;
+  if (rng.rand(100) < 40) fp.bossMargin = quantize(clamp(fp.bossMargin + step(0.2), 0.15, 0.5));
+  if (rng.rand(100) < 35) fp.allowEarlyFarm = !fp.allowEarlyFarm;
+  if (rng.rand(100) < 40) fp.midCombat = MID_COMBAT_MODES[rng.rand(MID_COMBAT_MODES.length)] as MidCombatMode;
+  if (rng.rand(100) < 30) s.focus = FOCUS_RULES[rng.rand(FOCUS_RULES.length)] as FocusRule;
+  s.farmingParams = fp;
   return s;
 }
 
 function formatSummary(st: Strategy, res: EvalResult): string {
-  const fp = st.farmingParams ?? DEFAULT_FARMING_PARAMS;
-  return `진화 전략: 승률 ${Math.round(res.winRate * 100)}%, 평균 +${res.avgExp} EXP (+${res.avgLevels} Lv) · 적보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 / 책략 ${fp.tacticOrder}`;
+  const fp = fpOf(st);
+  return `진화 전략: 승률 ${Math.round(res.winRate * 100)}%, 평균 +${res.avgExp} EXP (+${res.avgLevels} Lv) · 교전 ${fp.midCombat} / 적보존 ${fp.spareEnemies}기 / 마무리 ${fp.finishTurns}턴 / ${fp.tacticOrder} / 군악대 ${fp.bandRole} / 조기파밍 ${fp.allowEarlyFarm ? 'ON' : 'OFF'}`;
 }
 
-/**
- * Runs an elitist (mu + lambda) evolutionary optimization loop with decaying mutation scale.
- * Pure, deterministic, fast (runs comfortably inside a browser button click).
- */
-export function evolveStrategy(seedStrategy: Strategy = FARMING_STRATEGY, opts: EvolutionOptions = {}): EvolutionResult {
-  const generations = opts.generations ?? 10;
-  const population = opts.population ?? 8;
-  const elites = Math.max(1, Math.min(opts.elites ?? 2, population - 1));
-  const seeds = opts.seeds ?? [7, 19];
+interface EvolutionRunnerState {
+  gen: number;
+  maxGen: number;
+  population: number;
+  elites: number;
+  patience: number;
+  restartEvery: number;
+  stagnant: number;
+  rng: Rng;
+  scenarios: BattleScenario[];
+  seeds: number[];
+  cache: Map<string, EvalResult>;
+  cacheHits: number;
+  hall: Map<string, NicheEntry>;
+  pool: { strategy: Strategy; eval: EvalResult }[];
+  baseline: EvalResult;
+  globalBest: { strategy: Strategy; eval: EvalResult };
+  history: GenerationLog[];
+  seedBase: Strategy;
+}
+
+function createRunner(seedStrategy: Strategy, opts: EvolutionOptions): EvolutionRunnerState {
+  const maxGen = Math.max(1, opts.generations ?? 64);
+  const population = Math.max(4, opts.population ?? 12);
+  const elites = Math.max(1, Math.min(opts.elites ?? 3, population - 1));
+  const patience = opts.patience ?? Math.max(60, Math.min(800, Math.floor(maxGen / 4)));
+  const restartEvery = opts.restartEvery ?? 40;
+  const seeds = opts.seeds ?? DEFAULT_SEEDS;
   const scenarios = opts.scenarios ?? DEFAULT_BENCHMARKS;
   const rng = new Rng(opts.rngSeed ?? 2026);
+  const cache = new Map<string, EvalResult>();
+  const hall = new Map<string, NicheEntry>();
+  const seedBase = cloneStrategy({ ...seedStrategy, farming: true });
 
-  const seed = cloneStrategy({ ...seedStrategy, farming: true });
-  const baseline = evaluateStrategy(seed, scenarios, seeds);
+  const state: EvolutionRunnerState = {
+    gen: 0,
+    maxGen,
+    population,
+    elites,
+    patience,
+    restartEvery,
+    stagnant: 0,
+    rng,
+    scenarios,
+    seeds,
+    cache,
+    cacheHits: 0,
+    hall,
+    pool: [],
+    baseline: { avgFitness: 0, winRate: 0, avgExp: 0, avgLevels: 0, avgTurns: 0, avgSurvivors: 0, totalOverflows: 0 },
+    globalBest: { strategy: seedBase, eval: { avgFitness: -Infinity, winRate: 0, avgExp: 0, avgLevels: 0, avgTurns: 0, avgSurvivors: 0, totalOverflows: 0 } },
+    history: [],
+    seedBase,
+  };
 
-  let pool: { strategy: Strategy; eval: EvalResult }[] = [{ strategy: seed, eval: baseline }];
-  while (pool.length < population) {
-    const m = mutateStrategy(seed, rng, 1.0);
-    pool.push({ strategy: m, eval: evaluateStrategy(m, scenarios, seeds) });
+  const ev = evalCached(state, seedBase);
+  state.baseline = ev;
+  state.globalBest = { strategy: cloneStrategy(seedBase), eval: ev };
+  state.pool.push({ strategy: seedBase, eval: ev });
+
+  // Seed diverse initial population covering tacticOrder, midCombat, allowEarlyFarm, and bandRole niches
+  for (let i = 0; i < TACTIC_ORDERS.length && state.pool.length < population; i++) {
+    const s = cloneStrategy(seedBase);
+    s.farmingParams = {
+      ...fpOf(s),
+      tacticOrder: TACTIC_ORDERS[i],
+      midCombat: MID_COMBAT_MODES[i % MID_COMBAT_MODES.length],
+      bandRole: BAND_ROLES[i % BAND_ROLES.length],
+      allowEarlyFarm: i % 2 === 1,
+    };
+    state.pool.push({ strategy: s, eval: evalCached(state, s) });
   }
-  pool.sort((a, b) => b.eval.avgFitness - a.eval.avgFitness);
+  while (state.pool.length < population) {
+    const r = randomStrategy(seedBase, rng);
+    state.pool.push({ strategy: r, eval: evalCached(state, r) });
+  }
+  state.pool.sort((a, b) => b.eval.avgFitness - a.eval.avgFitness);
+  if (state.pool[0].eval.avgFitness > state.globalBest.eval.avgFitness) state.globalBest = state.pool[0];
+  return state;
+}
 
-  const history: GenerationLog[] = [];
-  let globalBest = pool[0];
+function evalCached(rs: EvolutionRunnerState, st: Strategy): EvalResult {
+  const k = genomeKey(st);
+  const hit = rs.cache.get(k);
+  if (hit) {
+    rs.cacheHits++;
+    return hit;
+  }
+  const ev = evaluateStrategy(st, rs.scenarios, rs.seeds);
+  rs.cache.set(k, ev);
+  const nk = nicheKey(st);
+  const prev = rs.hall.get(nk);
+  if (!prev || ev.avgFitness > prev.eval.avgFitness) {
+    rs.hall.set(nk, { key: nk, eval: ev, strategy: cloneStrategy(st) });
+  }
+  return ev;
+}
 
-  for (let gen = 1; gen <= generations; gen++) {
-    const scale = Math.max(0.25, 1 - (gen - 1) / Math.max(1, generations));
-    const next = pool.slice(0, elites);
-    while (next.length < population) {
-      const parent = next[rng.rand(elites)].strategy;
-      const child = mutateStrategy(parent, rng, scale);
-      next.push({ strategy: child, eval: evaluateStrategy(child, scenarios, seeds) });
-    }
-    next.sort((a, b) => b.eval.avgFitness - a.eval.avgFitness);
-    pool = next;
-    if (pool[0].eval.avgFitness > globalBest.eval.avgFitness) globalBest = pool[0];
+function stepGeneration(rs: EvolutionRunnerState): GenerationLog {
+  rs.gen++;
+  const hyper = rs.stagnant > 0 && rs.stagnant % rs.restartEvery === 0;
+  const scale = hyper ? 1.0 : Math.max(0.2, 1 - (rs.gen - 1) / Math.max(1, rs.maxGen));
+  const next = rs.pool.slice(0, rs.elites);
 
-    const avgFit = Math.round(pool.reduce((a, p) => a + p.eval.avgFitness, 0) / pool.length);
-    history.push({
-      gen,
-      bestFitness: globalBest.eval.avgFitness,
-      avgFitness: avgFit,
-      winRate: globalBest.eval.winRate,
-      avgExp: globalBest.eval.avgExp,
-      avgLevels: globalBest.eval.avgLevels,
-      avgTurns: globalBest.eval.avgTurns,
-      bestStrategy: cloneStrategy(globalBest.strategy),
-    });
+  while (next.length < rs.population) {
+    const child =
+      hyper && next.length >= rs.elites + 1
+        ? randomStrategy(rs.seedBase, rs.rng)
+        : rs.rng.rand(100) < 18
+          ? randomStrategy(rs.seedBase, rs.rng)
+          : mutateStrategy(next[rs.rng.rand(rs.elites)].strategy, rs.rng, scale);
+    next.push({ strategy: child, eval: evalCached(rs, child) });
+  }
+  next.sort((a, b) => b.eval.avgFitness - a.eval.avgFitness);
+  rs.pool = next;
+
+  if (rs.pool[0].eval.avgFitness > rs.globalBest.eval.avgFitness) {
+    rs.globalBest = { strategy: cloneStrategy(rs.pool[0].strategy), eval: rs.pool[0].eval };
+    rs.stagnant = 0;
+  } else {
+    rs.stagnant++;
   }
 
-  const bestStrategy = cloneStrategy(globalBest.strategy);
-  bestStrategy.summary = formatSummary(bestStrategy, globalBest.eval);
+  const avgFit = Math.round(rs.pool.reduce((a, p) => a + p.eval.avgFitness, 0) / rs.pool.length);
+  const log: GenerationLog = {
+    gen: rs.gen,
+    bestFitness: rs.globalBest.eval.avgFitness,
+    avgFitness: avgFit,
+    winRate: rs.globalBest.eval.winRate,
+    avgExp: rs.globalBest.eval.avgExp,
+    avgLevels: rs.globalBest.eval.avgLevels,
+    avgTurns: rs.globalBest.eval.avgTurns,
+    uniqueEvaluated: rs.cache.size,
+    cacheHits: rs.cacheHits,
+    bestStrategy: cloneStrategy(rs.globalBest.strategy),
+  };
+  rs.history.push(log);
+  return log;
+}
+
+function finalizeResult(
+  rs: EvolutionRunnerState,
+  stoppedReason: EvolutionResult['stoppedReason'],
+): EvolutionResult {
+  const bestStrategy = cloneStrategy(rs.globalBest.strategy);
+  bestStrategy.summary = formatSummary(bestStrategy, rs.globalBest.eval);
+  const hallOfFame = [...rs.hall.values()].sort((a, b) => b.eval.avgFitness - a.eval.avgFitness);
   return {
     bestStrategy,
-    baseline,
-    best: globalBest.eval,
-    history,
-    improved: globalBest.eval.avgFitness > baseline.avgFitness,
+    baseline: rs.baseline,
+    best: rs.globalBest.eval,
+    history: rs.history,
+    hallOfFame,
+    generationsRun: rs.gen,
+    uniqueEvaluated: rs.cache.size,
+    cacheHits: rs.cacheHits,
+    stoppedReason,
+    improved: rs.globalBest.eval.avgFitness > rs.baseline.avgFitness,
   };
+}
+
+/** Synchronous evolution (ideal for CLI, Node, and Vitest). Supports up to 8192+ generations with memoization & plateau early stop. */
+export function evolveStrategy(seedStrategy: Strategy = FARMING_STRATEGY, opts: EvolutionOptions = {}): EvolutionResult {
+  const rs = createRunner(seedStrategy, opts);
+  let reason: EvolutionResult['stoppedReason'] = 'max-generations';
+  while (rs.gen < rs.maxGen) {
+    if (opts.signal?.aborted) {
+      reason = 'aborted';
+      break;
+    }
+    const log = stepGeneration(rs);
+    opts.onProgress?.(log);
+    if (rs.patience > 0 && rs.stagnant >= rs.patience) {
+      reason = 'converged';
+      break;
+    }
+  }
+  return finalizeResult(rs, reason);
+}
+
+/** Non-blocking chunked evolution for the browser UI (yields to the event loop between chunks). */
+export async function evolveStrategyAsync(
+  seedStrategy: Strategy = FARMING_STRATEGY,
+  opts: EvolutionOptions & { chunkSize?: number } = {},
+): Promise<EvolutionResult> {
+  const rs = createRunner(seedStrategy, opts);
+  const chunkSize = Math.max(1, opts.chunkSize ?? 8);
+  let reason: EvolutionResult['stoppedReason'] = 'max-generations';
+  while (rs.gen < rs.maxGen) {
+    if (opts.signal?.aborted) {
+      reason = 'aborted';
+      break;
+    }
+    let lastLog: GenerationLog | null = null;
+    for (let i = 0; i < chunkSize && rs.gen < rs.maxGen; i++) {
+      lastLog = stepGeneration(rs);
+      if (rs.patience > 0 && rs.stagnant >= rs.patience) {
+        reason = 'converged';
+        break;
+      }
+    }
+    if (lastLog) opts.onProgress?.(lastLog);
+    if (reason !== 'max-generations') break;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  return finalizeResult(rs, reason);
 }
 
 /**
@@ -712,7 +1085,7 @@ export function adaptFromTurn(
   if (!current.farming) return { strategy: current, memory: mem, notes };
 
   const st = cloneStrategy(current);
-  const fp: FarmingParams = st.farmingParams ?? { ...DEFAULT_FARMING_PARAMS };
+  const fp: Required<FarmingParams> = fpOf(st);
   st.farmingParams = fp;
 
   const cmd = s.enemies.find((e) => e.slot === PLAYER_SLOTS);
@@ -726,7 +1099,6 @@ export function adaptFromTurn(
   };
 
   const prev = mem.lastSnapshot;
-  // Detect a new battle starting (turn dropped back down) -> record previous battle outcome!
   if (prev && snap.turn < prev.turn) {
     mem.battlesPlayed++;
     const likelyTimeout = prev.turnLimit > 0 && prev.turn + 1 >= prev.turnLimit && prev.enemiesCount > 0;
@@ -750,10 +1122,9 @@ export function adaptFromTurn(
     const expGain = snap.totalExp - prev.totalExp;
     const lostUnits = Math.max(0, prev.oursCount - snap.oursCount);
 
-    // 1) Ally retreated -> become more defensive automatically
     if (lostUnits > 0) {
-      const nextRetreat = Number(clamp(st.retreatAt + 0.05, 0.2, 0.75).toFixed(2));
-      const nextLeader = Number(clamp(st.leaderRetreatAt + 0.05, 0.3, 0.85).toFixed(2));
+      const nextRetreat = quantize(clamp(st.retreatAt + 0.05, 0.2, 0.75));
+      const nextLeader = quantize(clamp(st.leaderRetreatAt + 0.05, 0.3, 0.85));
       if (nextRetreat !== st.retreatAt || nextLeader !== st.leaderRetreatAt) {
         st.retreatAt = nextRetreat;
         st.leaderRetreatAt = nextLeader;
@@ -761,7 +1132,6 @@ export function adaptFromTurn(
       }
     }
 
-    // 2) EXP stalled while enemies remain -> rotate tactic priority
     if (expGain <= 0 && snap.enemiesCount <= fp.spareEnemies && s.ours.some((u) => u.level < 99 && !hasMpOverflowRisk(u))) {
       mem.stalledTurns++;
       if (mem.stalledTurns >= 2) {
@@ -774,7 +1144,6 @@ export function adaptFromTurn(
       mem.stalledTurns = 0;
     }
 
-    // 3) Boss still healthy while turns run low -> accelerate finish cutoff
     const remaining = snap.turnLimit > 0 ? snap.turnLimit - (snap.turn + 1) : Infinity;
     if (remaining <= fp.finishTurns + 2 && snap.commanderHpRatio > 0.65 && fp.finishTurns < 8) {
       fp.finishTurns++;
@@ -783,8 +1152,6 @@ export function adaptFromTurn(
   }
 
   mem.lastSnapshot = snap;
-  if (notes.length) {
-    mem.notes = [...notes, ...mem.notes].slice(0, 20);
-  }
+  if (notes.length) mem.notes = [...notes, ...mem.notes].slice(0, 20);
   return { strategy: st, memory: mem, notes };
 }

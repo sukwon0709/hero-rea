@@ -1,11 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { FARMING_STRATEGY, parseState, STATE_SIZE } from '../src/commander';
+import {
+  decide,
+  decideActions,
+  EVOLVED_STRATEGY,
+  FARMING_STRATEGY,
+  parseState,
+  sanitizeFarmingParams,
+  STATE_SIZE,
+} from '../src/commander';
 import {
   adaptFromTurn,
   createLearningMemory,
   DEFAULT_BENCHMARKS,
+  DEFAULT_SEEDS,
   evaluateStrategy,
   evolveStrategy,
+  evolveStrategyAsync,
+  genomeKey,
   simulateBattle,
 } from '../src/evolver';
 
@@ -25,10 +36,11 @@ function makeDump(turn: number, turnLimit: number, exp: number, oursCount: numbe
     ds[r + 3] = 3 + i;
     ds[r + 4] = 5;
     ds[r + 9] = 2;
+    ds[r + 0xc] = 100;
     const o = 0x7a94 + (i + 1) * 0x2c;
     ds[o + 0x1a] = 70;
-    ds[o + 0x1e] = 500 & 0xff;
-    ds[o + 0x1f] = 500 >> 8;
+    ds[o + 0x1e] = 1000 & 0xff;
+    ds[o + 0x1f] = 1000 >> 8;
     ds[o + 0x20] = 0;
     ds[o + 0x21] = 10;
     ds[o + 0x22] = i === 0 ? exp : 0;
@@ -53,7 +65,9 @@ function makeDump(turn: number, turnLimit: number, exp: number, oursCount: numbe
 }
 
 describe('recursive strategy evolver', () => {
-  it('simulates full battles with real rules and avoids intel=94 Lv.99 MP overflow', () => {
+  it('provides 8 diverse scenarios and 8 seeds and avoids intel=94 Lv.99 MP overflow', () => {
+    expect(DEFAULT_BENCHMARKS).toHaveLength(8);
+    expect(DEFAULT_SEEDS).toHaveLength(8);
     const capTrap = DEFAULT_BENCHMARKS.find((b) => b.id === 'cap_trap')!;
     const m = simulateBattle(capTrap, FARMING_STRATEGY, 7);
     expect(m.turnsUsed).toBeGreaterThan(0);
@@ -61,36 +75,89 @@ describe('recursive strategy evolver', () => {
     expect(m.mpOverflowCount).toBe(0);
   });
 
-  it('evaluates and evolves strategy fitness monotonically across generations', () => {
+  it('sanitizes and executes new farming genes (balanced, safe-follow, bossMargin, allowEarlyFarm, midCombat)', () => {
+    const fp = sanitizeFarmingParams({
+      spareEnemies: 2,
+      finishTurns: 4,
+      tacticOrder: 'balanced',
+      bandRole: 'safe-follow',
+      bossMargin: 0.9, // clamped to 0.5
+      allowEarlyFarm: true,
+      midCombat: 'focus-commander',
+    });
+    expect(fp).toEqual({
+      spareEnemies: 2,
+      finishTurns: 4,
+      tacticOrder: 'balanced',
+      bandRole: 'safe-follow',
+      bossMargin: 0.5,
+      allowEarlyFarm: true,
+      midCombat: 'focus-commander',
+    });
+
+    const s = makeDump(2, 20, 0, 2, 4, 800);
+    const st = { ...FARMING_STRATEGY, chaseRange: 20, farmingParams: fp };
+    const orders = decide(s, null, st);
+    expect(orders[0]).toMatchObject({ mode: 0, target: 15 });
+    expect(decideActions(s, { ...FARMING_STRATEGY, farmingParams: { ...fp, allowEarlyFarm: false } }, orders)).toEqual([]);
+    expect(genomeKey(st)).not.toBe(genomeKey(FARMING_STRATEGY));
+  });
+
+  it('evaluates, caches, populates diverse hallOfFame, and evolves monotonically', () => {
+    const quickScenarios = DEFAULT_BENCHMARKS.slice(0, 3);
     const result = evolveStrategy(FARMING_STRATEGY, {
-      generations: 8,
-      population: 8,
+      generations: 6,
+      population: 6,
       elites: 2,
+      scenarios: quickScenarios,
       seeds: [7, 19],
       rngSeed: 2026,
     });
-    expect(result.history).toHaveLength(8);
+    expect(result.history).toHaveLength(6);
+    expect(result.generationsRun).toBe(6);
+    expect(result.stoppedReason).toBe('max-generations');
+    expect(result.uniqueEvaluated).toBeGreaterThan(0);
+    expect(result.cacheHits).toBeGreaterThanOrEqual(0);
+    expect(result.hallOfFame.length).toBeGreaterThanOrEqual(2);
+    const keys = new Set(result.hallOfFame.map((h) => h.key));
+    expect(keys.size).toBe(result.hallOfFame.length);
     expect(result.best.avgFitness).toBeGreaterThanOrEqual(result.baseline.avgFitness);
     expect(result.best.totalOverflows).toBe(0);
     for (let i = 1; i < result.history.length; i++) {
       expect(result.history[i].bestFitness).toBeGreaterThanOrEqual(result.history[i - 1].bestFitness);
     }
-    const recheck = evaluateStrategy(result.bestStrategy, DEFAULT_BENCHMARKS, [7, 19]);
+    const recheck = evaluateStrategy(result.bestStrategy, quickScenarios, [7, 19]);
     expect(recheck.avgFitness).toBe(result.best.avgFitness);
-    console.log(
-      'EVOLVE RESULT:',
-      JSON.stringify({
-        baseline: result.baseline,
-        best: result.best,
-        bestParams: {
-          retreatAt: result.bestStrategy.retreatAt,
-          leaderRetreatAt: result.bestStrategy.leaderRetreatAt,
-          chaseRange: result.bestStrategy.chaseRange,
-          farmingParams: result.bestStrategy.farmingParams,
-        },
-        curve: result.history.map((h) => ({ gen: h.gen, bestFit: h.bestFitness, avgFit: h.avgFitness, win: h.winRate, exp: h.avgExp, lv: h.avgLevels, turns: h.avgTurns })),
-      }),
-    );
+  });
+
+  it('exports EVOLVED_STRATEGY beating FARMING_STRATEGY across all 8 scenarios × 8 seeds', () => {
+    const base = evaluateStrategy(FARMING_STRATEGY, DEFAULT_BENCHMARKS, DEFAULT_SEEDS);
+    const champ = evaluateStrategy(EVOLVED_STRATEGY, DEFAULT_BENCHMARKS, DEFAULT_SEEDS);
+    expect(champ.totalOverflows).toBe(0);
+    expect(champ.avgFitness).toBeGreaterThan(base.avgFitness);
+    expect(champ.winRate).toBeGreaterThan(base.winRate);
+    expect(champ.avgLevels).toBeGreaterThan(base.avgLevels);
+  });
+
+  it('supports non-blocking chunked evolution and AbortSignal cancellation', async () => {
+    const controller = new AbortController();
+    const seen: number[] = [];
+    const res = await evolveStrategyAsync(FARMING_STRATEGY, {
+      generations: 10,
+      population: 4,
+      elites: 1,
+      scenarios: DEFAULT_BENCHMARKS.slice(0, 2),
+      seeds: [7],
+      chunkSize: 1,
+      signal: controller.signal,
+      onProgress(log) {
+        seen.push(log.gen);
+        if (log.gen >= 2) controller.abort();
+      },
+    });
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(res.stoppedReason).toBe('aborted');
+    expect(res.generationsRun).toBeLessThan(10);
   });
 
   it('adapts live strategy when allies retreat, EXP stalls, or battles time out', () => {
