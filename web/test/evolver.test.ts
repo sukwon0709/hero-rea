@@ -8,6 +8,7 @@ import {
   sanitizeFarmingParams,
   STATE_SIZE,
 } from '../src/commander';
+import { CLASS_COUNT } from '../src/engine/battle/types';
 import {
   adaptFromTurn,
   createLearningMemory,
@@ -75,7 +76,7 @@ describe('recursive strategy evolver', () => {
     expect(m.mpOverflowCount).toBe(0);
   });
 
-  it('sanitizes and executes new farming genes (balanced, safe-follow, bossMargin, allowEarlyFarm, midCombat)', () => {
+  it('sanitizes and executes new farming genes (balanced, safe-follow, bossMargin, allowEarlyFarm, midCombat, leaderRole)', () => {
     const fp = sanitizeFarmingParams({
       spareEnemies: 2,
       finishTurns: 4,
@@ -84,6 +85,7 @@ describe('recursive strategy evolver', () => {
       bossMargin: 0.9, // clamped to 0.5
       allowEarlyFarm: true,
       midCombat: 'focus-commander',
+      leaderRole: 'safe-rear',
     });
     expect(fp).toEqual({
       spareEnemies: 2,
@@ -93,6 +95,7 @@ describe('recursive strategy evolver', () => {
       bossMargin: 0.5,
       allowEarlyFarm: true,
       midCombat: 'focus-commander',
+      leaderRole: 'safe-rear',
     });
 
     const s = makeDump(2, 20, 0, 2, 4, 800);
@@ -101,6 +104,24 @@ describe('recursive strategy evolver', () => {
     expect(orders[0]).toMatchObject({ mode: 0, target: 15 });
     expect(decideActions(s, { ...FARMING_STRATEGY, farmingParams: { ...fp, allowEarlyFarm: false } }, orders)).toEqual([]);
     expect(genomeKey(st)).not.toBe(genomeKey(FARMING_STRATEGY));
+  });
+
+  it('emergency-protects hurt Liu Bei with actual HP heal (#24) instead of morale heal (#21)', () => {
+    const s = makeDump(2, 20, 0, 2, 4, 800);
+    // Slot 0 (유비) hurt below 65% HP and morale 90; slot 1 (군악대) knows both #21 (morale) and #24 (HP).
+    const leader = s.bySlot.get(0)!;
+    leader.troops = Math.floor(leader.maxTroops * 0.5);
+    leader.morale = 90;
+    const band = s.bySlot.get(1)!;
+    band.cls = 12;
+    band.mp = 40;
+    s.learnTable = new Uint8Array(s.learnTable.length).fill(0xff);
+    s.learnTable[21 * CLASS_COUNT + 12] = 1; // morale heal (cheaper MP, must NOT be picked for emergency HP!)
+    s.learnTable[24 * CLASS_COUNT + 12] = 1; // HP heal
+
+    const actions = decideActions(s, EVOLVED_STRATEGY, []);
+    expect(actions.length).toBeGreaterThanOrEqual(1);
+    expect(actions[0]).toMatchObject({ slot: 1, tactic: 24, target: 0 });
   });
 
   it('evaluates, caches, populates diverse hallOfFame, and evolves monotonically', () => {
@@ -130,12 +151,14 @@ describe('recursive strategy evolver', () => {
     expect(recheck.avgFitness).toBe(result.best.avgFitness);
   });
 
-  it('exports EVOLVED_STRATEGY beating FARMING_STRATEGY across all 8 scenarios × 8 seeds', () => {
+  it('exports EVOLVED_STRATEGY beating FARMING_STRATEGY with drastically fewer Liu Bei deaths', () => {
     const base = evaluateStrategy(FARMING_STRATEGY, DEFAULT_BENCHMARKS, DEFAULT_SEEDS);
     const champ = evaluateStrategy(EVOLVED_STRATEGY, DEFAULT_BENCHMARKS, DEFAULT_SEEDS);
     expect(champ.totalOverflows).toBe(0);
     expect(champ.avgFitness).toBeGreaterThan(base.avgFitness);
-    expect(champ.winRate).toBeGreaterThan(base.winRate);
+    expect(champ.winRate).toBeGreaterThanOrEqual(0.95);
+    expect(champ.leaderDeaths).toBeLessThan(base.leaderDeaths);
+    expect(champ.leaderDeaths).toBeLessThanOrEqual(2);
     expect(champ.avgLevels).toBeGreaterThan(base.avgLevels);
   });
 
