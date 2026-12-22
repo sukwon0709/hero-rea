@@ -20,6 +20,12 @@ import {
   STATE_SIZE,
   type Strategy,
 } from './commander';
+import {
+  adaptFromTurn,
+  createLearningMemory,
+  evolveStrategy,
+  type LearningMemory,
+} from './evolver';
 import { loadBattleMaps, type BattleMap } from './engine/battle/map';
 import type { GameFiles } from './gamefiles';
 
@@ -30,6 +36,7 @@ export interface BridgeCI {
 
 const STORE_KEY = 'hero-custom-ai';
 const STRATEGY_KEY = 'hero-custom-ai-strategy';
+const MEMORY_KEY = 'hero-custom-ai-memory';
 const PROMPT_KEY = 'hero-custom-ai-prompt';
 const API_KEY = 'hero-anthropic-api-key';
 const POLL_MS = 200;
@@ -65,6 +72,16 @@ function loadStrategy(): Strategy {
   }
 }
 
+function loadMemory(): LearningMemory {
+  const raw = load(MEMORY_KEY);
+  if (!raw) return createLearningMemory();
+  try {
+    return { ...createLearningMemory(), ...(JSON.parse(raw) as Partial<LearningMemory>) };
+  } catch {
+    return createLearningMemory();
+  }
+}
+
 /** Extra files for the emulator's drive C: the AI routine, the order file and an empty state file. */
 export function bridgeFiles(): { path: string; contents: Uint8Array }[] {
   return [
@@ -84,6 +101,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   let lastSeq = -1;
   let busy = false;
   let strategy = loadStrategy();
+  let memory = loadMemory();
   let lastUnits: string[] = [];
   box.checked = on;
   panel.hidden = false;
@@ -121,6 +139,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const key = panel.querySelector<HTMLInputElement>('.aikey')!;
     const apply = panel.querySelector<HTMLButtonElement>('.aiapply')!;
     const farm = panel.querySelector<HTMLButtonElement>('.aifarm');
+    const evolve = panel.querySelector<HTMLButtonElement>('.aievolve');
     const reset = panel.querySelector<HTMLButtonElement>('.aireset')!;
     const status = panel.querySelector<HTMLElement>('.aistatus')!;
     const shown = panel.querySelector<HTMLElement>('.aistrategy')!;
@@ -147,9 +166,41 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         show();
       };
     }
+    if (evolve) {
+      evolve.onclick = () => {
+        evolve.disabled = true;
+        status.textContent = '시뮬레이터로 전략을 재귀 진화 중...';
+        setTimeout(() => {
+          try {
+            const res = evolveStrategy(strategy.farming ? strategy : FARMING_STRATEGY, {
+              generations: 8,
+              population: 8,
+              elites: 2,
+              seeds: [7, 19],
+              rngSeed: Date.now() & 0xffff,
+            });
+            strategy = res.bestStrategy;
+            save(STRATEGY_KEY, JSON.stringify(strategy));
+            const curve = res.history.map((h) => `G${h.gen}:${h.bestFitness}`).join(' → ');
+            status.textContent = `진화 완료 (${res.baseline.avgFitness} → ${res.best.avgFitness}). 승률 ${Math.round(res.best.winRate * 100)}%, 평균 +${res.best.avgExp} EXP`;
+            write(
+              `자동 진화 완료 (${res.improved ? '성능 향상' : '최적 유지'})`,
+              `  기준: fit ${res.baseline.avgFitness} / 승률 ${Math.round(res.baseline.winRate * 100)}% / +${res.baseline.avgExp} EXP (+${res.baseline.avgLevels} Lv)`,
+              `  결과: fit ${res.best.avgFitness} / 승률 ${Math.round(res.best.winRate * 100)}% / +${res.best.avgExp} EXP (+${res.best.avgLevels} Lv)`,
+              `  곡선: ${curve}`,
+            );
+            show();
+          } finally {
+            evolve.disabled = false;
+          }
+        }, 0);
+      };
+    }
     reset.onclick = () => {
       strategy = DEFAULT_STRATEGY;
+      memory = createLearningMemory();
       save(STRATEGY_KEY, null);
+      save(MEMORY_KEY, null);
       status.textContent = '기본 전략으로 돌아왔습니다.';
       show();
     };
@@ -198,6 +249,11 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const s = parseState(data);
       if (!s) return;
       lastUnits = s.ours.map((u) => u.name);
+      const adapted = adaptFromTurn(s, strategy, memory);
+      strategy = adapted.strategy;
+      memory = adapted.memory;
+      save(MEMORY_KEY, JSON.stringify(memory));
+      if (adapted.notes.length) save(STRATEGY_KEY, JSON.stringify(strategy));
       const orders = decide(s, terrain(s.map), strategy);
       const actions = decideActions(s, strategy, orders);
       await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions));
@@ -208,6 +264,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const turnInfo = s.turnLimit > 0 ? `${s.turn + 1}/${s.turnLimit}턴` : `${s.turn + 1}턴`;
       write(
         actions.length ? `${turnInfo} (책략 ${actions.length}건, 예상 +${expSum} EXP)` : turnInfo,
+        ...adapted.notes.map((n) => `  [학습] ${n}`),
         ...mpWarnings,
         ...active.map((r) => `  [규칙] ${r.note || describeChanges(r)}`),
         ...actions.map((a) => `  ${a.text}`),

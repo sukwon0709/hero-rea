@@ -343,7 +343,7 @@ describe('EXP farming mode (step 1 + step 2)', () => {
     )!;
     const by = new Map(decide(s, null, FARMING_STRATEGY).map((o) => [o.slot, o]));
     expect(by.get(0)).toMatchObject({ mode: 0, target: 15 });
-    expect(by.get(1)).toMatchObject({ mode: 2 }); // yields low-HP boss kill to preferred finisher
+    expect(by.get(1)).toMatchObject({ mode: 4 }); // intel=94 Lv.98 retreats non-violently to avoid maxMp=256->0 wrap
     expect(decideActions(s, FARMING_STRATEGY)).toEqual([]);
   });
 
