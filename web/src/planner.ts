@@ -2258,7 +2258,7 @@ function unitOrderChoices(
     }
   }
 
-  // 2) Offensive tactic firing positions (소용돌이/탁류/화계/낙석 for 관순, 간옹, casters)
+  // 2) Offensive tactic firing positions (element-agnostic: 화계/수계/낙석 for any caster)
   //    Positions the caster on high-DEF/safe ground within tactic range of an enemy standing on matching terrain!
   if (!isSupport && (u.flags & (UnitFlag.Confused | UnitFlag.Acted)) === 0) {
     const availOff = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable).filter(
@@ -2280,7 +2280,7 @@ function unitOrderChoices(
         const atk = tmap.attackersAt(c.x, c.y);
         const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
         let cellBestFoe: BattleUnit | null = null;
-        let cellBestElem = 1;
+        let cellBestElem = 0;
         let cellBestVal = 0;
         for (const t of availOff) {
           const elem = Math.trunc(t / 5);
@@ -2297,8 +2297,17 @@ function unitOrderChoices(
             if (resistsTactics(foe.cls)) est = Math.trunc(est / 2);
             if ((elem === 0 && fTerr === TERRAIN_FOREST) || (elem === 1 && rain)) est = Math.trunc(est * 1.25);
             const effDmg = Math.min(Math.max(40, est), foe.troops);
-            // Prefer water (소용돌이/탁류, elem === 1) and high-DEF/healthy enemies where physical attacks are weak!
-            const val = effDmg * 0.22 + (elem === 1 ? 18 : 0) + (foe.slot === victorySlot && inFinish ? 60 : 0) - TACTIC_MP[t] * 0.8;
+            // Element-agnostic tactical value: damage + kill bonus + ranged no-counter bonus + DEF-bypass bonus - MP cost
+            const rangedNoCounter = dist(c, foe) > myReach ? 16 : 0;
+            const defBypass = tmap.defAt(fIdx) >= 20 ? 12 : 0;
+            const tacKill = effDmg >= foe.troops ? 26 : 0;
+            const val =
+              effDmg * 0.22 +
+              rangedNoCounter +
+              defBypass +
+              tacKill +
+              (foe.slot === victorySlot && inFinish ? 60 : 0) -
+              TACTIC_MP[t] * 0.8;
             if (val > cellBestVal) {
               cellBestVal = val;
               cellBestFoe = foe;
@@ -2317,7 +2326,7 @@ function unitOrderChoices(
       }
       for (const pick of [bestTac, secondTac]) {
         if (!pick) continue;
-        const elemTag = pick.elem === 1 ? '소용돌이·수계' : pick.elem === 0 ? '화계' : '낙석';
+        const elemTag = pick.elem === 1 ? '수계' : pick.elem === 0 ? '화계' : '낙석';
         add({
           slot: u.slot,
           mode: MODE_MOVE,
@@ -2330,8 +2339,11 @@ function unitOrderChoices(
     }
   }
 
-  // 3) Mountain specialist positioning (moveType 3: 동량/산적/무도가 — hold +30% mountain ridge near active front!)
-  if (!inFinish && (CLASS_MOVE_TYPE[u.cls] ?? 0) === 3) {
+  // 3) Class-exclusive terrain stronghold positioning:
+  //    - MoveType 3 (산적·무도가·맹수계): claim +30% mountain ridge (impassable to all other move types)
+  //    - MoveType 0 (보병·궁병·책사계) vs enemy cavalry (MoveType 1): claim +20% forest (impassable to cavalry)
+  const myMt = CLASS_MOVE_TYPE[u.cls] ?? 0;
+  if (!inFinish && myMt === 3) {
     const mtnCells = cells
       .filter((c) => terrain[c.idx] === 2 && !avoidExitTrap(c.x, c.y) && !avoidAmbush(c.x, c.y))
       .map((c) => {
@@ -2351,6 +2363,29 @@ function unitOrderChoices(
         tx: mtnCells[0].c.x,
         ty: mtnCells[0].c.y,
         text: `${u.name}: 산지 거점 교전 (${mtnCells[0].c.x},${mtnCells[0].c.y}, 방어+30%)`,
+      });
+    }
+  } else if (!inFinish && myMt === 0 && !isSupport && activePool.some((e) => (CLASS_MOVE_TYPE[e.cls] ?? 0) === 1)) {
+    const forestCells = cells
+      .filter((c) => terrain[c.idx] === TERRAIN_FOREST && !avoidExitTrap(c.x, c.y) && !avoidAmbush(c.x, c.y))
+      .map((c) => {
+        const dFront = dist(c, closest);
+        const sleepPen = isolateSleeping ? tmap.sleepingAttackersAt(c.x, c.y) * 65 : 0;
+        const atk = tmap.attackersAt(c.x, c.y);
+        const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
+        const canHit = myReach > 0 && minEnemyDist(s, c) <= myReach;
+        const sc = (canHit ? 34 : 0) + (curDist - dFront) * 5 + 24 - atk * 8 - haz * 1.4 - sleepPen;
+        return { c, sc };
+      })
+      .sort((a, b) => b.sc - a.sc);
+    if (forestCells[0]) {
+      add({
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: NONE,
+        tx: forestCells[0].c.x,
+        ty: forestCells[0].c.y,
+        text: `${u.name}: 숲 거점 교전 (${forestCells[0].c.x},${forestCells[0].c.y}, 방어+20%)`,
       });
     }
   }

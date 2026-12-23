@@ -891,7 +891,11 @@ export function classTerrainBonus(cls: number, terrainId: number): number {
     return 0;
   }
   if (mt === 0) {
-    if (terrainId === 1) return 16; // forest cover against enemy cavalry
+    if (terrainId === 1) return 16; // forest cover (impassable to cavalry)
+    return 0;
+  }
+  if (mt === 2) {
+    if (terrainId === 1) return 10; // forest cover (cost 2, impassable to cavalry)
     return 0;
   }
   return 0;
