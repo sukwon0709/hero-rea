@@ -2413,34 +2413,34 @@ function buildMacroPlans(
     push('전원 보스 총돌격', allOutOrders);
   }
 
-  // 13) Move-then-Heal / Move-then-Item rescue macro when 유비 or an ally is wounded
+  // 13) Native rescue-escort macro: move out-of-range healers/item-carriers next to wounded 유비/allies
+  //     using MAIN.EXE's native path-walk (NEVER silent RAM teleports, which desync VRAM sprite layers!)
   const anyWounded = (leader && ratio(leader) < 0.72) || s.ours.some((u) => u.slot !== s.leader && ratio(u) < 0.55);
   if (anyWounded) {
-    const moveRescues: PreMove[] = [];
-    const rescueActs = [...baseActs];
-    const rescueItems = [...baseItems];
-    const usedRescuers = new Set([...rescueActs.map((a) => a.slot), ...rescueItems.map((ia) => ia.slot)]);
+    const escortOrders = baseOrders.map((o) => ({ ...o }));
     const claimedCells = new Set<number>(occupied);
+    let changed = false;
     for (const u of s.ours) {
-      if (usedRescuers.has(u.slot)) continue;
+      if (hasMpOverflowRisk(u)) continue;
       const mt = unitMoveTacticChoices(s, u, terrain, tmap, claimedCells)[0];
-      if (mt) {
-        moveRescues.push(mt.preMove);
-        rescueActs.push(mt.action);
-        usedRescuers.add(u.slot);
-        claimedCells.add(mt.preMove.y * s.width + mt.preMove.x);
-        continue;
-      }
-      const mi = unitMoveItemChoices(s, u, terrain, tmap, claimedCells)[0];
-      if (mi) {
-        moveRescues.push(mi.preMove);
-        rescueItems.push(mi.item);
-        usedRescuers.add(u.slot);
-        claimedCells.add(mi.preMove.y * s.width + mi.preMove.x);
-      }
+      const mi = mt ? null : unitMoveItemChoices(s, u, terrain, tmap, claimedCells)[0];
+      const dest = mt?.preMove ?? mi?.preMove ?? null;
+      if (!dest) continue;
+      const idx = escortOrders.findIndex((o) => o.slot === u.slot);
+      if (idx < 0) continue;
+      claimedCells.add(dest.y * s.width + dest.x);
+      escortOrders[idx] = {
+        slot: u.slot,
+        mode: MODE_MOVE_ONLY,
+        target: NONE,
+        tx: dest.x,
+        ty: dest.y,
+        text: `${u.name}: 긴급 치유·도구 지원 접근 (${dest.x},${dest.y})`,
+      };
+      changed = true;
     }
-    if (moveRescues.length > 0) {
-      push('이동·긴급 치유/도구', baseOrders, rescueActs, rescueItems, moveRescues);
+    if (changed) {
+      push('긴급 치유·도구 지원 접근', escortOrders, baseActs, baseItems, []);
     }
   }
 
@@ -2910,14 +2910,14 @@ export function planTurn(
           }
         }
 
-        // Standing healing item choices
+        // Standing healing item choices (never emit RAM-teleport preMoves that desync VRAM sprite layers!)
         const itemChoices = unitItemChoices(s, u);
         if (itemChoices.length > 1) {
           for (const ia of itemChoices) {
             if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
             const trial = clonePlan(curPlan);
             trial.itemActions = trial.itemActions.filter((x) => x.slot !== u.slot);
-            trial.preMoves = trial.preMoves.filter((m) => m.slot !== u.slot);
+            trial.preMoves = [];
             if (ia) {
               trial.itemActions.push(ia);
               trial.actions = trial.actions.filter((a) => a.slot !== u.slot);
@@ -2929,43 +2929,6 @@ export function planTurn(
               improved = true;
               if (depth === 1) record(curPlan, curEval);
             }
-          }
-        }
-
-        // Move-then-Heal tactic choices & Move-then-Item choices (powered by aiblob.asm PreMove queue!)
-        const occPm = occupiedWithPreMoves(curPlan, u.slot);
-        const moveTacs = unitMoveTacticChoices(s, u, snap.terrain, tmap, occPm);
-        for (const mt of moveTacs) {
-          if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
-          const trial = clonePlan(curPlan);
-          trial.preMoves = trial.preMoves.filter((m) => m.slot !== u.slot);
-          trial.actions = trial.actions.filter((a) => a.slot !== u.slot);
-          trial.itemActions = trial.itemActions.filter((ia) => ia.slot !== u.slot);
-          trial.preMoves.push(mt.preMove);
-          trial.actions.push(mt.action);
-          const ev = evalMemo(trial, depth, seeds);
-          if (ev.score > curEval.score + 5) {
-            curPlan = trial;
-            curEval = ev;
-            improved = true;
-            if (depth === 1) record(curPlan, curEval);
-          }
-        }
-        const moveItems = unitMoveItemChoices(s, u, snap.terrain, tmap, occPm);
-        for (const mi of moveItems) {
-          if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
-          const trial = clonePlan(curPlan);
-          trial.preMoves = trial.preMoves.filter((m) => m.slot !== u.slot);
-          trial.actions = trial.actions.filter((a) => a.slot !== u.slot);
-          trial.itemActions = trial.itemActions.filter((ia) => ia.slot !== u.slot);
-          trial.preMoves.push(mi.preMove);
-          trial.itemActions.push(mi.item);
-          const ev = evalMemo(trial, depth, seeds);
-          if (ev.score > curEval.score + 5) {
-            curPlan = trial;
-            curEval = ev;
-            improved = true;
-            if (depth === 1) record(curPlan, curEval);
           }
         }
       }
@@ -2982,8 +2945,7 @@ export function planTurn(
     const curOrder = plan.orders[idx];
     const curTac = plan.actions.find((a) => a.slot === u.slot) ?? null;
     const curItem = plan.itemActions.find((ia) => ia.slot === u.slot) ?? null;
-    const curPm = plan.preMoves.find((m) => m.slot === u.slot) ?? null;
-    const moves: UnitMove[] = [{ order: curOrder, tactic: curTac, item: curItem, preMove: curPm }];
+    const moves: UnitMove[] = [{ order: curOrder, tactic: curTac, item: curItem, preMove: null }];
     const orderChoices = unitOrderChoices(
       s,
       u,
@@ -3005,13 +2967,6 @@ export function planTurn(
     const itemChoices = unitItemChoices(s, u);
     for (const ia of itemChoices.slice(1, 2)) {
       if (ia) moves.push({ order: curOrder, tactic: null, item: ia, preMove: null });
-    }
-    const occPm = occupiedWithPreMoves(plan, u.slot);
-    for (const mt of unitMoveTacticChoices(s, u, snap.terrain, tmap, occPm).slice(0, 1)) {
-      moves.push({ order: curOrder, tactic: mt.action, item: null, preMove: mt.preMove });
-    }
-    for (const mi of unitMoveItemChoices(s, u, snap.terrain, tmap, occPm).slice(0, 1)) {
-      moves.push({ order: curOrder, tactic: null, item: mi.item, preMove: mi.preMove });
     }
     return moves.slice(0, maxMoves);
   };

@@ -15,17 +15,15 @@
 ;                 { u8 userSlot (0..14, or 0xfe = area continuation),
 ;                   u8 itemIdx (0..7), u8 itemId, u8 targetSlot (0..14),
 ;                   u16 hpAdd, u16 maxHp, u8 moraleAdd, u8 flags (bit 0 = cure confuse) }
-;               + optional moveCount (0..15), moveCount * 3 bytes (executed BEFORE tactics & items):
-;                 { u8 slot (0..14), u8 destX, u8 destY }
 ;   AISTATE.BIN  written here: byte 0 = sequence number (1..127), then DGROUP:0000..fff0.
 ;
 ; Execution order after copying the 15 player unit records into DGROUP:
-;   1) Pre-moves: validate bounds & empty mapSeg:0x12c0[destY*W+destX] == 0xff, update unit x/y,
-;      mapSeg:unitAt, and Moved flag (0x40). Enables move-then-heal / move-then-item / exact tiles.
-;   2) Direct tactics: validate caster MP/status/flags, deduct MP, mark Acted (0x80), add EXP with
+;   NOTE: Unit movement is ALWAYS left to MAIN.EXE's native path-walk & sprite redraw engine so
+;   VRAM sprite layers and mapSeg:unitAt never desync (no ghost afterimages or invisible units!).
+;   1) Direct tactics: validate caster MP/status/flags, deduct MP, mark Acted (0x80), add EXP with
 ;      level-up carry (<99), and apply ally-only heals/cures (target<15) or enemy-only debuffs
 ;      (target>=15) directly in DGROUP — hardware-enforcing zero friendly-fire!
-;   3) Direct healing items: validate inventory slot == itemId, consume (0xff), mark Acted (0x80),
+;   2) Direct healing items: validate inventory slot == itemId, consume (0xff), mark Acted (0x80),
 ;      and apply clamped HP/morale/confusion recovery directly in DGROUP.
 
 bits 16
@@ -36,21 +34,14 @@ UNITBYTES   equ 14 * 15
 OFFICERS    equ 0x7a94
 OFF_SIZE    equ 0x2c
 OFF_CNT     equ 384
-MAP_W       equ 0xe194             ; DS:0xe194 = map width (u8)
-MAP_H       equ 0xe195             ; DS:0xe195 = map height (u8)
-MAP_SEG_VAR equ 0x677a             ; DS:0x677a = map scratch segment word
-UNITAT_OFF  equ 0x12c0             ; mapSeg:0x12c0 = unitAt[y * width + x]
 ACT_OFF     equ 1 + UNITBYTES      ; offset 211 in buf
 MAX_ACT     equ 15
 ACT_REC     equ 12
 ACT_MAXB    equ 1 + MAX_ACT * ACT_REC   ; 181 bytes max
-MAX_ITEM    equ 10
+MAX_ITEM    equ 15
 ITEM_REC    equ 10
-ITEM_MAXB   equ 1 + MAX_ITEM * ITEM_REC ; 101 bytes max
-MAX_MOVE    equ 12
-MOVE_REC    equ 3
-MOVE_MAXB   equ 1 + MAX_MOVE * MOVE_REC ; 37 bytes max
-MAX_PKT     equ 1 + UNITBYTES + ACT_MAXB + ITEM_MAXB + MOVE_MAXB
+ITEM_MAXB   equ 1 + MAX_ITEM * ITEM_REC ; 151 bytes max
+MAX_PKT     equ 1 + UNITBYTES + ACT_MAXB + ITEM_MAXB
 TIMEOUT     equ 655                ; timer ticks (18.2/s -> ~36s, supports up to 30s lookahead)
 
 entry:
@@ -106,7 +97,7 @@ entry:
     ; accept legacy length (1 + UNITBYTES)
     cmp cx, 1 + UNITBYTES
     je .copy_legacy
-    ; extended: 1 + UNITBYTES + (1 + act*12) [+ (1 + item*10) [+ (1 + move*3)]]
+    ; extended: 1 + UNITBYTES + (1 + act*12) [+ (1 + item*10)]
     cmp cx, 1 + UNITBYTES + 1
     jb .next
     xor ax, ax
@@ -132,35 +123,15 @@ entry:
     mov ah, ITEM_REC
     mul ah                         ; AX = itemCount * 10
     pop dx                         ; DX = BX + 1
-    add ax, dx                     ; AX = end of item queue
-    mov [cs:item_off], bx
-    cmp cx, ax
-    je .copy_no_moves
-    ; parse optional pre-move queue
-    mov bx, ax                     ; BX = move_off
-    inc ax
-    cmp cx, ax
-    jb .next
-    xor dx, dx
-    mov dl, [cs:buf + bx]          ; DL = moveCount
-    cmp dl, MAX_MOVE
-    ja .next
-    push ax                        ; save BX + 1
-    mov al, dl
-    mov ah, MOVE_REC
-    mul ah                         ; AX = moveCount * 3
-    pop dx                         ; DX = BX + 1
     add ax, dx                     ; AX = expected total length
     cmp cx, ax
     jne .next
-    mov [cs:move_off], bx
+    mov [cs:item_off], bx
     jmp short .copy_ext
 .copy_legacy:
     mov byte [cs:buf + ACT_OFF], 0
 .copy_tactics_only:
     mov word [cs:item_off], 0
-.copy_no_moves:
-    mov word [cs:move_off], 0
 .copy_ext:
     pop es                         ; ES = DGROUP
     push es
@@ -172,93 +143,7 @@ entry:
     cld
     rep movsb
 
-    ; 1) Execute optional pre-moves (pure DGROUP + mapSeg:unitAt, BEFORE tactics & items!)
-    mov bx, [cs:move_off]
-    or bx, bx
-    jz .exec_tactics
-    xor cx, cx
-    mov cl, [cs:buf + bx]          ; moveCount
-    or cx, cx
-    jz .exec_tactics
-    lea si, [buf + bx + 1]
-    push es
-    pop ds                         ; DS = DGROUP
-.move_loop:
-    push cx
-    push si
-    xor ax, ax
-    mov al, [cs:si]                ; slot
-    cmp al, 15
-    jae .skip_move
-    mov dl, [cs:si + 1]            ; destX
-    cmp dl, [MAP_W]
-    jae .skip_move
-    mov dh, [cs:si + 2]            ; destY
-    cmp dh, [MAP_H]
-    jae .skip_move
-    ; locate units[slot]
-    push ax                        ; save slot
-    mov cl, 14
-    mul cl
-    add ax, UNITS
-    mov di, ax                     ; DI = &units[slot]
-    pop ax                         ; AL = slot
-    cmp byte [di + 9], 2           ; status == Field
-    jne .skip_move
-    test byte [di + 0x0a], 0x82    ; neither Confused nor Acted
-    jnz .skip_move
-    ; skip if already on destination
-    cmp byte [di + 3], dl
-    jne .do_move
-    cmp byte [di + 4], dh
-    je .skip_move
-.do_move:
-    ; verify mapSeg != 0 and destination cell is empty (0xff)
-    mov bx, [MAP_SEG_VAR]
-    or bx, bx
-    jz .skip_move
-    push es
-    mov es, bx                     ; ES = mapSeg
-    push ax                        ; save AL = slot
-    mov al, dh                     ; destY
-    mul byte [MAP_W]               ; AX = destY * width
-    xor bh, bh
-    mov bl, dl                     ; destX
-    add bx, ax                     ; BX = destIdx
-    cmp byte [es:bx + UNITAT_OFF], 0xff
-    jne .move_abort
-    ; clear old cell if it holds our slot
-    mov al, [di + 4]               ; oldY
-    mul byte [MAP_W]
-    xor ch, ch
-    mov cl, [di + 3]               ; oldX
-    add ax, cx                     ; AX = oldIdx
-    push bx                        ; save destIdx
-    mov bx, ax
-    pop cx                         ; CX = destIdx
-    pop ax                         ; AL = slot
-    cmp byte [es:bx + UNITAT_OFF], al
-    jne .old_ok
-    mov byte [es:bx + UNITAT_OFF], 0xff
-.old_ok:
-    mov bx, cx                     ; BX = destIdx
-    mov [es:bx + UNITAT_OFF], al
-    mov [di + 3], dl               ; units[slot].x = destX
-    mov [di + 4], dh               ; units[slot].y = destY
-    or byte [di + 0x0a], 0x40      ; set Moved flag
-    pop es                         ; restore ES = DGROUP
-    jmp short .skip_move
-.move_abort:
-    pop ax
-    pop es
-.skip_move:
-    pop si
-    pop cx
-    add si, MOVE_REC
-    dec cx
-    jnz .move_loop
-
-    ; 2) Execute direct tactic effects purely in DGROUP (NO unverified MAIN.EXE far calls!)
+    ; 1) Execute direct tactic effects purely in DGROUP (NO unverified far calls, NO silent RAM moves!)
 .exec_tactics:
     xor cx, cx
     mov cl, [cs:buf + ACT_OFF]     ; tacticCount
@@ -676,7 +561,6 @@ int66_hook:
 seq:        db 0
 tick:       dw 0
 item_off:   dw 0
-move_off:   dw 0
 act_ok:     db 0
 item_ok:    db 0
 hooked:     db 0

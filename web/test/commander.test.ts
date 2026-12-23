@@ -508,21 +508,15 @@ describe('EXP farming mode (step 1 + step 2)', () => {
     // All 4 illegal actions rejected -> legacy 211B packet with zero direct tactics!
     expect(badPkt.length).toBe(211);
 
-    // 2) Move-then-Item (PreMove): slot 1 walks from (2,5) -> (4,5), then uses 콩 on slot 0 at (5,5)
-    const moveThenItemPkt = orderFile(
+    // 2) Never emit RAM-teleport PreMove records (prevents VRAM ghost afterimages / invisible sprite desync):
+    //    even if preMoves is passed, orderFile stays strictly 3-section (211 + 1 + 1 + 10 = 223B, zero move section!).
+    const noTeleportPkt = orderFile(
       s,
       [],
       [],
       [{ slot: 1, itemIdx: 0, itemId: 0x1e, target: 0, text: '장비→유비 콩' }],
       [{ slot: 1, x: 4, y: 5, text: '장비 (4,5) 선이동' }],
     );
-    // 211 (legacy) + 1 (tacticCount=0) + 1 (itemCount=1) + 10 (itemRec) + 1 (moveCount=1) + 3 (moveRec) = 227B
-    expect(moveThenItemPkt.length).toBe(227);
-    expect(moveThenItemPkt[211]).toBe(0); // tacticCount
-    expect(moveThenItemPkt[212]).toBe(1); // itemCount
-    expect(moveThenItemPkt[213]).toBe(1); // userSlot = 1
-    expect(moveThenItemPkt[216]).toBe(0); // targetSlot = 0 (유비)
-    expect(moveThenItemPkt[223]).toBe(1); // moveCount = 1
-    expect([...moveThenItemPkt.subarray(224, 227)]).toEqual([1, 4, 5]); // slot 1 -> (4,5)
+    expect(noTeleportPkt.length).toBe(223);
   });
 });

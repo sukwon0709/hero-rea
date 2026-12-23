@@ -92,8 +92,7 @@ const ENEMY_COMMANDER = PLAYER_SLOTS; // slot 15
 
 const FINISH_TURNS = 3; // switch from EXP farming to boss kill with <= 3 turns left
 const MAX_ACTIONS = 15; // max tactic actions accepted by aiblob.asm
-const MAX_ITEM_RECORDS = 10; // max healing-item records accepted by aiblob.asm
-const MAX_PRE_MOVES = 12; // max pre-moves accepted by aiblob.asm
+const MAX_ITEM_RECORDS = 15; // max healing-item records accepted by aiblob.asm
 
 export interface BattleUnit {
   slot: number;
@@ -1961,24 +1960,21 @@ export function orderFile(
   orders: Order[],
   actions: TacticAction[] = [],
   itemActions: ItemAction[] = [],
-  preMoves: PreMove[] = [],
+  _preMoves: PreMove[] = [],
 ): Uint8Array {
-  const validMoves = preMoves
-    .filter((m) => m.slot >= 0 && m.slot < PLAYER_SLOTS && m.x >= 0 && m.y >= 0 && m.x < s.width && m.y < s.height)
-    .slice(0, MAX_PRE_MOVES);
-  const encodedTactics = actions.length > 0 ? encodeTacticActions(s, actions, validMoves) : [];
+  // Never emit silent RAM-teleport PreMove records: MAIN.EXE caches unit sprites across 4 tile layers
+  // and only erases/redraws them via native movement (1cb6:c3f4). Standing tactics & items stay 100% pure DGROUP.
+  const encodedTactics = actions.length > 0 ? encodeTacticActions(s, actions, []) : [];
   const tacticCount = encodedTactics.length;
-  const encodedItems = itemActions.length > 0 ? encodeItemActions(s, itemActions, validMoves) : [];
+  const encodedItems = itemActions.length > 0 ? encodeItemActions(s, itemActions, []) : [];
   const itemCount = encodedItems.length;
-  const moveCount = validMoves.length;
 
-  const hasExtended = tacticCount > 0 || itemCount > 0 || moveCount > 0;
-  const hasItemSection = itemCount > 0 || moveCount > 0;
+  const hasExtended = tacticCount > 0 || itemCount > 0;
+  const hasItemSection = itemCount > 0;
   const tacticExtra = hasExtended ? 1 + tacticCount * 12 : 0;
   const itemExtra = hasItemSection ? 1 + itemCount * 10 : 0;
-  const moveExtra = moveCount > 0 ? 1 + moveCount * 3 : 0;
 
-  const out = new Uint8Array(1 + s.playerRecords.length + tacticExtra + itemExtra + moveExtra);
+  const out = new Uint8Array(1 + s.playerRecords.length + tacticExtra + itemExtra);
   out[0] = s.seq;
   out.set(s.playerRecords, 1);
   for (const o of orders) {
@@ -2023,17 +2019,6 @@ export function orderFile(
         out[p + 7] = (rec.maxHp >> 8) & 0xff;
         out[p + 8] = rec.moraleAdd & 0xff;
         out[p + 9] = rec.flags & 0xff;
-      }
-      if (moveCount > 0) {
-        const mbase = ibase + 1 + itemCount * 10;
-        out[mbase] = moveCount;
-        for (let i = 0; i < moveCount; i++) {
-          const m = validMoves[i];
-          const p = mbase + 1 + i * 3;
-          out[p] = m.slot;
-          out[p + 1] = m.x;
-          out[p + 2] = m.y;
-        }
       }
     }
   }
