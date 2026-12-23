@@ -222,4 +222,89 @@ describe('multi-turn lookahead planner', () => {
     const resSafe = planTurn(sSafe, terrain, EVOLVED_STRATEGY, { budgetMs: 180, maxDepth: 2 });
     expect(resSafe.itemActions).toEqual([]);
   });
+
+  it('steers the duelist toward an active duel rival when stageIntel reports an un-triggered duel', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    // Place duelist 유비 (slot 0, officer 1) at (6, 5), a closer decoy enemy (slot 16, officer 3) at (4, 5),
+    // and the duel rival (slot 15, officer 2) at (9, 5) — further away so only duel-aware planning steers east!
+    const r0 = 0xe2a2;
+    ds[r0 + 3] = 6;
+    ds[r0 + 4] = 5;
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15 + 3] = 9;
+    ds[r15 + 4] = 5;
+    const r16 = 0xe2a2 + 16 * 14;
+    ds[r16] = 3;
+    ds[r16 + 3] = 4;
+    ds[r16 + 4] = 5;
+    ds[r16 + 5] = 0xff;
+    ds[r16 + 9] = 2;
+    ds[r16 + 0xb] = 1;
+    ds[r16 + 0xc] = 100;
+    const o3 = 0x7a94 + 3 * 0x2c;
+    ds[o3 + 0x18] = 50;
+    ds[o3 + 0x19] = 50;
+    ds[o3 + 0x1a] = 40;
+    ds[o3 + 0x1e] = 500 & 0xff;
+    ds[o3 + 0x1f] = 500 >> 8;
+    ds[o3 + 0x20] = 0;
+    ds[o3 + 0x21] = 8;
+    for (let i = 0; i < 8; i++) ds[o3 + 0x23 + i] = 0xff;
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(s.width * s.height);
+    const stageIntel = {
+      duels: [{ actorOfficer: 1, enemyOfficer: 2, givesItem: false, defeatsEnemy: true }],
+      victoryOfficer: 2,
+      defeatOfficer: 1,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 250, maxDepth: 2, stageIntel });
+    const o0 = res.orders.find((o) => o.slot === 0)!;
+    // Must steer east toward rival (9,5): target === 15 OR move adjacent to (9,5) (e.g. (8,5), (9,4), (9,6))
+    const adjacentToRival = Math.abs(o0.tx - 9) + Math.abs(o0.ty - 5) === 1;
+    expect(o0.target === 15 || adjacentToRival).toBe(true);
+    expect(res.reason).toContain('[일기토]');
+  });
+
+  it('avoids stepping onto a premature escape exit tile when combat victory gives team EXP', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    // Put 유비 (slot 0, officer 1) at (3, 5), enemy at (7, 5), and a tempting fortress at (2, 5) that is ALSO an escape exit!
+    const r0 = 0xe2a2;
+    ds[r0 + 3] = 3;
+    ds[r0 + 4] = 5;
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15 + 3] = 7;
+    ds[r15 + 4] = 5;
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(s.width * s.height);
+    terrain[5 * s.width + 2] = 13; // fortress at exit tile (2, 5)
+    const stageIntel = {
+      duels: [],
+      victoryOfficer: 2,
+      defeatOfficer: 1,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [{ officer: 1, x1: 2, y1: 5, x2: 2, y2: 5, teamBonusExp: 10 }],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 250, maxDepth: 2, stageIntel });
+    const o0 = res.orders.find((o) => o.slot === 0)!;
+    expect(o0.tx === 2 && o0.ty === 5).toBe(false);
+  });
+
+  it('reaches Depth 4 (8 ply = 4 full turns) under deep budget mode', () => {
+    const s = parseState(makeFullDump())!;
+    s.learnTable.fill(0xff);
+    const terrain = new Uint8Array(s.width * s.height);
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 2500, maxDepth: 4 });
+    expect(res.depthReached).toBe(4);
+    expect(res.reason).toContain('4턴(8수)');
+    expect(res.best.leaderDeathRate).toBe(0);
+  });
 });
