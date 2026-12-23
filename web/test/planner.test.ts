@@ -223,11 +223,11 @@ describe('multi-turn lookahead planner', () => {
     expect(resSafe.itemActions).toEqual([]);
   });
 
-  it('steers the duelist toward an active duel rival when stageIntel reports an un-triggered duel', () => {
+  it('defers battle-ending commander duels while non-boss enemies remain, and executes non-ending or post-sweep duels immediately', () => {
     const file = makeFullDump();
     const ds = file.subarray(1);
-    // Place duelist 유비 (slot 0, officer 1) at (6, 5), a closer decoy enemy (slot 16, officer 3) at (4, 5),
-    // and the duel rival (slot 15, officer 2) at (9, 5) — further away so only duel-aware planning steers east!
+    // Place duelist 유비 (slot 0, officer 1) at (6, 5), non-boss enemy (slot 16, officer 3) at (4, 5),
+    // and enemy commander (slot 15, officer 2) at (9, 5).
     const r0 = 0xe2a2;
     ds[r0 + 3] = 6;
     ds[r0 + 4] = 5;
@@ -254,8 +254,10 @@ describe('multi-turn lookahead planner', () => {
 
     const s = parseState(file)!;
     const terrain = new Uint8Array(s.width * s.height);
-    const stageIntel = {
-      duels: [{ actorOfficer: 1, enemyOfficer: 2, givesItem: false, defeatsEnemy: true }],
+
+    // Case 1: Commander duel while non-boss slot 16 is still alive and turns remain -> DEFER commander duel, sweep slot 16 first!
+    const bossDuelIntel = {
+      duels: [{ actorOfficer: 1, enemyOfficer: 2, givesItem: false, defeatsEnemy: true, endsBattle: true, removesCount: 1 }],
       victoryOfficer: 2,
       defeatOfficer: 1,
       combatVictoryBonusExp: 50,
@@ -263,12 +265,21 @@ describe('multi-turn lookahead planner', () => {
       exits: [],
       preferredVictory: 'combat-team-exp' as const,
     };
-    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 250, maxDepth: 2, stageIntel });
-    const o0 = res.orders.find((o) => o.slot === 0)!;
-    // Must steer east toward rival (9,5): target === 15 OR move adjacent to (9,5) (e.g. (8,5), (9,4), (9,6))
-    const adjacentToRival = Math.abs(o0.tx - 9) + Math.abs(o0.ty - 5) === 1;
-    expect(o0.target === 15 || adjacentToRival).toBe(true);
-    expect(res.reason).toContain('[일기토]');
+    const resDeferred = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 250, maxDepth: 2, stageIntel: bossDuelIntel });
+    const o0Def = resDeferred.orders.find((o) => o.slot === 0)!;
+    const adjBoss = Math.abs(o0Def.tx - 9) + Math.abs(o0Def.ty - 5) === 1;
+    expect(adjBoss).toBe(false);
+    expect(o0Def.target).not.toBe(15);
+    expect(resDeferred.reason).toContain('[일기토 예약]');
+
+    // Case 2: Non-boss enemy (slot 16) already routed -> ONLY commander remains -> IMMEDIATELY steer to commander duel!
+    ds[r16 + 9] = 0; // slot 16 off field
+    const sPostSweep = parseState(file)!;
+    const resFinish = planTurn(sPostSweep, terrain, EVOLVED_STRATEGY, { budgetMs: 250, maxDepth: 2, stageIntel: bossDuelIntel });
+    const o0Fin = resFinish.orders.find((o) => o.slot === 0)!;
+    const adjBossNow = Math.abs(o0Fin.tx - 9) + Math.abs(o0Fin.ty - 5) === 1;
+    expect(o0Fin.target === 15 || adjBossNow).toBe(true);
+    expect(resFinish.reason).toContain('[일기토]');
   });
 
   it('avoids stepping onto a premature escape exit tile when combat victory gives team EXP', () => {
@@ -896,6 +907,75 @@ describe('multi-turn lookahead planner', () => {
     // 3) 간옹 (slot 2) must actively engage (NOT idle HOLD or silent MOVE_ONLY)
     const oGan = res.orders.find((o) => o.slot === 2)!;
     expect(oGan.mode === 0 || oGan.mode === 1).toBe(true);
+  });
+
+  it('cures a confused leader with morale-cure tactics (healKind & 2) rather than HP-only heal #24 and protects separate VIPs', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 7;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 11;
+    ds[0xe198] = 2;
+    ds[0xe199] = 20;
+    ds[0x3ad5] = 0b111; // slots 0, 1, 2 controlled
+
+    const setU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, flags: number, morale: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = flags;
+      ds[r + 0xb] = slot < 15 ? 7 : 1;
+      ds[r + 0xc] = morale;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 75;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    // Slot 0: 유비 at (4,5) CONFUSED (Visible | Confused = 0x22), full HP, low morale
+    setU(0, 1, 4, 5, 1, 15, 2500, 30, 0x22, 35);
+    // Slot 1: 군악대 at (4,6) adjacent to 유비 with MP=30
+    setU(1, 2, 4, 6, 12, 10, 1200, 30, 0x20, 100);
+    // Slot 2: Separate defeat-condition VIP at (6,5) with low HP (350) next to enemy at (7,5)
+    setU(2, 3, 6, 5, 0, 10, 350, 0, 0x20, 100);
+    // Slot 15: Enemy at (7,5)
+    setU(15, 10, 7, 5, 0, 10, 900, 0, 0x20, 100);
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    // Teach 군악대 #21 (morale/confusion cure, kind=2) and #24 (HP-only heal, kind=1)
+    s.learnTable[21 * 19 + 12] = 1;
+    s.learnTable[24 * 19 + 12] = 1;
+
+    const terrain = new Uint8Array(s.width * s.height);
+    const stageIntel = {
+      duels: [],
+      victoryOfficer: 10,
+      defeatOfficer: 3, // Slot 2 is a separate defeat-condition VIP!
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2, stageIntel });
+    // 1) 군악대 must cast #21 (morale/confusion cure, NOT #24) on confused 유비 (slot 0)
+    const bandAct = res.actions.find((a) => a.slot === 1);
+    expect(bandAct?.tactic).toBe(21);
+    expect(bandAct?.target).toBe(0);
+    // 2) Hurt VIP (slot 2) must NOT stay on reckless MODE_ATTACK (1) or MODE_WAIT (3), and survives!
+    const vipOrder = res.orders.find((o) => o.slot === 2)!;
+    expect(vipOrder.mode === 1 || vipOrder.mode === 3).toBe(false);
+    expect(res.best.leaderDeathRate).toBe(0);
   });
 });
 
