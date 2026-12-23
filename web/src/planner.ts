@@ -21,6 +21,7 @@ import {
   decideActions,
   DEFAULT_FARMING_PARAMS,
   DEFAULT_STRATEGY,
+  estimateFinishTurns,
   EVOLVED_STRATEGY,
   hasMpOverflowRisk,
   minEnemyDist,
@@ -92,6 +93,7 @@ export interface RolloutSummary {
   avgScore: number;
   worstScore: number;
   winRate: number;
+  timeoutRate: number;
   leaderDeathRate: number;
   worstLeaderMinHpRatio: number;
   avgLeaderMinHpRatio: number;
@@ -142,6 +144,10 @@ interface SimSnapshot {
   initEnemyHp: number;
   initPlayerCount: number;
   initEnemyCount: number;
+  initCmdDist: number;
+  initMinCmdDist: number;
+  initNearDist: number;
+  staticDefenders: boolean;
   initExpTotal: Map<number, number>;
   playerSlots: number[];
 }
@@ -234,6 +240,27 @@ function buildSnapshot(s: BattleState, terrain: Uint8Array | null, fallbackItems
     }
   }
 
+  const movers = s.ours.filter((u) => !hasMpOverflowRisk(u));
+  const refOurs = movers.length ? movers : s.ours;
+  const cmdUnit = s.enemies.find((e) => e.slot === ENEMY_COMMANDER) ?? s.enemies[0];
+  let initCmdDist = 0;
+  let initMinCmdDist = 0;
+  let initNearDist = 0;
+  if (cmdUnit && refOurs.length) {
+    const cmdDists = refOurs.map((u) => dist(u, cmdUnit));
+    initCmdDist = cmdDists.reduce((a, b) => a + b, 0) / refOurs.length;
+    initMinCmdDist = Math.min(...cmdDists);
+  }
+  if (s.enemies.length && refOurs.length) {
+    initNearDist = refOurs.reduce((a, u) => a + minEnemyDist(s, u), 0) / refOurs.length;
+  }
+  const allStatic = s.enemies.length > 0 && s.enemies.every((e) => e.mode === MODE_HOLD || e.mode === MODE_WAIT);
+  const hasCloseMobile = s.enemies.some(
+    (e) => e.mode !== MODE_HOLD && e.mode !== MODE_WAIT && s.ours.some((u) => dist(u, e) <= 7),
+  );
+  const staticDefenders =
+    allStatic || (Boolean(cmdUnit && (cmdUnit.mode === MODE_HOLD || cmdUnit.mode === MODE_WAIT)) && !hasCloseMobile);
+
   return {
     width: w,
     height: h,
@@ -255,6 +282,10 @@ function buildSnapshot(s: BattleState, terrain: Uint8Array | null, fallbackItems
     initEnemyHp,
     initPlayerCount,
     initEnemyCount,
+    initCmdDist,
+    initMinCmdDist,
+    initNearDist,
+    staticDefenders,
     initExpTotal,
     playerSlots,
   };
@@ -324,6 +355,7 @@ function snapshotToBattleState(
 interface SingleRollout {
   score: number;
   won: boolean;
+  timedOut: boolean;
   leaderDied: boolean;
   leaderMinHpRatio: number;
   allyDeaths: number;
@@ -365,6 +397,8 @@ function runSingleRollout(
     : 1;
   let won = false;
   let leaderDied = false;
+  let turnsSimulated = 0;
+  let hitTurnLimit = false;
 
   const checkStatus = () => {
     if (hasLeader) {
@@ -420,7 +454,11 @@ function runSingleRollout(
 
   for (let ply = 0; ply < depth && !won && !leaderDied; ply++) {
     const curTurn = snap.turn + ply;
-    if (snap.turnLimit > 0 && curTurn >= snap.turnLimit) break;
+    if (snap.turnLimit > 0 && curTurn >= snap.turnLimit) {
+      hitTurnLimit = true;
+      break;
+    }
+    turnsSimulated++;
 
     if (ply > 0) {
       state.weather = nextWeather(rng, state.weather);
@@ -483,6 +521,9 @@ function runSingleRollout(
     }
   }
 
+  const endTurn = snap.turn + turnsSimulated;
+  const timedOut = !won && !leaderDied && snap.turnLimit > 0 && (hitTurnLimit || endTurn >= snap.turnLimit);
+
   // Approximate victory EXP bonus when won
   if (won) {
     for (const slot of snap.playerSlots) {
@@ -531,11 +572,31 @@ function runSingleRollout(
   const allyDmg = Math.max(0, snap.initPlayerHp - endPlayerHp);
   const enemyDmg = Math.max(0, snap.initEnemyHp - endEnemyHp);
 
-  // Positional & tactic-exposure score at end of rollout
+  const remaining = snap.turnLimit > 0 ? snap.turnLimit - (snap.turn + 1) : Infinity;
+  const anyNeedExp = snap.playerSlots.some((slot) => {
+    const u = units[slot];
+    if (u.status !== Status.Field) return false;
+    const o = officers[u.officer];
+    return needsExp({ level: o.level, intel: o.intel });
+  });
+  const travelTurns = Math.ceil(snap.initMinCmdDist / 3) + 3;
+  const dynamicCap = snap.turnLimit > 0 ? Math.max(fp.finishTurns + 1, Math.floor(snap.turnLimit * 0.55)) : fp.finishTurns + 1;
+  const dynamicFinishTurns = Math.max(fp.finishTurns + 1, Math.min(12, dynamicCap, travelTurns));
+  const inFinish = !strategy.farming || remaining <= dynamicFinishTurns || !anyNeedExp;
+  const urgentPush = inFinish || (snap.turnLimit > 0 && remaining <= dynamicFinishTurns + 3);
+  const safeFarmingWindow =
+    strategy.farming &&
+    !inFinish &&
+    snap.initEnemyCount <= fp.spareEnemies &&
+    leaderMinHpRatio >= 0.65 &&
+    allyDeaths === 0;
+
+  // Positional, tactic-exposure, forward progress & anti-stall score at end of rollout
   let posScore = 0;
   let progressScore = 0;
+  let stallPenalty = 0;
   if (!won && !leaderDied) {
-    const endBs = snapshotToBattleState(units, officers, snap, snap.turn + depth, state.weather);
+    const endBs = snapshotToBattleState(units, officers, snap, endTurn, state.weather);
     const tmap = buildTacticalMap(endBs, state.terrain);
     const band = endBs.ours.find((u) => u.cls === CLASS_BAND);
     for (const u of endBs.ours) {
@@ -548,55 +609,49 @@ function runSingleRollout(
       const wMul = isLeader ? 2.2 : 1.0;
 
       posScore += def * 35 * wMul;
-      if (RECOVERY.has(t)) posScore += (ratio(u) < 0.85 ? 900 : 350) * wMul;
+      const nearFight = minEnemyDist(endBs, u) <= 5;
+      // Only reward full-HP units sitting on recovery tiles when near the fight or not pushing static defenders.
+      if (RECOVERY.has(t) && (ratio(u) < 0.85 || nearFight || (!snap.staticDefenders && !inFinish))) {
+        posScore += (ratio(u) < 0.85 ? 900 : 350) * wMul;
+      }
       posScore -= haz * 55 * wMul;
       if (atk >= 2 && ratio(u) < 0.85) posScore -= atk * 700 * wMul;
       if (isLeader && atk >= 1 && ratio(u) < 0.7) posScore -= atk * 1800;
 
       // Battery formation bonus during safe farming window
-      if (strategy.farming && endEnemyCount <= fp.spareEnemies && band && u.slot !== band.slot && dist(u, band) === 1 && needsExp(u)) {
+      if (safeFarmingWindow && band && u.slot !== band.slot && dist(u, band) === 1 && needsExp(u)) {
         posScore += 900;
       }
     }
 
-    // Gentle forward-progress incentive when we should be advancing/clearing so we don't camp forever
-    const remaining = snap.turnLimit > 0 ? snap.turnLimit - (snap.turn + 1) : Infinity;
-    const inFinish = remaining <= fp.finishTurns + 1 || !endBs.ours.some(needsExp);
+    // Distance-aware forward progress & anti-stall check
     const shouldAdvance = !strategy.farming || inFinish || endEnemyCount > fp.spareEnemies;
     if (shouldAdvance && endBs.ours.length && endBs.enemies.length) {
-      const cmd = endBs.enemies.find((e) => e.slot === ENEMY_COMMANDER);
-      const goal = inFinish && cmd ? cmd : endBs.enemies[0];
-      let sumD = 0;
-      for (const u of endBs.ours) {
-        if (u.slot === snap.leader && ratio(u) < 0.7) continue;
-        sumD += inFinish && cmd ? dist(u, cmd) : minEnemyDist(endBs, u);
+      const movers = endBs.ours.filter((u) => !hasMpOverflowRisk(u) && !(u.slot === snap.leader && ratio(u) < 0.65));
+      const ref = movers.length ? movers : endBs.ours;
+      const endCmd = endBs.enemies.find((e) => e.slot === ENEMY_COMMANDER) ?? endBs.enemies[0];
+      const endAvgNearDist = ref.reduce((a, u) => a + minEnemyDist(endBs, u), 0) / ref.length;
+      const endAvgCmdDist = endCmd ? ref.reduce((a, u) => a + dist(u, endCmd), 0) / ref.length : endAvgNearDist;
+      const distShrank = Math.max(snap.initNearDist - endAvgNearDist, snap.initCmdDist - endAvgCmdDist);
+
+      if (inFinish && endCmd) {
+        progressScore = -endAvgCmdDist * 850 + (1 - ratio(endCmd)) * 28_000;
+      } else if (snap.staticDefenders) {
+        progressScore = -(endAvgNearDist * 260 + endAvgCmdDist * 140);
+      } else {
+        progressScore = -endAvgNearDist * 110;
       }
-      progressScore = -(sumD / Math.max(1, endBs.ours.length)) * (inFinish ? 320 : 90);
-      if (inFinish && cmd) {
-        const cmdRatio = ratio(cmd);
-        progressScore += (1 - cmdRatio) * 14000;
+
+      if (!safeFarmingWindow && enemyDmg === 0 && enemyKills === 0 && distShrank < 1.0) {
+        if (inFinish) stallPenalty = 12_000;
+        else if (snap.staticDefenders || urgentPush) stallPenalty = 7_500;
+        else if (expGained === 0) stallPenalty = 2_500;
       }
-      void goal;
     }
   }
 
-  const remaining = snap.turnLimit > 0 ? snap.turnLimit - (snap.turn + 1) : Infinity;
-  const anyNeedExp = snap.playerSlots.some((slot) => {
-    const u = units[slot];
-    if (u.status !== Status.Field) return false;
-    const o = officers[u.officer];
-    return needsExp({ level: o.level, intel: o.intel });
-  });
-  const inFinish = !strategy.farming || remaining <= fp.finishTurns + 1 || !anyNeedExp;
-  const safeFarmingWindow =
-    strategy.farming &&
-    !inFinish &&
-    snap.initEnemyCount <= fp.spareEnemies &&
-    leaderMinHpRatio >= 0.65 &&
-    allyDeaths === 0;
-
   // Risk-averse tactical value function:
-  // 1) Absolute veto on 유비 death or intel=94 Lv.99 MP overflow.
+  // 1) Absolute veto on 유비 death, timeout defeat, or intel=94 Lv.99 MP overflow.
   // 2) Clear win reward (tempered ONLY once down to <= spareEnemies in a safe farming window so we farm EXP
   //    without risking timeouts or dragging out multi-enemy fights!).
   // 3) Steep nonlinear 유비 HP safety cushion + clean damage trades + terrain/tactic safety + EXP/Levels.
@@ -610,6 +665,10 @@ function runSingleRollout(
     if (leaderMinHpRatio < 0.25) score -= (0.25 - leaderMinHpRatio) * 160_000;
   }
 
+  if (timedOut) {
+    score -= 600_000;
+  }
+
   score -= mpOverflows * 250_000;
 
   if (won) {
@@ -617,7 +676,7 @@ function runSingleRollout(
       // Winning prematurely wastes remaining turns of guaranteed +8/+12 EXP farming.
       score += 12_000;
     } else if (inFinish || leaderMinHpRatio < 0.55) {
-      score += 150_000;
+      score += 180_000;
     } else {
       score += 95_000;
     }
@@ -626,19 +685,26 @@ function runSingleRollout(
   }
 
   score -= allyDeaths * 14_000;
-  score += enemyKills * (safeFarmingWindow ? 1_000 : 6_500);
-  score += enemyDmg * 5.5 - allyDmg * 9.5;
+  score += enemyKills * (safeFarmingWindow ? 1_000 : inFinish ? 8_000 : 6_500);
+  if (inFinish) {
+    score += enemyDmg * 8.0 - allyDmg * 6.0;
+  } else if (snap.staticDefenders && !safeFarmingWindow) {
+    score += enemyDmg * 6.5 - allyDmg * 7.5;
+  } else {
+    score += enemyDmg * 5.5 - allyDmg * 9.5;
+  }
   score -= allyConfused * 2_400;
   score += enemyConfused * 2_200;
 
   const expWeight = strategy.farming && !inFinish ? 120 : 55;
   const lvWeight = strategy.farming && !inFinish ? 4_500 : 2_000;
   score += expGained * expWeight + levelsGained * lvWeight;
-  score += posScore + progressScore;
+  score += posScore + progressScore - stallPenalty;
 
   return {
     score: Math.round(score),
     won,
+    timedOut,
     leaderDied,
     leaderMinHpRatio,
     allyDeaths,
@@ -661,6 +727,7 @@ function evaluateCandidate(
   let sumScore = 0;
   let worstScore = Infinity;
   let wins = 0;
+  let timeouts = 0;
   let leaderDeaths = 0;
   let worstLeaderMinHp = 1;
   let sumLeaderMinHp = 0;
@@ -677,6 +744,7 @@ function evaluateCandidate(
     sumScore += r.score;
     if (r.score < worstScore) worstScore = r.score;
     if (r.won) wins++;
+    if (r.timedOut) timeouts++;
     if (r.leaderDied) leaderDeaths++;
     if (r.leaderMinHpRatio < worstLeaderMinHp) worstLeaderMinHp = r.leaderMinHpRatio;
     sumLeaderMinHp += r.leaderMinHpRatio;
@@ -691,15 +759,17 @@ function evaluateCandidate(
 
   const n = Math.max(1, seeds.length);
   const avgScore = sumScore / n;
-  // Risk-averse blend: worst-case carries 55% weight, and ANY leader death adds an extra hard veto.
+  // Risk-averse blend: worst-case carries 55% weight; ANY leader death or timeout adds an extra hard veto.
   let blended = 0.45 * avgScore + 0.55 * worstScore;
   if (leaderDeaths > 0) blended -= leaderDeaths * 400_000;
+  if (timeouts > 0) blended -= timeouts * 200_000;
 
   return {
     score: Math.round(blended),
     avgScore: Math.round(avgScore),
     worstScore: Math.round(worstScore),
     winRate: wins / n,
+    timeoutRate: timeouts / n,
     leaderDeathRate: leaderDeaths / n,
     worstLeaderMinHpRatio: Number(worstLeaderMinHp.toFixed(2)),
     avgLeaderMinHpRatio: Number((sumLeaderMinHp / n).toFixed(2)),
@@ -956,6 +1026,8 @@ function buildMacroPlans(
   terrain: Uint8Array,
   tmap: TacticalMap,
   strategy: Strategy,
+  staticDefenders: boolean,
+  inFinish: boolean,
 ): CandidatePlan[] {
   const plans: CandidatePlan[] = [];
   const seen = new Set<string>();
@@ -974,28 +1046,33 @@ function buildMacroPlans(
   push('기본 전략', baseOrders);
 
   // 2) Evolved champion baseline
-  push('진화 챔피언', decide(s, terrain, EVOLVED_STRATEGY), decideActions(s, EVOLVED_STRATEGY, decide(s, terrain, EVOLVED_STRATEGY)));
+  const evolvedOrders = decide(s, terrain, EVOLVED_STRATEGY);
+  push('진화 챔피언', evolvedOrders, decideActions(s, EVOLVED_STRATEGY, evolvedOrders));
 
-  // 3) Terrain-cautious variant
-  const cautiousSt: Strategy = {
-    ...strategy,
-    farming: true,
-    farmingParams: { ...DEFAULT_FARMING_PARAMS, ...(strategy.farmingParams ?? {}), terrainSense: 'cautious', leaderRole: 'safe-rear' },
-  };
-  const cautOrders = decide(s, terrain, cautiousSt);
-  push('신중 지형 선점', cautOrders, decideActions(s, cautiousSt, cautOrders));
+  // 3) Terrain-cautious variant (skip during urgent finish push)
+  if (!inFinish) {
+    const cautiousSt: Strategy = {
+      ...strategy,
+      farming: true,
+      farmingParams: { ...DEFAULT_FARMING_PARAMS, ...(strategy.farmingParams ?? {}), terrainSense: 'cautious', leaderRole: 'safe-rear' },
+    };
+    const cautOrders = decide(s, terrain, cautiousSt);
+    push('신중 지형 선점', cautOrders, decideActions(s, cautiousSt, cautOrders));
+  }
 
-  // 4) All-Wait / Bait outside range
-  const baitOrders: Order[] = s.ours.map((u) => {
-    if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
-    const atk = tmap.attackersAt(u.x, u.y);
-    const haz = tmap.elemHazardAt(u.x, u.y, u.y * s.width + u.x);
-    if (atk === 0 && haz === 0) {
-      return { slot: u.slot, mode: MODE_WAIT, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 사정거리 밖 유인 대기` };
-    }
-    return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 진형 사수 대기` };
-  });
-  push('전원 유인 대기', baitOrders);
+  // 4) All-Wait / Bait outside range (skip when enemies are static Hold/Wait defenders or in finish phase)
+  if (!staticDefenders && !inFinish) {
+    const baitOrders: Order[] = s.ours.map((u) => {
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      const atk = tmap.attackersAt(u.x, u.y);
+      const haz = tmap.elemHazardAt(u.x, u.y, u.y * s.width + u.x);
+      if (atk === 0 && haz === 0) {
+        return { slot: u.slot, mode: MODE_WAIT, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 사정거리 밖 유인 대기` };
+      }
+      return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 진형 사수 대기` };
+    });
+    push('전원 유인 대기', baitOrders);
+  }
 
   // 5) Leader safe retreat + frontline attack nearest
   const occupied = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
@@ -1046,10 +1123,32 @@ function buildMacroPlans(
   if (cmd) {
     const focusCmd: Order[] = s.ours.map((u) => {
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
-      if (u.slot === s.leader && ratio(u) < 0.65) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (u.slot === s.leader && ratio(u) < (inFinish ? 0.45 : 0.65)) return baseOrders.find((o) => o.slot === u.slot)!;
       return { slot: u.slot, mode: MODE_MOVE, target: cmd.slot, tx: cmd.x, ty: cmd.y, text: `${u.name}: 적 대장 ${cmd.name} 집중` };
     });
     push('적 대장 집중', focusCmd);
+
+    // 7b) Gate breach / full boss push when facing static castle defenders or in finish phase
+    if (staticDefenders || inFinish) {
+      const breachOrders: Order[] = s.ours.map((u) => {
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        if (u.slot === s.leader && ratio(u) < 0.45) return baseOrders.find((o) => o.slot === u.slot)!;
+        const blockers = s.enemies.filter((e) => e.slot !== cmd.slot && dist(u, e) <= 4);
+        if (!inFinish && blockers.length) {
+          const weakestBlocker = blockers.reduce((a, e) => (ratio(e) + dist(u, e) * 0.1 < ratio(a) + dist(u, a) * 0.1 ? e : a));
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE,
+            target: weakestBlocker.slot,
+            tx: weakestBlocker.x,
+            ty: weakestBlocker.y,
+            text: `${u.name}: 성문 수비(${weakestBlocker.name}) 돌파`,
+          };
+        }
+        return { slot: u.slot, mode: MODE_MOVE, target: cmd.slot, tx: cmd.x, ty: cmd.y, text: `${u.name}: 보스 돌파 → ${cmd.name}` };
+      });
+      push('성문·보스 돌파', breachOrders);
+    }
   }
 
   // 8) All attack nearest (clean aggression with emergency heals)
@@ -1072,7 +1171,7 @@ function buildMacroPlans(
         (RECOVERY.has(terrain[x.idx]) ? 20 : 0) -
         tmap.elemHazardAt(x.x, x.y, x.idx) * 1.4 -
         tmap.attackersAt(x.x, x.y) * 8 +
-        (dist(u, closest) - dist(x, closest)) * 3;
+        (dist(u, closest) - dist(x, closest)) * (staticDefenders || inFinish ? 6 : 3);
       return sc(c) > sc(a) ? c : a;
     });
     if (best.x === u.x && best.y === u.y) {
@@ -1115,6 +1214,7 @@ export function planTurn(
       avgScore: 0,
       worstScore: 0,
       winRate: 0,
+      timeoutRate: 0,
       leaderDeathRate: 0,
       worstLeaderMinHpRatio: 1,
       avgLeaderMinHpRatio: 1,
@@ -1141,6 +1241,9 @@ export function planTurn(
   const snap = buildSnapshot(s, terrain, opts.items);
   const tmap = buildTacticalMap(s, snap.terrain);
   const occupied = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
+  const fp = { ...DEFAULT_FARMING_PARAMS, ...(st.farmingParams ?? {}) };
+  const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+  const inFinish = !st.farming || remaining <= estimateFinishTurns(s, fp.finishTurns + 1) || !s.ours.some(needsExp);
 
   const cacheByDepth = new Map<number, Map<string, RolloutSummary>>();
   let evaluated = 0;
@@ -1164,7 +1267,7 @@ export function planTurn(
   const baseEval1 = evalMemo(basePlan, 1, fastSeeds);
 
   // Stage A: Screen diverse macro plans at Depth 1 (2 ply)
-  const macros = buildMacroPlans(s, snap.terrain, tmap, st);
+  const macros = buildMacroPlans(s, snap.terrain, tmap, st, snap.staticDefenders, inFinish);
   const scored: { plan: CandidatePlan; eval: RolloutSummary; sig: string }[] = [];
   const seenSig = new Set<string>();
 
@@ -1344,15 +1447,18 @@ export function planTurn(
 
   const elapsedMs = Math.round(nowMs() - t0);
   const deltaHp = Math.round((bestEval.worstLeaderMinHpRatio - baselineEval.worstLeaderMinHpRatio) * 100);
+  const modeTag = inFinish ? '[돌파] ' : snap.staticDefenders ? '[공성] ' : '';
   const deltaNote =
     baselineEval.leaderDeathRate > 0 && bestEval.leaderDeathRate === 0
       ? ` · 기본안 유비사망(${Math.round(baselineEval.leaderDeathRate * 100)}%) 회피!`
-      : deltaHp >= 5
-        ? ` · 기본안 대비 유비HP +${deltaHp}%p`
-        : bestEval.score > baselineEval.score + 500
-          ? ` · 기본안 대비 점수 +${bestEval.score - baselineEval.score}`
-          : '';
-  const reason = `수읽기 ${depthReached}턴(${depthReached * 2}수) · ${elapsedMs}ms · ${evaluated}개안 · 유비 최소HP ${Math.round(bestEval.worstLeaderMinHpRatio * 100)}% · 피해 -${bestEval.avgAllyDmg}/적 -${bestEval.avgEnemyDmg} · +${bestEval.avgExp} EXP${deltaNote}`;
+      : baselineEval.timeoutRate > 0 && bestEval.timeoutRate === 0
+        ? ` · 기본안 타임아웃(${Math.round(baselineEval.timeoutRate * 100)}%) 회피!`
+        : deltaHp >= 5
+          ? ` · 기본안 대비 유비HP +${deltaHp}%p`
+          : bestEval.score > baselineEval.score + 500
+            ? ` · 기본안 대비 점수 +${bestEval.score - baselineEval.score}`
+            : '';
+  const reason = `${modeTag}수읽기 ${depthReached}턴(${depthReached * 2}수) · ${elapsedMs}ms · ${evaluated}개안 · 유비 최소HP ${Math.round(bestEval.worstLeaderMinHpRatio * 100)}% · 피해 -${bestEval.avgAllyDmg}/적 -${bestEval.avgEnemyDmg} · +${bestEval.avgExp} EXP${deltaNote}`;
 
   return {
     orders: bestPlan.orders,

@@ -118,4 +118,37 @@ describe('multi-turn lookahead planner', () => {
     expect(m.leaderAlive).toBe(true);
     expect(m.totalExp).toBeGreaterThan(200);
   });
+
+  it('refuses to camp into timeout on the final turn and takes the winning boss kill', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    ds[0xe198] = 23; // final turn (turn 23 of turnLimit 24)
+    ds[0xe199] = 24;
+    // Place 유비 adjacent to a low-HP enemy commander on the final turn
+    const r0 = 0xe2a2;
+    ds[r0 + 3] = 8;
+    ds[r0 + 4] = 5;
+    const o2 = 0x7a94 + 2 * 0x2c;
+    ds[o2 + 0x1e] = 40; // low HP boss killable this turn
+    ds[o2 + 0x1f] = 0;
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(s.width * s.height);
+    terrain[5 * s.width + 6] = 13; // tempting fortress behind 유비
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 180, maxDepth: 2 });
+    expect(res.best.winRate).toBeGreaterThan(0.5);
+    expect(res.best.timeoutRate).toBeLessThan(0.5);
+    expect(res.reason).toContain('[돌파]');
+  });
+
+  it('breaches static Hold/Wait castle defenders without stalling into timeout', () => {
+    const castle = DEFAULT_BENCHMARKS.find((b) => b.id === 'static_castle')!;
+    const m = simulateBattle(castle, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
+      const p = planTurn(bs, terrain, st, { budgetMs: 120, maxDepth: 2 });
+      return { orders: p.orders, actions: p.actions };
+    });
+    expect(m.won).toBe(true);
+    expect(m.timeout).toBe(false);
+    expect(m.leaderAlive).toBe(true);
+  });
 });

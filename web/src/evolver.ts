@@ -226,7 +226,7 @@ function makeTerrain(w: number, h: number, marks: [number, number, number][]): U
   return t;
 }
 
-/** Nine diverse multi-unit tactical scenarios covering clearing, farming, terrain, rain ambush, double-band, choke point, low-level power leveling, Lv.98 cap trap, and tactic-terrain trap. */
+/** Ten diverse multi-unit tactical scenarios covering clearing, farming, terrain, rain ambush, double-band, choke point, low-level power leveling, Lv.98 cap trap, tactic-terrain trap, and static castle siege (Hold/Wait defenders). */
 export const DEFAULT_BENCHMARKS: BattleScenario[] = (() => {
   const learn = makeLearnTable();
   return [
@@ -502,6 +502,44 @@ export const DEFAULT_BENCHMARKS: BattleScenario[] = (() => {
         { slot: 17, name: '적술사2', x: 8, y: 6, cls: 15, level: 18, lead: 62, force: 42, intel: 86 },
         { slot: 18, name: '적창병1', x: 9, y: 4, cls: 1, level: 16, lead: 60, force: 64, intel: 45 },
         { slot: 19, name: '적궁병', x: 9, y: 6, cls: 4, level: 16, lead: 56, force: 60, intel: 45 },
+      ],
+    },
+    {
+      id: 'static_castle',
+      name: '부동 성채 공성전',
+      width: 20,
+      height: 14,
+      turnLimit: 18,
+      victoryBonusExp: 50,
+      weather: 0,
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(20, 14, [
+        [2, 5, TERRAIN_VILLAGE],
+        [2, 7, TERRAIN_VILLAGE],
+        [7, 5, TERRAIN_FOREST],
+        [7, 7, TERRAIN_FOREST],
+        [9, 6, TERRAIN_FOREST],
+        [10, 4, 4],
+        [10, 8, 4],
+        [11, 6, TERRAIN_VILLAGE],
+        [13, 5, TERRAIN_BARRACKS],
+        [13, 7, TERRAIN_BARRACKS],
+        [15, 5, TERRAIN_FORTRESS],
+        [15, 7, TERRAIN_FORTRESS],
+        [16, 6, TERRAIN_FORTRESS],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 3, y: 6, cls: 1, level: 16, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '관우', x: 4, y: 5, cls: 7, level: 16, lead: 95, force: 97, intel: 78 },
+        { slot: 2, name: '장비', x: 4, y: 7, cls: 7, level: 16, lead: 85, force: 98, intel: 45 },
+        { slot: 3, name: '군악대', x: 2, y: 6, cls: 12, level: 15, lead: 68, force: 42, intel: 80 },
+        { slot: 4, name: '주술사', x: 3, y: 7, cls: 15, level: 16, lead: 62, force: 42, intel: 88 },
+        { slot: 15, name: '적성주', x: 16, y: 6, cls: 1, level: 17, lead: 78, force: 74, intel: 60, mode: 2 },
+        { slot: 16, name: '성문창병1', x: 13, y: 5, cls: 1, level: 14, lead: 60, force: 64, intel: 45, mode: 3 },
+        { slot: 17, name: '성문창병2', x: 13, y: 7, cls: 1, level: 14, lead: 60, force: 64, intel: 45, mode: 3 },
+        { slot: 18, name: '성벽궁병1', x: 15, y: 5, cls: 4, level: 14, lead: 56, force: 62, intel: 45, mode: 2 },
+        { slot: 19, name: '성벽궁병2', x: 15, y: 7, cls: 4, level: 14, lead: 56, force: 62, intel: 45, mode: 2 },
       ],
     },
   ];

@@ -575,9 +575,19 @@ function getFarmingParams(st: Strategy): Required<FarmingParams> {
   return { ...DEFAULT_FARMING_PARAMS, ...(st.farmingParams ?? {}) };
 }
 
+export function estimateFinishTurns(s: BattleState, baseFinishTurns: number): number {
+  const cmd = s.enemies.find((e) => e.slot === ENEMY_COMMANDER) ?? s.enemies[0];
+  if (!cmd || !s.ours.length) return baseFinishTurns;
+  const minDistToCmd = Math.min(...s.ours.map((u) => dist(u, cmd)));
+  // Account for march time (~3 tiles/turn) plus ~2 turns to breach guards and kill the boss.
+  const travelNeeded = Math.ceil(minDistToCmd / 3) + 2;
+  const cap = s.turnLimit > 0 ? Math.max(baseFinishTurns, Math.floor(s.turnLimit * 0.55)) : baseFinishTurns;
+  return Math.max(baseFinishTurns, Math.min(cap, travelNeeded));
+}
+
 function inFinishPhase(s: BattleState, params: Required<FarmingParams>): boolean {
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
-  return remaining <= params.finishTurns || !s.ours.some(needsExp);
+  return remaining <= estimateFinishTurns(s, params.finishTurns) || !s.ours.some(needsExp);
 }
 
 export function minEnemyDist(s: BattleState, cell: { x: number; y: number }): number {
@@ -737,14 +747,15 @@ function tacticalAdvanceOrder(
     return null;
   }
 
-  // Only perform tactical staging while advancing in the first half of the battle so we never time out.
+  // Only perform tactical staging while advancing with comfortable turn margin so we never time out.
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
-  if (remaining <= 6) return null;
+  if (remaining <= estimateFinishTurns(s, 5) + 1) return null;
 
   const closest = s.enemies.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
   const closestThreat = tmap.threats.find((th) => th.unit.slot === closest.slot);
   const enemyMaxThreat = closestThreat ? closestThreat.move + Math.max(closestThreat.atkReach, closestThreat.elems.length ? 2 : 0) : 5;
   const cautious = sense === 'cautious';
+  const allStaticEnemies = s.enemies.every((e) => e.mode === MODE_HOLD || e.mode === MODE_WAIT);
 
   // Far away with zero hazard -> advance normally without wasting turns.
   if (curEnemyDist > enemyMaxThreat + myMove && curHaz === 0) return null;
@@ -777,7 +788,7 @@ function tacticalAdvanceOrder(
 
     const progress = (curEnemyDist - dist(c, closest)) * progressW;
     const rec = RECOVERY.has(t) ? 14 : 0;
-    const baitBonus = atk === 0 && ed <= enemyMaxThreat + 2 ? (cautious ? 16 : 10) : 0;
+    const baitBonus = !allStaticEnemies && atk === 0 && ed <= enemyMaxThreat + 2 ? (cautious ? 16 : 10) : 0;
     const freeHitPen = atk >= 1 && !canHit ? (cautious ? 16 : 10) : 0;
     const hitBonus = canHit && haz === 0 ? 14 : canHit ? 6 : 0;
     const score = progress + def * defW + rec + baitBonus + hitBonus - haz * hazW - atk * threatW - freeHitPen;
@@ -791,8 +802,8 @@ function tacticalAdvanceOrder(
   // Never issue MODE_MOVE_ONLY onto a tile where we could have attacked!
   if (!bestCell || bestInfo.canHit) return null;
 
-  // One-turn bait: only hold OUTSIDE enemy range on odd turns when already right at the edge (prevents infinite mutual camping).
-  if (curAtk === 0 && curHaz === 0 && bestInfo.atk > 0 && s.turn % 2 === 0 && curEnemyDist <= enemyMaxThreat + 1 && !isSupport) {
+  // One-turn bait: only hold OUTSIDE enemy range on odd turns against mobile enemies (static Hold/Wait enemies never walk out).
+  if (!allStaticEnemies && curAtk === 0 && curHaz === 0 && bestInfo.atk > 0 && s.turn % 2 === 0 && curEnemyDist <= enemyMaxThreat + 1 && !isSupport) {
     return {
       slot: u.slot,
       mode: MODE_WAIT,
