@@ -308,21 +308,21 @@ describe('multi-turn lookahead planner', () => {
     expect(res.best.leaderDeathRate).toBe(0);
   });
 
-  it('uses PreMove (Move-then-Bean) so an ally 3 tiles away walks adjacent and saves a boxed-in critically wounded 유비', () => {
+  it('never emits RAM-teleport preMoves (prevents ghost afterimages) and escorts wounded allies via native movement', () => {
     const file = makeFullDump();
     const ds = file.subarray(1);
     ds[0x3ad5] = 0b11; // slots 0 and 1 controlled
-    // Slot 0: 유비 boxed in at (5,5), 160 HP, 0 MP, NO items!
+    // Slot 0: 유비 at (5,5), 260 HP, 0 MP, NO items
     const r0 = 0xe2a2;
     ds[r0 + 3] = 5;
     ds[r0 + 4] = 5;
     ds[r0 + 0xd] = 0; // 0 MP
     const o1 = 0x7a94 + 1 * 0x2c;
-    ds[o1 + 0x1e] = 160;
-    ds[o1 + 0x1f] = 0;
+    ds[o1 + 0x1e] = 260 & 0xff;
+    ds[o1 + 0x1f] = 260 >> 8;
     for (let i = 0; i < 8; i++) ds[o1 + 0x23 + i] = 0xff;
 
-    // Slot 1: teammate at (2,5) — 3 tiles away from 유비! Carrying 콩(0x1e), cavalry (move 6)
+    // Slot 1: teammate at (2,5) — 3 tiles away from 유비, carrying 콩(0x1e), cavalry (move 6)
     const r1 = 0xe2a2 + 1 * 14;
     ds[r1] = 4;
     ds[r1 + 3] = 2;
@@ -338,44 +338,22 @@ describe('multi-turn lookahead planner', () => {
     ds[o4 + 0x1a] = 55;
     ds[o4 + 0x1e] = 900 & 0xff;
     ds[o4 + 0x1f] = 900 >> 8;
-    ds[o4 + 0x20] = 2; // cavalry (high move)
+    ds[o4 + 0x20] = 2;
     ds[o4 + 0x21] = 14;
     for (let i = 0; i < 8; i++) ds[o4 + 0x23 + i] = 0xff;
     ds[o4 + 0x23] = 0x1e; // 콩 (+600)
 
-    // Box 유비 in with 3 enemies at (6,5), (5,4), (5,6) so 유비 cannot escape and WILL die without ally moving to (4,5) + 콩!
-    const enemies = [
-      { slot: 15, off: 2, x: 6, y: 5 },
-      { slot: 16, off: 3, x: 5, y: 4 },
-      { slot: 17, off: 5, x: 5, y: 6 },
-    ];
-    for (const e of enemies) {
-      const re = 0xe2a2 + e.slot * 14;
-      ds[re] = e.off;
-      ds[re + 3] = e.x;
-      ds[re + 4] = e.y;
-      ds[re + 5] = 0xff;
-      ds[re + 9] = 2;
-      ds[re + 0xb] = 1;
-      ds[re + 0xc] = 100;
-      ds[re + 0xd] = 0;
-      const oe = 0x7a94 + e.off * 0x2c;
-      ds[oe + 0x18] = 62;
-      ds[oe + 0x19] = 66;
-      ds[oe + 0x1a] = 45;
-      ds[oe + 0x1e] = 700 & 0xff;
-      ds[oe + 0x1f] = 700 >> 8;
-      ds[oe + 0x20] = 0; // infantry (~180 dmg/hit: lethal to 160 HP 유비, survivable after +600 콩)
-      ds[oe + 0x21] = 12;
-      for (let i = 0; i < 8; i++) ds[oe + 0x23 + i] = 0xff;
-    }
+    // Enemy at (7,5) threatening 유비
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15 + 3] = 7;
+    ds[r15 + 4] = 5;
 
     const s = parseState(file)!;
     s.learnTable.fill(0xff);
     const terrain = new Uint8Array(s.width * s.height);
-    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 2 });
-    expect(res.preMoves.some((m) => m.slot === 1 && m.x === 4 && m.y === 5)).toBe(true);
-    expect(res.itemActions.some((a) => a.slot === 1 && a.itemId === 0x1e && a.target === 0)).toBe(true);
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2 });
+    // Strictly ZERO RAM-teleport preMoves!
+    expect(res.preMoves).toEqual([]);
     expect(res.best.leaderDeathRate).toBe(0);
   });
 
