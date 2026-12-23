@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseState, STATE_SIZE } from '../src/commander';
 import type { Command, EventRecord, Stage } from '../src/formats/scenario';
-import { analyzeStageIntel, describeStageIntel, isInExitZone } from '../src/stageintel';
+import { analyzeStageIntel, describeStageIntel, isInAmbushZone, isInExitZone, isInTreasureZone } from '../src/stageintel';
 
 function makeDumpWithContext(opts?: {
   chapter?: number;
@@ -239,5 +239,68 @@ describe('stageintel live script analyzer', () => {
     expect(intel.exits).toEqual([{ officer: 0, x1: 10, y1: 2, x2: 13, y2: 4, teamBonusExp: 40 }]);
     expect(isInExitZone(intel, 0, 11, 3)).toBe(true);
     expect(isInExitZone(intel, 0, 9, 3)).toBe(false);
+  });
+
+  it('extracts treasures (ADD_ITEM), non-duel adjacency events (UNIT_FORCE/HALVE), and ambush/reinforcement warnings', () => {
+    const stage = makeStage(
+      [
+        // Event 0: trigger 6 (unitAt) any player (0x400) at (3, 7) -> ADD_ITEM(0x20) (non-victory treasure!)
+        { index: 0, trigger: 6, group: 0, resident: false, p1: 0x400, p2: (7 << 8) | 3, p3: 0, code: 100 },
+        // Event 1: trigger 4 (adjacent) 유비(0) <-> 화웅(5) -> UNIT_FORCE (persuasion/defection!)
+        { index: 1, trigger: 4, group: 0, resident: false, p1: 0, p2: 5, p3: 0, code: 200 },
+        // Event 2: trigger 11 (unitInArea) any player in (8,2)-(12,6) -> REINFORCE (area ambush!)
+        { index: 2, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (2 << 8) | 8, p3: (6 << 8) | 12, code: 300 },
+        // Event 3: trigger 1 (turn 5) -> REINFORCE (turn reinforcement!)
+        { index: 3, trigger: 1, group: 0, resident: false, p1: 5, p2: 0, p3: 0, code: 400 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x2b, name: 'ADD_ITEM', size: 2, item: 0x20 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          200,
+          [
+            { op: 0x1a, name: 'UNIT_FORCE', size: 3, officer: 5, force: 0 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          300,
+          [
+            { op: 0x22, name: 'REINFORCE', size: 7, officer: 20, x: 10, y: 4, facing: 0, mode: 1 } as unknown as Command,
+            { op: 0x22, name: 'REINFORCE', size: 7, officer: 21, x: 11, y: 4, facing: 0, mode: 1 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          400,
+          [
+            { op: 0x22, name: 'REINFORCE', size: 7, officer: 22, x: 12, y: 5, facing: 0, mode: 1 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const s = parseState(makeDumpWithContext())!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.treasures).toEqual([{ officer: 0x400, x1: 3, y1: 7, x2: 3, y2: 7, itemIds: [0x20] }]);
+    expect(intel.adjEvents).toEqual([{ actorOfficer: 0, enemyOfficer: 5, kind: 'defect' }]);
+    expect(intel.ambushes).toHaveLength(2);
+    expect(intel.ambushes?.some((a) => a.kind === 'area' && a.spawnCount === 2)).toBe(true);
+    expect(intel.ambushes?.some((a) => a.kind === 'turn' && a.turn === 5)).toBe(true);
+    expect(isInTreasureZone(intel, 0, 3, 7)).toBe(true);
+    expect(isInTreasureZone(intel, 0, 4, 7)).toBe(false);
+    expect(isInAmbushZone(intel, 0, 9, 4)).toBe(true);
+    expect(isInAmbushZone(intel, 0, 2, 2)).toBe(false);
+    const desc = describeStageIntel(intel, s).join('\n');
+    expect(desc).toContain('보물');
+    expect(desc).toContain('특수 인접');
+    expect(desc).toContain('매복');
+    expect(desc).toContain('적 증원 예고');
   });
 });

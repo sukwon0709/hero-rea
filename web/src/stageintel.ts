@@ -36,6 +36,39 @@ export interface ExitObjective {
   teamBonusExp: number;
 }
 
+export interface TreasureObjective {
+  /** Officer ID that can collect the item (0x400 = any player unit). */
+  officer: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  itemIds: number[];
+}
+
+export interface AdjacencyEvent {
+  /** Acting player officer ID (or 0x400 = any player unit). */
+  actorOfficer: number;
+  /** Adjacent target enemy officer ID. */
+  enemyOfficer: number;
+  /** Effect kind: 'defect' (UNIT_FORCE), 'remove' (enemy leaves), 'halve' (enemy halved), 'item' (ADD_ITEM). */
+  kind: 'defect' | 'remove' | 'halve' | 'item';
+}
+
+export interface AmbushWarning {
+  kind: 'area' | 'turn' | 'defeat';
+  /** Triggering officer (0x400 = any player unit for area; target officer for defeat; -1 for turn). */
+  officer: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  /** Turn number when kind === 'turn'. */
+  turn: number;
+  /** Estimated number of enemy units reinforced or woken up. */
+  spawnCount: number;
+}
+
 export interface StageIntel {
   /** Active, not-yet-triggered duels where both participants are currently on the field. */
   duels: DuelOpportunity[];
@@ -51,6 +84,12 @@ export interface StageIntel {
   exits: ExitObjective[];
   /** Preferred victory strategy: 'combat-team-exp' (avoid premature exit) or 'exit' (escape-only stage). */
   preferredVictory: 'combat-team-exp' | 'exit';
+  /** Active collectible item/treasure cells (unitAt / unitInArea -> ADD_ITEM without ending battle). */
+  treasures?: TreasureObjective[];
+  /** Active non-duel beneficial adjacency events (persuasion, defection, enemy retreat/halve). */
+  adjEvents?: AdjacencyEvent[];
+  /** Active enemy reinforcement / ambush warnings (area lines, upcoming turns, officer defeats). */
+  ambushes?: AmbushWarning[];
 }
 
 const u16 = (d: Uint8Array, o: number) => d[o] | (d[o + 1] << 8);
@@ -140,9 +179,23 @@ function activeGroupRecords(stage: Stage, ctx: ScriptContextInfo): EventRecord[]
   return out;
 }
 
+/** Counts enemy reinforcements / ambush spawns triggered by a command list. */
+function countEnemySpawns(cmds: Command[], ourOfficers: Set<number>): number {
+  let count = 0;
+  for (const c of cmds) {
+    if (c.name === 'REINFORCE') {
+      if (!ourOfficers.has(c.officer)) count++;
+    } else if (c.name === 'BATTLE_UNITS' && c.side === 0) {
+      count += c.units.filter((u) => u.officer !== 0xffff).length;
+    }
+  }
+  return count;
+}
+
 /**
  * Analyzes the active battle's script context + stage data to discover active duels,
- * all victory routes (combat vs position/area exits), team bonus EXP, and protected VIPs.
+ * all victory routes (combat vs position/area exits), treasures, special persuasion/debuff
+ * adjacency events, ambush/reinforcement warnings, team bonus EXP, and protected VIPs.
  */
 export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIntel | null {
   const ctx = s.scriptContext;
@@ -154,6 +207,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
 
   const duels: DuelOpportunity[] = [];
   const exits: ExitObjective[] = [];
+  const treasures: TreasureObjective[] = [];
+  const adjEvents: AdjacencyEvent[] = [];
+  const ambushes: AmbushWarning[] = [];
   let combatVictoryBonusExp = 0;
   let hasTargetDefeatedVictory = false;
 
@@ -163,18 +219,21 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
   if (stage && ctx) {
     const recs = activeGroupRecords(stage, ctx);
     const seenDuels = new Set<string>();
+    const seenAdj = new Set<string>();
+    const seenTreasures = new Set<string>();
+    const seenAmbushes = new Set<string>();
 
     for (const r of recs) {
       const cmds = walkReachableCommands(stage, r.code, flags);
       if (!cmds.length) continue;
 
-      // 1) Adjacency duels (trigger 4: p1 = acting officer or 0x400, p2 = neighbour officer)
+      // 1) Adjacency events (trigger 4: p1 = acting officer or 0x400, p2 = neighbour officer)
       if (r.trigger === 4) {
-        const duelCmd = cmds.find((c) => c.name === 'DUEL');
-        if (duelCmd && duelCmd.name === 'DUEL') {
-          const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
-          const enemyOk = enemyOfficers.has(r.p2);
-          if (actorOk && enemyOk) {
+        const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
+        const enemyOk = enemyOfficers.has(r.p2);
+        if (actorOk && enemyOk) {
+          const duelCmd = cmds.find((c) => c.name === 'DUEL');
+          if (duelCmd && duelCmd.name === 'DUEL') {
             const key = `${r.p1}:${r.p2}`;
             if (!seenDuels.has(key)) {
               seenDuels.add(key);
@@ -189,13 +248,98 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                 defeatsEnemy,
               });
             }
+          } else {
+            // Non-duel beneficial adjacency events: defection/recruit, enemy leaves, enemy halved, or free item
+            const kind: AdjacencyEvent['kind'] | null = cmds.some((c) => c.name === 'UNIT_FORCE' && c.officer === r.p2)
+              ? 'defect'
+              : cmds.some((c) => c.name === 'REMOVE' && c.officer === r.p2)
+                ? 'remove'
+                : cmds.some((c) => c.name === 'HALVE' && c.a !== 0)
+                  ? 'halve'
+                  : cmds.some((c) => c.name === 'ADD_ITEM')
+                    ? 'item'
+                    : null;
+            if (kind) {
+              const key = `${r.p1}:${r.p2}:${kind}`;
+              if (!seenAdj.has(key)) {
+                seenAdj.add(key);
+                adjEvents.push({ actorOfficer: r.p1, enemyOfficer: r.p2, kind });
+              }
+            }
           }
         }
       }
 
-      // Inspect victory BATTLE_END events (not followed by GAME_OVER)
       const endIdx = cmds.findIndex((c) => c.name === 'BATTLE_END');
-      const isVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER';
+      const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
+      const isVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
+
+      // 2) Turn-based or defeat-triggered enemy reinforcements (ambush warnings)
+      const enemySpawns = countEnemySpawns(cmds, ourOfficers);
+      if (enemySpawns > 0 && !isVictory && !hasGameOver) {
+        if (r.trigger === 1 && r.p1 >= s.turn) {
+          const key = `turn:${r.p1}`;
+          if (!seenAmbushes.has(key)) {
+            seenAmbushes.add(key);
+            ambushes.push({ kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: r.p1, spawnCount: enemySpawns });
+          }
+        } else if (r.trigger === 12 && enemyOfficers.has(r.p1)) {
+          const key = `defeat:${r.p1}`;
+          if (!seenAmbushes.has(key)) {
+            seenAmbushes.add(key);
+            ambushes.push({ kind: 'defeat', officer: r.p1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 0, spawnCount: enemySpawns });
+          }
+        } else if (r.trigger === 6 || r.trigger === 11) {
+          const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
+          if (actorOk) {
+            const x1 = r.p2 & 0xff;
+            const y1 = (r.p2 >> 8) & 0xff;
+            const x2 = r.trigger === 11 ? r.p3 & 0xff : x1;
+            const y2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : y1;
+            const ax1 = Math.min(x1, x2);
+            const ay1 = Math.min(y1, y2);
+            const ax2 = Math.max(x1, x2);
+            const ay2 = Math.max(y1, y2);
+            const key = `area:${r.p1}:${ax1},${ay1},${ax2},${ay2}`;
+            if (!seenAmbushes.has(key)) {
+              seenAmbushes.add(key);
+              ambushes.push({
+                kind: 'area',
+                officer: r.p1,
+                x1: ax1,
+                y1: ay1,
+                x2: ax2,
+                y2: ay2,
+                turn: 0,
+                spawnCount: enemySpawns,
+              });
+            }
+          }
+        }
+      }
+
+      // 3) Collectible treasure / hidden item cells (unitAt / unitInArea -> ADD_ITEM without ending battle)
+      if ((r.trigger === 6 || r.trigger === 11) && !isVictory && !hasGameOver) {
+        const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
+        const itemIds = cmds.filter((c): c is Extract<Command, { name: 'ADD_ITEM' }> => c.name === 'ADD_ITEM').map((c) => c.item);
+        if (actorOk && itemIds.length > 0) {
+          const x1 = r.p2 & 0xff;
+          const y1 = (r.p2 >> 8) & 0xff;
+          const x2 = r.trigger === 11 ? r.p3 & 0xff : x1;
+          const y2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : y1;
+          const tx1 = Math.min(x1, x2);
+          const ty1 = Math.min(y1, y2);
+          const tx2 = Math.max(x1, x2);
+          const ty2 = Math.max(y1, y2);
+          const key = `${r.p1}:${tx1},${ty1},${tx2},${ty2}`;
+          if (!seenTreasures.has(key)) {
+            seenTreasures.add(key);
+            treasures.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2, itemIds });
+          }
+        }
+      }
+
+      // 4) Victory routes (BATTLE_END without GAME_OVER)
       if (!isVictory) continue;
 
       const bonusExp = cmds.reduce(
@@ -207,12 +351,10 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
         hasTargetDefeatedVictory = true;
         if (bonusExp > combatVictoryBonusExp) combatVictoryBonusExp = bonusExp;
       } else if (r.trigger === 6) {
-        // unitAt: p1 = officer (or 0x400), p2 = (y << 8) | x
         const x = r.p2 & 0xff;
         const y = (r.p2 >> 8) & 0xff;
         exits.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, teamBonusExp: bonusExp });
       } else if (r.trigger === 11) {
-        // unitInArea: p1 = officer (or 0x400), p2 = (y1 << 8) | x1, p3 = (y2 << 8) | x2
         const x1 = r.p2 & 0xff;
         const y1 = (r.p2 >> 8) & 0xff;
         const x2 = r.p3 & 0xff;
@@ -230,8 +372,6 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
   }
 
   const hasCombatVictory = hasTargetDefeatedVictory || victoryOfficer !== null || exits.length === 0;
-  // When multiple victory conditions exist (combat + exit), prefer combat-team-exp so the entire
-  // surviving team collects kill EXP, duels, and the full team victory bonus instead of escaping early.
   const preferredVictory: 'combat-team-exp' | 'exit' = hasCombatVictory ? 'combat-team-exp' : 'exit';
 
   return {
@@ -242,6 +382,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     hasCombatVictory,
     exits,
     preferredVictory,
+    treasures,
+    adjEvents,
+    ambushes,
   };
 }
 
@@ -250,6 +393,28 @@ export function isInExitZone(intel: StageIntel | null | undefined, officer: numb
   if (!intel || !intel.exits.length) return false;
   return intel.exits.some(
     (ex) => (ex.officer === officer || ex.officer === 0x400) && x >= ex.x1 && x <= ex.x2 && y >= ex.y1 && y <= ex.y2,
+  );
+}
+
+/** True when unit `(x, y)` sits inside an active collectible treasure zone for that unit's officer ID. */
+export function isInTreasureZone(intel: StageIntel | null | undefined, officer: number, x: number, y: number): boolean {
+  if (!intel?.treasures?.length) return false;
+  return intel.treasures.some(
+    (tr) => (tr.officer === officer || tr.officer === 0x400) && x >= tr.x1 && x <= tr.x2 && y >= tr.y1 && y <= tr.y2,
+  );
+}
+
+/** True when unit `(x, y)` crosses an active area-triggered enemy ambush line. */
+export function isInAmbushZone(intel: StageIntel | null | undefined, officer: number, x: number, y: number): boolean {
+  if (!intel?.ambushes?.length) return false;
+  return intel.ambushes.some(
+    (am) =>
+      am.kind === 'area' &&
+      (am.officer === officer || am.officer === 0x400) &&
+      x >= am.x1 &&
+      x <= am.x2 &&
+      y >= am.y1 &&
+      y <= am.y2,
   );
 }
 
@@ -264,6 +429,20 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
   };
   for (const d of intel.duels) {
     lines.push(`일기토 감지: ${nameOf(d.actorOfficer)} ↔ ${nameOf(d.enemyOfficer)} (접근·유도 우선)`);
+  }
+  for (const ev of intel.adjEvents ?? []) {
+    const label = ev.kind === 'defect' ? '아군 전향' : ev.kind === 'remove' ? '즉시 퇴각' : ev.kind === 'halve' ? '적군 반감' : '아이템';
+    lines.push(`특수 인접 이벤트(${label}): ${nameOf(ev.actorOfficer)} ↔ ${nameOf(ev.enemyOfficer)}`);
+  }
+  for (const tr of intel.treasures ?? []) {
+    lines.push(`보물/아이템 감지: (${tr.x1},${tr.y1}) [${nameOf(tr.officer)}, 도구 ${tr.itemIds.length}개]`);
+  }
+  for (const am of intel.ambushes ?? []) {
+    if (am.kind === 'area') {
+      lines.push(`매복 구역 경보: (${am.x1},${am.y1})~(${am.x2},${am.y2}) 진입 시 적 증원 ~${am.spawnCount}부대`);
+    } else if (am.kind === 'turn' && am.turn <= s.turn + 3) {
+      lines.push(`적 증원 예고: ${am.turn + 1}턴 적 증원 ~${am.spawnCount}부대`);
+    }
   }
   if (intel.exits.length > 0 && intel.hasCombatVictory) {
     const ex = intel.exits[0];

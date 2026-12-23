@@ -62,7 +62,7 @@ try {
         totalDepth += res.depthReached;
         totalEval += res.evaluated;
         totalPlanMs += res.elapsedMs;
-        return { orders: res.orders, actions: res.actions, itemActions: res.itemActions };
+        return { orders: res.orders, actions: res.actions, itemActions: res.itemActions, preMoves: res.preMoves };
       });
       if (pm.won) { pWin++; spW++; }
       if (pm.timeout) pTo++;

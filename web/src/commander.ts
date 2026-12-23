@@ -23,7 +23,17 @@
 
 import { healingItemSpec, healUseful } from './engine/battle/combat';
 import { rangeCells, type Field } from './engine/battle/hex';
-import { castableTactics, healAmounts, healKind, maxHp, Rng, tacticTerrainOk, tryCure } from './engine/battle/rules';
+import {
+  castableTactics,
+  healAmounts,
+  healKind,
+  maxHp,
+  moraleDrop,
+  Rng,
+  tacticSucceeds,
+  tacticTerrainOk,
+  tryCure,
+} from './engine/battle/rules';
 import {
   CLASS_BAND,
   CLASS_COUNT,
@@ -149,7 +159,7 @@ export interface ScriptContextInfo {
   defeatOfficer: number;
 }
 
-/** Direct tactic cast sent in extended AIORDER.BIN (executed by aiblob.asm via 1cb6:b2d6). */
+/** Direct tactic cast sent in extended AIORDER.BIN (executed safely in DGROUP by aiblob.asm). */
 export interface TacticAction {
   slot: number;
   tactic: number;
@@ -165,6 +175,15 @@ export interface ItemAction {
   itemIdx: number;
   itemId: number;
   target: number;
+  /** Korean, for the page's log. */
+  text: string;
+}
+
+/** Direct pre-move sent in AIORDER.BIN pre-move queue (executed in DGROUP + mapSeg:unitAt before tactics/items). */
+export interface PreMove {
+  slot: number;
+  x: number;
+  y: number;
   /** Korean, for the page's log. */
   text: string;
 }
@@ -1610,9 +1629,188 @@ interface EncodedItemRecord {
   flags: number; // bit 0 = clear UnitFlag.Confused
 }
 
-function encodeItemActions(s: BattleState, itemActions: ItemAction[]): EncodedItemRecord[] {
+interface EncodedTacticRecord {
+  casterSlot: number; // 0..14 primary, 0xfe area continuation
+  mpCost: number;
+  expAdd: number;
+  targetSlot: number; // 0..14 allies (heals), 15..44 enemies (debuffs)
+  hpAdd: number;
+  maxHp: number;
+  moraleAdd: number;
+  moraleSub: number;
+  flagSet: number;
+  flagClr: number;
+}
+
+function posMapWithPreMoves(s: BattleState, preMoves: PreMove[]): Map<number, { x: number; y: number }> {
+  const map = new Map<number, { x: number; y: number }>();
+  for (const u of s.bySlot.values()) map.set(u.slot, { x: u.x, y: u.y });
+  for (const pm of preMoves) {
+    if (pm.slot >= 0 && pm.slot < PLAYER_SLOTS && pm.x >= 0 && pm.y >= 0 && pm.x < s.width && pm.y < s.height) {
+      map.set(pm.slot, { x: pm.x, y: pm.y });
+    }
+  }
+  return map;
+}
+
+/**
+ * Encodes direct tactics (15..35: confusion, morale drop, single/area heals) into 12-byte pure-DGROUP
+ * records executed safely by aiblob.asm without calling unverified MAIN.EXE far functions.
+ * Enforces strict side separation: heals ONLY target allies (<15), debuffs ONLY target enemies (>=15).
+ */
+function encodeTacticActions(
+  s: BattleState,
+  actions: TacticAction[],
+  preMoves: PreMove[] = [],
+): EncodedTacticRecord[] {
+  const records: EncodedTacticRecord[] = [];
+  const gridField = { width: s.width, height: s.height } as Field;
+  const posOf = posMapWithPreMoves(s, preMoves);
+  const allies = [...s.bySlot.values()].filter((u) => u.slot < PLAYER_SLOTS);
+  const rng = new Rng(((s.seq + 1) * 521 + (s.turn + 1) * 67 + 29) & 0x7fffffff);
+
+  for (const act of actions) {
+    if (records.length >= MAX_ACTIONS) break;
+    const caster = s.bySlot.get(act.slot);
+    if (!caster || act.slot < 0 || act.slot >= PLAYER_SLOTS) continue;
+    const t = act.tactic;
+    if (t < 15 || t >= TACTIC_COUNT) continue; // damage tactics (0..14) are handled by DOS AI, never direct queue
+    const mpCost = TACTIC_MP[t];
+    if (caster.mp < mpCost) continue;
+    const cPos = posOf.get(caster.slot) ?? { x: caster.x, y: caster.y };
+    const oc = {
+      lead: caster.lead ?? 65,
+      force: caster.force ?? 65,
+      intel: caster.intel,
+      hp: caster.troops,
+      cls: caster.cls,
+      level: Math.max(1, caster.level),
+      exp: caster.exp,
+      items: caster.items ?? [],
+    };
+    const expAdd = needsExp(caster)
+      ? Math.max(
+          0,
+          Math.min(
+            255,
+            act.exp || (t >= 21 && t <= 29 && (caster.cls === CLASS_BAND || caster.cls === CLASS_SUPPLY) ? 12 : 8),
+          ),
+        )
+      : 0;
+
+    if (t <= 20) {
+      // Hostile debuffs (15..17 confusion, 18..20 morale drop): ENEMY targets (15..44) ONLY!
+      const mainTarget = s.bySlot.get(act.target);
+      if (!mainTarget || mainTarget.slot < PLAYER_SLOTS || mainTarget.slot >= UNIT_SLOTS) continue;
+      const targets: BattleUnit[] = [mainTarget];
+      if (t === 17) {
+        const mtPos = posOf.get(mainTarget.slot) ?? { x: mainTarget.x, y: mainTarget.y };
+        for (const e of s.enemies) {
+          if (e.slot === mainTarget.slot) continue;
+          const ep = posOf.get(e.slot) ?? { x: e.x, y: e.y };
+          if (Math.abs(ep.x - mtPos.x) + Math.abs(ep.y - mtPos.y) === 1) targets.push(e);
+        }
+      }
+      let first = true;
+      for (const tu of targets) {
+        if (records.length >= MAX_ACTIONS) break;
+        const ot = {
+          lead: tu.lead ?? 60,
+          force: tu.force ?? 60,
+          intel: tu.intel,
+          hp: tu.troops,
+          cls: tu.cls,
+          level: Math.max(1, tu.level),
+          exp: tu.exp,
+          items: tu.items ?? [],
+        };
+        let flagSet = 0;
+        let mSub = 0;
+        if (t <= 17) {
+          if (tacticSucceeds(rng, oc, ot, 2)) flagSet = UnitFlag.Confused;
+        } else {
+          if (tacticSucceeds(rng, oc, ot, 4)) mSub = Math.min(100, moraleDrop(oc, ot, TACTIC_POWER[t], tu.morale));
+        }
+        records.push({
+          casterSlot: first ? act.slot : 0xfe,
+          mpCost: first ? mpCost : 0,
+          expAdd: first ? expAdd : 0,
+          targetSlot: tu.slot,
+          hpAdd: 0,
+          maxHp: 0,
+          moraleAdd: 0,
+          moraleSub: mSub,
+          flagSet,
+          flagClr: 0,
+        });
+        first = false;
+      }
+    } else {
+      // Single heal (21..29) or Area heal (30..35): ALLY targets (<15) ONLY!
+      const isArea = t >= 30;
+      const kind = healKind(t);
+      const power = isArea ? (t - 30) % 3 : TACTIC_POWER[t];
+      const targetList: BattleUnit[] = isArea
+        ? allies.filter((a) => {
+            const ap = posOf.get(a.slot) ?? { x: a.x, y: a.y };
+            const cells = rangeCells(gridField, cPos.x, cPos.y, power | 0x80, true);
+            return cells.some(([x, y]) => x === ap.x && y === ap.y);
+          })
+        : s.bySlot.has(act.target)
+          ? [s.bySlot.get(act.target)!]
+          : [];
+
+      let first = true;
+      for (const target of targetList) {
+        if (records.length >= MAX_ACTIONS) break;
+        if (target.slot < 0 || target.slot >= PLAYER_SLOTS) continue;
+        const ot = {
+          lead: target.lead ?? 65,
+          force: target.force ?? 65,
+          intel: target.intel,
+          hp: target.troops,
+          cls: target.cls,
+          level: Math.max(1, target.level),
+          exp: target.exp,
+          items: target.items ?? [],
+        };
+        if (!isArea && !healUseful(kind, ot, target.morale, (target.flags & UnitFlag.Confused) !== 0)) continue;
+        const h = healAmounts(rng, power, kind, oc, ot, target.morale);
+        let cured = false;
+        if (kind & 2) {
+          const newMorale = Math.min(100, target.morale + h.morale);
+          const simUnit = { morale: newMorale, flags: target.flags, status: ON_FIELD };
+          if ((newMorale > target.morale || newMorale === 100) && tryCure(rng, simUnit, ot.lead)) {
+            cured = true;
+          }
+        }
+        records.push({
+          casterSlot: first ? act.slot : 0xfe,
+          mpCost: first ? mpCost : 0,
+          expAdd: first ? expAdd : 0,
+          targetSlot: target.slot,
+          hpAdd: h.hp,
+          maxHp: target.maxTroops || maxHp(ot),
+          moraleAdd: h.morale,
+          moraleSub: 0,
+          flagSet: 0,
+          flagClr: cured ? UnitFlag.Confused : 0,
+        });
+        first = false;
+      }
+    }
+  }
+  return records;
+}
+
+function encodeItemActions(
+  s: BattleState,
+  itemActions: ItemAction[],
+  preMoves: PreMove[] = [],
+): EncodedItemRecord[] {
   const records: EncodedItemRecord[] = [];
   const gridField = { width: s.width, height: s.height } as Field;
+  const posOf = posMapWithPreMoves(s, preMoves);
   const allies = [...s.bySlot.values()].filter((u) => u.slot < PLAYER_SLOTS);
   const rng = new Rng(((s.seq + 1) * 257 + (s.turn + 1) * 31 + 17) & 0x7fffffff);
 
@@ -1624,10 +1822,12 @@ function encodeItemActions(s: BattleState, itemActions: ItemAction[]): EncodedIt
     if (!spec) continue;
     if (user.items && user.items[act.itemIdx] !== act.itemId) continue;
 
+    const uPos = posOf.get(user.slot) ?? { x: user.x, y: user.y };
     const targetList: BattleUnit[] = spec.area
       ? allies.filter((a) => {
-          const cells = rangeCells(gridField, user.x, user.y, spec.rangeShape, true);
-          return cells.some(([x, y]) => x === a.x && y === a.y);
+          const ap = posOf.get(a.slot) ?? { x: a.x, y: a.y };
+          const cells = rangeCells(gridField, uPos.x, uPos.y, spec.rangeShape, true);
+          return cells.some(([x, y]) => x === ap.x && y === ap.y);
         })
       : s.bySlot.has(act.target)
         ? [s.bySlot.get(act.target)!]
@@ -1676,24 +1876,34 @@ function encodeItemActions(s: BattleState, itemActions: ItemAction[]): EncodedIt
 
 /**
  * AIORDER.BIN answering `s`.
- * Legacy (no tactics, no items): 1 + 210 bytes (seq + 15 player records).
- * Tactic-extended (tactics only): + actionCount byte + 3 bytes per tactic { slot, tactic, target }.
- * Full extended (with healing items): + itemCount byte + 10 bytes per healing-item record.
+ * Legacy (no tactics, no items, no pre-moves): 1 + 210 bytes (seq + 15 player records).
+ * Tactic-extended: + tacticCount byte + 12 bytes per pure-DGROUP tactic effect record.
+ * Item-extended: + itemCount byte + 10 bytes per pure-DGROUP healing-item record.
+ * PreMove-extended: + moveCount byte + 3 bytes per pre-move { slot, destX, destY }.
  */
 export function orderFile(
   s: BattleState,
   orders: Order[],
   actions: TacticAction[] = [],
   itemActions: ItemAction[] = [],
+  preMoves: PreMove[] = [],
 ): Uint8Array {
-  const tacticCount = Math.min(actions.length, MAX_ACTIONS);
-  const encodedItems = itemActions.length > 0 ? encodeItemActions(s, itemActions) : [];
+  const validMoves = preMoves
+    .filter((m) => m.slot >= 0 && m.slot < PLAYER_SLOTS && m.x >= 0 && m.y >= 0 && m.x < s.width && m.y < s.height)
+    .slice(0, MAX_ACTIONS);
+  const encodedTactics = actions.length > 0 ? encodeTacticActions(s, actions, validMoves) : [];
+  const tacticCount = encodedTactics.length;
+  const encodedItems = itemActions.length > 0 ? encodeItemActions(s, itemActions, validMoves) : [];
   const itemCount = encodedItems.length;
-  const hasExtended = tacticCount > 0 || itemCount > 0;
-  const tacticExtra = hasExtended ? 1 + tacticCount * 3 : 0;
-  const itemExtra = itemCount > 0 ? 1 + itemCount * 10 : 0;
+  const moveCount = validMoves.length;
 
-  const out = new Uint8Array(1 + s.playerRecords.length + tacticExtra + itemExtra);
+  const hasExtended = tacticCount > 0 || itemCount > 0 || moveCount > 0;
+  const hasItemSection = itemCount > 0 || moveCount > 0;
+  const tacticExtra = hasExtended ? 1 + tacticCount * 12 : 0;
+  const itemExtra = hasItemSection ? 1 + itemCount * 10 : 0;
+  const moveExtra = moveCount > 0 ? 1 + moveCount * 3 : 0;
+
+  const out = new Uint8Array(1 + s.playerRecords.length + tacticExtra + itemExtra + moveExtra);
   out[0] = s.seq;
   out.set(s.playerRecords, 1);
   for (const o of orders) {
@@ -1707,13 +1917,23 @@ export function orderFile(
     const base = 1 + s.playerRecords.length;
     out[base] = tacticCount;
     for (let i = 0; i < tacticCount; i++) {
-      const a = actions[i];
-      out[base + 1 + i * 3] = a.slot;
-      out[base + 2 + i * 3] = a.tactic;
-      out[base + 3 + i * 3] = a.target;
+      const rec = encodedTactics[i];
+      const p = base + 1 + i * 12;
+      out[p] = rec.casterSlot;
+      out[p + 1] = rec.mpCost;
+      out[p + 2] = rec.expAdd;
+      out[p + 3] = rec.targetSlot;
+      out[p + 4] = rec.hpAdd & 0xff;
+      out[p + 5] = (rec.hpAdd >> 8) & 0xff;
+      out[p + 6] = rec.maxHp & 0xff;
+      out[p + 7] = (rec.maxHp >> 8) & 0xff;
+      out[p + 8] = rec.moraleAdd & 0xff;
+      out[p + 9] = rec.moraleSub & 0xff;
+      out[p + 10] = rec.flagSet & 0xff;
+      out[p + 11] = rec.flagClr & 0xff;
     }
-    if (itemCount > 0) {
-      const ibase = base + 1 + tacticCount * 3;
+    if (hasItemSection) {
+      const ibase = base + 1 + tacticCount * 12;
       out[ibase] = itemCount;
       for (let i = 0; i < itemCount; i++) {
         const rec = encodedItems[i];
@@ -1728,6 +1948,17 @@ export function orderFile(
         out[p + 7] = (rec.maxHp >> 8) & 0xff;
         out[p + 8] = rec.moraleAdd & 0xff;
         out[p + 9] = rec.flags & 0xff;
+      }
+      if (moveCount > 0) {
+        const mbase = ibase + 1 + itemCount * 10;
+        out[mbase] = moveCount;
+        for (let i = 0; i < moveCount; i++) {
+          const m = validMoves[i];
+          const p = mbase + 1 + i * 3;
+          out[p] = m.slot;
+          out[p + 1] = m.x;
+          out[p + 2] = m.y;
+        }
       }
     }
   }
