@@ -57,6 +57,8 @@ export interface BridgeCI {
 const STORE_KEY = 'hero-custom-ai';
 const LOOKAHEAD_KEY = 'hero-custom-ai-lookahead';
 const BUDGET_KEY = 'hero-custom-ai-budget';
+const SPEED_KEY = 'hero-custom-ai-speed';
+const SPEED_FILE = 'AISPEED';
 const STRATEGY_KEY = 'hero-custom-ai-strategy';
 const MEMORY_KEY = 'hero-custom-ai-memory';
 const PROMPT_KEY = 'hero-custom-ai-prompt';
@@ -64,6 +66,7 @@ const API_KEY = 'hero-anthropic-api-key';
 const POLL_MS = 200;
 const LOG_LINES = 40;
 const DEFAULT_BUDGET_MS = 29000;
+const DEFAULT_SPEED_MUL = 3;
 
 function load(key: string): string | null {
   try {
@@ -91,6 +94,11 @@ const loadBudget = () => {
   return Number.isFinite(v) && v >= 200 && v <= 30000 ? v : DEFAULT_BUDGET_MS;
 };
 const saveBudget = (ms: number) => save(BUDGET_KEY, String(ms));
+const loadSpeed = () => {
+  const v = Number(load(SPEED_KEY));
+  return Number.isInteger(v) && v >= 1 && v <= 8 ? v : DEFAULT_SPEED_MUL;
+};
+const saveSpeed = (mul: number) => save(SPEED_KEY, String(mul));
 
 function loadStrategy(): Strategy {
   const raw = load(STRATEGY_KEY);
@@ -112,11 +120,12 @@ function loadMemory(): LearningMemory {
   }
 }
 
-/** Extra files for the emulator's drive C: the AI routine, the order file and an empty state file. */
+/** Extra files for the emulator's drive C: the AI routine, the order file, speed setting, and an empty state file. */
 export function bridgeFiles(): { path: string; contents: Uint8Array }[] {
   return [
     { path: 'AI', contents: AI_BLOB.slice() },
     { path: ORDER_FILE, contents: Uint8Array.of(loadOn() ? 0 : ORDERS_OFF) },
+    { path: SPEED_FILE, contents: Uint8Array.of(loadSpeed()) },
     // fsReadFile never settles for a missing file, so the file the page polls exists from the start.
     { path: STATE_FILE, contents: new Uint8Array(1) },
   ];
@@ -127,11 +136,13 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   const box = panel.querySelector<HTMLInputElement>('input[type=checkbox]')!;
   const lookaheadBox = panel.querySelector<HTMLInputElement>('.ailookahead');
   const budgetSelect = panel.querySelector<HTMLSelectElement>('.aibudget');
+  const speedSelect = panel.querySelector<HTMLSelectElement>('.aispeed');
   const log = panel.querySelector<HTMLElement>('.ailog')!;
   const statusEl = panel.querySelector<HTMLElement>('.aistatus');
   let on = loadOn();
   let lookaheadOn = loadLookahead();
   let budgetMs = loadBudget();
+  let speedMul = loadSpeed();
   let maps: BattleMap[] | null = null;
   let fallbackItems: { value: number; type: number; name?: string }[] | null | undefined;
   const chapterCache = new Map<number, Stage[] | null>();
@@ -157,6 +168,17 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const v = Number(budgetSelect.value);
       budgetMs = Number.isFinite(v) && v >= 200 && v <= 30000 ? v : DEFAULT_BUDGET_MS;
       saveBudget(budgetMs);
+    };
+  }
+  if (speedSelect) {
+    speedSelect.value = String(speedMul);
+    speedSelect.onchange = async () => {
+      const v = Number(speedSelect.value);
+      speedMul = Number.isInteger(v) && v >= 1 && v <= 8 ? v : DEFAULT_SPEED_MUL;
+      saveSpeed(speedMul);
+      const ci = getCi();
+      if (ci) await ci.fsWriteFile(SPEED_FILE, Uint8Array.of(speedMul));
+      write(speedMul > 1 ? `AI 전투 전용 속도: ${speedMul}배속 (수동/스토리 1배속 유지)` : 'AI 전투 속도: 보통 (1배속)');
     };
   }
   panel.hidden = false;

@@ -92,7 +92,8 @@ const ENEMY_COMMANDER = PLAYER_SLOTS; // slot 15
 
 const FINISH_TURNS = 3; // switch from EXP farming to boss kill with <= 3 turns left
 const MAX_ACTIONS = 15; // max tactic actions accepted by aiblob.asm
-const MAX_ITEM_RECORDS = 15; // max healing-item records accepted by aiblob.asm
+const MAX_ITEM_RECORDS = 10; // max healing-item records accepted by aiblob.asm
+const MAX_PRE_MOVES = 12; // max pre-moves accepted by aiblob.asm
 
 export interface BattleUnit {
   slot: number;
@@ -677,26 +678,44 @@ export function classReach(cls: number): number {
   return [1, 2, 2, 3, 4][r] ?? 1;
 }
 
+export function isSleepingEnemy(e: Pick<BattleUnit, 'mode'>): boolean {
+  return e.mode === MODE_HOLD || e.mode === MODE_WAIT;
+}
+
 export interface EnemyThreatInfo {
   unit: BattleUnit;
   move: number;
   atkReach: number;
   tacReach: number;
   elems: number[]; // castable attack elements: 0 fire, 1 water(탁류), 2 rock
+  /** True when the enemy is stationary (MODE_HOLD) or reactive/asleep until entered (MODE_WAIT). */
+  sleeping: boolean;
 }
 
 export interface TacticalMap {
   rain: boolean;
   threats: EnemyThreatInfo[];
+  hasMobileEnemies: boolean;
+  hasSleepingEnemies: boolean;
   defAt(idx: number): number;
   attackersAt(x: number, y: number): number;
+  /** Number of actively advancing (non-HOLD/WAIT) enemies able to strike (x, y). */
+  activeAttackersAt(x: number, y: number): number;
+  /** Number of sleeping (MODE_WAIT) or fixed (MODE_HOLD) enemies triggered/able to strike (x, y). */
+  sleepingAttackersAt(x: number, y: number): number;
   elemHazardAt(x: number, y: number, idx: number): number;
+  /** Number of passable orthogonal neighbors (0..4); 1..2 indicates a strong chokepoint/bridge/gate. */
+  openNeighborsAt(x: number, y: number): number;
+  /** Relative terrain & chokepoint value: own DEF + (own DEF - avg attacker tile DEF) + choke + recovery. */
+  terrainAdvantageAt(x: number, y: number, idx: number): number;
 }
 
 export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalMap {
   const rain = WEATHER_TYPE[s.weather ?? 0] === RAIN;
   const threats: EnemyThreatInfo[] = s.enemies.map((e) => {
-    const move = CLASS_MOVE[e.cls] ?? 4;
+    const sleeping = isSleepingEnemy(e);
+    // MODE_HOLD never moves (ai.ts: evaluateReachable(s, u, 0)); MODE_WAIT moves only once a foe enters range.
+    const move = e.mode === MODE_HOLD ? 0 : (CLASS_MOVE[e.cls] ?? 4);
     const atkReach = classReach(e.cls);
     const elems: number[] = [];
     if (e.mp >= 4 && (e.flags & UnitFlag.Confused) === 0) {
@@ -710,24 +729,63 @@ export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalM
         elems.push(1);
       }
     }
-    return { unit: e, move, atkReach, tacReach: elems.length ? move + 2 : 0, elems };
+    return { unit: e, move, atkReach, tacReach: elems.length ? move + 2 : 0, elems, sleeping };
   });
+
+  const hasMobileEnemies = threats.some((th) => !th.sleeping);
+  const hasSleepingEnemies = threats.some((th) => th.sleeping);
 
   const defAt = (idx: number) => {
     const d = terrainDefence(terrain[idx]);
     return d >= 255 ? -1 : d;
   };
 
-  const attackersAt = (x: number, y: number) => {
+  // Precompute orthogonal passable neighbor counts & relative terrain/chokepoint advantage in O(W*H).
+  const nCells = s.width * s.height;
+  const openMap = new Uint8Array(nCells);
+  const advMap = new Int16Array(nCells);
+  for (let y = 0; y < s.height; y++) {
+    for (let x = 0; x < s.width; x++) {
+      const idx = y * s.width + x;
+      const myRaw = terrainDefence(terrain[idx]);
+      if (myRaw >= 255) continue;
+      let open = 0;
+      let adjDefSum = 0;
+      for (const [dx, dy] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) {
+        const nx = x + dx;
+        const ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= s.width || ny >= s.height) continue;
+        const nd = terrainDefence(terrain[ny * s.width + nx]);
+        if (nd >= 255) continue;
+        open++;
+        adjDefSum += nd;
+      }
+      openMap[idx] = open;
+      const avgAdjDef = open > 0 ? adjDefSum / open : myRaw;
+      const relAdv = myRaw - avgAdjDef;
+      const chokeBonus = open <= 1 ? 22 : open === 2 ? 12 : open === 3 ? 4 : 0;
+      const recBonus = RECOVERY.has(terrain[idx]) ? 18 : 0;
+      advMap[idx] = Math.round(myRaw * 1.1 + relAdv * 0.6 + chokeBonus + recBonus);
+    }
+  }
+
+  const countThreats = (x: number, y: number, filter: 'all' | 'active' | 'sleeping') => {
     let n = 0;
     for (const th of threats) {
-      if (th.atkReach <= 0) continue;
+      if (filter === 'active' && th.sleeping) continue;
+      if (filter === 'sleeping' && !th.sleeping) continue;
       if ((th.unit.flags & UnitFlag.Confused) !== 0) continue;
+      const reach = Math.max(th.atkReach, th.elems.length ? 2 : 0);
+      if (reach <= 0) continue;
       const d = Math.abs(th.unit.x - x) + Math.abs(th.unit.y - y);
-      if (d <= th.move + th.atkReach) n++;
+      if (d <= th.move + reach) n++;
     }
     return n;
   };
+
+  const attackersAt = (x: number, y: number) => countThreats(x, y, 'all');
+  const activeAttackersAt = (x: number, y: number) => countThreats(x, y, 'active');
+  const sleepingAttackersAt = (x: number, y: number) => countThreats(x, y, 'sleeping');
 
   const elemHazardAt = (x: number, y: number, idx: number) => {
     const t = terrain[idx];
@@ -748,7 +806,22 @@ export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalM
     return Math.min(haz, 60);
   };
 
-  return { rain, threats, defAt, attackersAt, elemHazardAt };
+  const openNeighborsAt = (x: number, y: number) => openMap[y * s.width + x] ?? 4;
+  const terrainAdvantageAt = (_x: number, _y: number, idx: number) => advMap[idx] ?? 0;
+
+  return {
+    rain,
+    threats,
+    hasMobileEnemies,
+    hasSleepingEnemies,
+    defAt,
+    attackersAt,
+    activeAttackersAt,
+    sleepingAttackersAt,
+    elemHazardAt,
+    openNeighborsAt,
+    terrainAdvantageAt,
+  };
 }
 
 /** BFS reachable tiles for `u` respecting moveCost, CLASS_MOVE, and occupied cells. */
@@ -1890,7 +1963,7 @@ export function orderFile(
 ): Uint8Array {
   const validMoves = preMoves
     .filter((m) => m.slot >= 0 && m.slot < PLAYER_SLOTS && m.x >= 0 && m.y >= 0 && m.x < s.width && m.y < s.height)
-    .slice(0, MAX_ACTIONS);
+    .slice(0, MAX_PRE_MOVES);
   const encodedTactics = actions.length > 0 ? encodeTacticActions(s, actions, validMoves) : [];
   const tacticCount = encodedTactics.length;
   const encodedItems = itemActions.length > 0 ? encodeItemActions(s, itemActions, validMoves) : [];

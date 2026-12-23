@@ -548,6 +548,90 @@ export const DEFAULT_BENCHMARKS: BattleScenario[] = (() => {
   ];
 })();
 
+/** Additional tactical stress-test scenarios for piecemeal defeat (각개격파) and chokepoint defense (지형 길목 방어). */
+export const TACTICAL_BENCHMARKS: BattleScenario[] = (() => {
+  const learn = makeLearnTable();
+  const riverWall: [number, number, number][] = [];
+  for (let y = 0; y < 12; y++) {
+    if (y !== 5 && y !== 6) riverWall.push([7, y, 5]); // impassable deep river wall leaving 2-tile bridge at (7,5)-(7,6)
+  }
+  return [
+    {
+      id: 'mixed_aggro_ambush',
+      name: '혼합 어그로 각개격파',
+      width: 18,
+      height: 12,
+      turnLimit: 24,
+      victoryBonusExp: 50,
+      weather: 0,
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(18, 12, [
+        [3, 5, TERRAIN_FORTRESS],
+        [4, 4, TERRAIN_VILLAGE],
+        [4, 6, TERRAIN_VILLAGE],
+        [5, 3, TERRAIN_FOREST],
+        [5, 7, TERRAIN_FOREST],
+        [5, 5, TERRAIN_BARRACKS],
+        [10, 5, TERRAIN_FOREST],
+        [13, 4, TERRAIN_FORTRESS],
+        [13, 6, TERRAIN_FORTRESS],
+        [14, 5, TERRAIN_FORTRESS],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 3, y: 5, cls: 1, level: 15, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '관우', x: 4, y: 4, cls: 7, level: 15, lead: 95, force: 97, intel: 78 },
+        { slot: 2, name: '장비', x: 4, y: 6, cls: 7, level: 15, lead: 85, force: 98, intel: 45 },
+        { slot: 3, name: '군악대', x: 2, y: 5, cls: 12, level: 14, lead: 68, force: 42, intel: 80 },
+        { slot: 4, name: '주술사', x: 3, y: 6, cls: 15, level: 15, lead: 62, force: 42, intel: 88 },
+        // Sleeping garrison (WAIT/HOLD) waiting far east — waking them while fighting vanguard is fatal!
+        { slot: 15, name: '적본대장', x: 14, y: 5, cls: 1, level: 17, lead: 84, force: 82, intel: 65, mode: 2 },
+        { slot: 16, name: '대기호위1', x: 12, y: 4, cls: 7, level: 15, lead: 76, force: 80, intel: 50, mode: 3 },
+        { slot: 17, name: '대기호위2', x: 12, y: 6, cls: 7, level: 15, lead: 76, force: 80, intel: 50, mode: 3 },
+        { slot: 18, name: '대기궁병', x: 13, y: 5, cls: 4, level: 15, lead: 68, force: 74, intel: 50, mode: 3 },
+        // Actively charging vanguard (mode 1 = AttackNearest)
+        { slot: 19, name: '선봉기병1', x: 8, y: 4, cls: 6, level: 13, lead: 66, force: 72, intel: 45, mode: 1 },
+        { slot: 20, name: '선봉기병2', x: 8, y: 6, cls: 6, level: 13, lead: 66, force: 72, intel: 45, mode: 1 },
+        { slot: 21, name: '선봉보병', x: 9, y: 5, cls: 0, level: 13, lead: 64, force: 68, intel: 45, mode: 1 },
+      ],
+    },
+    {
+      id: 'bridge_chokepoint',
+      name: '요새·다리 길목 방어전',
+      width: 16,
+      height: 12,
+      turnLimit: 24,
+      victoryBonusExp: 50,
+      weather: 0,
+      learn,
+      leaderSlot: 0,
+      terrain: makeTerrain(16, 12, [
+        ...riverWall,
+        [6, 5, TERRAIN_FORTRESS],
+        [6, 6, TERRAIN_FORTRESS],
+        [5, 5, TERRAIN_VILLAGE],
+        [5, 6, TERRAIN_FOREST],
+        [8, 5, 4], // shallow river on east bridge approach
+        [8, 6, 4],
+      ]),
+      units: [
+        { slot: 0, name: '유비', x: 5, y: 5, cls: 1, level: 15, lead: 91, force: 75, intel: 64 },
+        { slot: 1, name: '관우', x: 6, y: 5, cls: 7, level: 16, lead: 95, force: 97, intel: 78 },
+        { slot: 2, name: '장비', x: 6, y: 6, cls: 7, level: 16, lead: 85, force: 98, intel: 45 },
+        { slot: 3, name: '군악대', x: 4, y: 5, cls: 12, level: 14, lead: 68, force: 42, intel: 80 },
+        // Outnumbered 4 vs 7 charging across the bridge!
+        { slot: 15, name: '적대장', x: 12, y: 5, cls: 1, level: 16, lead: 80, force: 78, intel: 60, mode: 1 },
+        { slot: 16, name: '적기병1', x: 9, y: 5, cls: 6, level: 13, lead: 66, force: 72, intel: 45, mode: 1 },
+        { slot: 17, name: '적기병2', x: 9, y: 6, cls: 6, level: 13, lead: 66, force: 72, intel: 45, mode: 1 },
+        { slot: 18, name: '적보병1', x: 10, y: 4, cls: 1, level: 13, lead: 64, force: 68, intel: 45, mode: 1 },
+        { slot: 19, name: '적보병2', x: 10, y: 7, cls: 1, level: 13, lead: 64, force: 68, intel: 45, mode: 1 },
+        { slot: 20, name: '적궁병1', x: 11, y: 5, cls: 4, level: 13, lead: 60, force: 66, intel: 45, mode: 1 },
+        { slot: 21, name: '적궁병2', x: 11, y: 6, cls: 4, level: 13, lead: 60, force: 66, intel: 45, mode: 1 },
+      ],
+    },
+  ];
+})();
+
 const NO_ITEMS: ItemLookup = () => undefined;
 
 function toBattleState(
