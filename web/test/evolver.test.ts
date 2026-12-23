@@ -66,9 +66,10 @@ function makeDump(turn: number, turnLimit: number, exp: number, oursCount: numbe
 }
 
 describe('recursive strategy evolver', () => {
-  it('provides 9 diverse scenarios and 8 seeds and avoids intel=94 Lv.99 MP overflow', () => {
-    expect(DEFAULT_BENCHMARKS).toHaveLength(9);
+  it('provides 10 diverse scenarios and 8 seeds and avoids intel=94 Lv.99 MP overflow', () => {
+    expect(DEFAULT_BENCHMARKS).toHaveLength(10);
     expect(DEFAULT_BENCHMARKS.some((b) => b.id === 'tactic_marsh')).toBe(true);
+    expect(DEFAULT_BENCHMARKS.some((b) => b.id === 'static_castle')).toBe(true);
     expect(DEFAULT_SEEDS).toHaveLength(8);
     const capTrap = DEFAULT_BENCHMARKS.find((b) => b.id === 'cap_trap')!;
     const m = simulateBattle(capTrap, FARMING_STRATEGY, 7);
@@ -181,7 +182,7 @@ describe('recursive strategy evolver', () => {
     expect(recheck.avgFitness).toBe(result.best.avgFitness);
   });
 
-  it('exports EVOLVED_STRATEGY beating FARMING_STRATEGY across all 9 scenarios × 8 seeds with high leader HP', () => {
+  it('exports EVOLVED_STRATEGY beating FARMING_STRATEGY across all 10 scenarios × 8 seeds with high leader HP', () => {
     const base = evaluateStrategy(FARMING_STRATEGY, DEFAULT_BENCHMARKS, DEFAULT_SEEDS);
     const champ = evaluateStrategy(EVOLVED_STRATEGY, DEFAULT_BENCHMARKS, DEFAULT_SEEDS);
     expect(champ.totalOverflows).toBe(0);
