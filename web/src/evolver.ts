@@ -12,6 +12,7 @@ import {
   BAND_ROLES,
   decide,
   decideActions,
+  decideItemActions,
   DEFAULT_FARMING_PARAMS,
   FARMING_STRATEGY,
   FOCUS_RULES,
@@ -25,6 +26,7 @@ import {
   type BattleUnit,
   type FarmingParams,
   type FocusRule,
+  type ItemAction,
   type LeaderRole,
   type MidCombatMode,
   type Order,
@@ -34,7 +36,7 @@ import {
   type TerrainSense,
 } from './commander';
 import { actionOrder, aiTakeTurn, createAiState, rebuildUnitMap } from './engine/battle/ai';
-import { castTactic, unitLeaves } from './engine/battle/combat';
+import { castTactic, unitLeaves, useHealingItem } from './engine/battle/combat';
 import { gainExp, maxHp, maxMp, nextWeather, regenerate, Rng, setMorale, tryCure, type ItemLookup } from './engine/battle/rules';
 import {
   CLASS_BAND,
@@ -625,7 +627,7 @@ export function simulateBattle(
   scenario: BattleScenario,
   strategy: Strategy,
   seed = 7,
-  decider?: (bs: BattleState, terrain: Uint8Array, st: Strategy) => { orders: Order[]; actions: TacticAction[] },
+  decider?: (bs: BattleState, terrain: Uint8Array, st: Strategy) => { orders: Order[]; actions: TacticAction[]; itemActions?: ItemAction[] },
 ): SimMetrics {
   const rng = new Rng(seed);
   const units: Unit[] = Array.from({ length: UNIT_SLOTS }, (_, i) => newUnit(i));
@@ -768,6 +770,14 @@ export function simulateBattle(
       tacticExp += Math.max(0, after - before);
       checkBattleEnd();
       if (won || lost) break;
+    }
+
+    const itemActions = picked?.itemActions ?? decideItemActions(bs, orders, actions);
+    if (!won && !lost) {
+      for (const ia of itemActions) {
+        useHealingItem(state, ia.slot, ia.itemIdx, ia.target);
+      }
+      updateLeaderHp();
     }
 
     if (!won && !lost) {

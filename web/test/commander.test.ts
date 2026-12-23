@@ -239,7 +239,7 @@ describe('commander strategy', () => {
   });
 });
 
-import { decideActions, FARMING_STRATEGY, hasMpOverflowRisk } from '../src/commander';
+import { decideActions, decideItemActions, FARMING_STRATEGY, hasMpOverflowRisk } from '../src/commander';
 import { CLASS_BAND, CLASS_COUNT, LEARN_TABLE_OFFSET, TACTIC_COUNT } from '../src/engine/battle/types';
 
 function dumpFarm(
@@ -387,5 +387,65 @@ describe('EXP farming mode (step 1 + step 2)', () => {
 
   it('describes farming mode in Korean', () => {
     expect(describeStrategy(FARMING_STRATEGY).some((l) => l.includes('파밍 모드: 켜짐'))).toBe(true);
+  });
+
+  it('uses healing items (콩/보리/쌀/원군서) smartly, prefers free tactics first, and encodes trailing 10-byte records', () => {
+    const file = dumpFarm(
+      [
+        { slot: 0, officer: 1, x: 5, y: 5, level: 20, troops: 450 }, // 유비 wounded (max ~1500, missing ~1050)
+        { slot: 1, officer: 2, x: 6, y: 5, level: 20, troops: 1400 }, // adjacent ally carrying 콩(0x1e) and 쌀(0x20)
+        { slot: 15, officer: 3, x: 7, y: 5, level: 20 },
+      ],
+      0b11,
+      5,
+      30,
+    );
+    const ds = file.subarray(1);
+    const o2 = 0x7a94 + 2 * 0x2c;
+    ds.fill(0xff, o2 + 0x23, o2 + 0x2b);
+    ds[o2 + 0x23] = 0x1e; // 콩 (+600)
+    ds[o2 + 0x24] = 0x1f; // 보리 (+1200)
+    ds[o2 + 0x25] = 0x20; // 쌀 (+1800)
+
+    const s = parseState(file)!;
+    // Missing ~1050 HP on 유비 -> ally slot 1 picks 보리(0x1f) (covers deficit without wasting 쌀 or underhealing with 콩!)
+    const items = decideItemActions(s, [], []);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ slot: 1, itemIdx: 1, itemId: 0x1f, target: 0 });
+    expect(items[0].text).toContain('보리');
+
+    // If a free tactic heal already covers 유비 (above 35% HP), do NOT waste a consumable item!
+    const sMid = parseState(file)!;
+    sMid.bySlot.get(0)!.troops = Math.floor(sMid.bySlot.get(0)!.maxTroops * 0.45);
+    const skipped = decideItemActions(sMid, [], [{ slot: 1, tactic: 24, target: 0, exp: 12, text: 'heal' }]);
+    expect(skipped).toEqual([]);
+
+    // Packet layout: 211 + 1 (tacticCount=0) + 1 (itemCount=1) + 10 (record) = 223 bytes
+    const pkt = orderFile(s, [], [], items);
+    expect(pkt.length).toBe(223);
+    expect(pkt[211]).toBe(0); // tacticCount
+    expect(pkt[212]).toBe(1); // itemCount
+    expect(pkt[213]).toBe(1); // userSlot
+    expect(pkt[214]).toBe(1); // itemIdx
+    expect(pkt[215]).toBe(0x1f); // itemId (보리)
+    expect(pkt[216]).toBe(0); // targetSlot (유비)
+    const hpAdd = pkt[217] | (pkt[218] << 8);
+    expect(hpAdd).toBeGreaterThanOrEqual(600);
+    expect(hpAdd).toBeLessThanOrEqual(1320);
+
+    // Area heal (원군서 0x2e) on 2 wounded allies encodes primary record (slot 1) + continuation record (0xfe)
+    ds[o2 + 0x23] = 0x2e;
+    ds[o2 + 0x24] = 0xff;
+    ds[o2 + 0x25] = 0xff;
+    const sArea = parseState(file)!;
+    sArea.bySlot.get(0)!.troops = Math.floor(sArea.bySlot.get(0)!.maxTroops * 0.5);
+    sArea.bySlot.get(1)!.troops = Math.floor(sArea.bySlot.get(1)!.maxTroops * 0.5);
+    const areaItems = decideItemActions(sArea, [], []);
+    expect(areaItems).toHaveLength(1);
+    expect(areaItems[0]).toMatchObject({ slot: 1, itemIdx: 0, itemId: 0x2e });
+    const areaPkt = orderFile(sArea, [], [], areaItems);
+    expect(areaPkt[212]).toBe(2); // 2 targets healed
+    expect(areaPkt[213]).toBe(1); // primary consumes item
+    expect(areaPkt[223]).toBe(0xfe); // continuation record does not re-consume item
   });
 });

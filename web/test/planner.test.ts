@@ -145,10 +145,81 @@ describe('multi-turn lookahead planner', () => {
     const castle = DEFAULT_BENCHMARKS.find((b) => b.id === 'static_castle')!;
     const m = simulateBattle(castle, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
       const p = planTurn(bs, terrain, st, { budgetMs: 120, maxDepth: 2 });
-      return { orders: p.orders, actions: p.actions };
+      return { orders: p.orders, actions: p.actions, itemActions: p.itemActions };
     });
     expect(m.won).toBe(true);
     expect(m.timeout).toBe(false);
     expect(m.leaderAlive).toBe(true);
+  });
+
+  it('uses 콩(0x1e) via lookahead to save a critically wounded 유비 when out of heal MP, prefers free heal tactics, and conserves when safe', () => {
+    const terrain = new Uint8Array(14 * 11);
+
+    // 1) Critical emergency with 0 MP (no free heal tactic): 유비 at 180 HP boxed in by 2 enemies, carrying 콩(0x1e)
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    ds[0xe198] = 4;
+    const r0 = 0xe2a2;
+    ds[r0 + 3] = 5;
+    ds[r0 + 4] = 5;
+    ds[r0 + 0xd] = 0; // 0 MP -> cannot cast free heal tactic!
+    const o1 = 0x7a94 + 1 * 0x2c;
+    ds[o1 + 0x1e] = 180; // critically low HP!
+    ds[o1 + 0x1f] = 0;
+    ds[o1 + 0x23] = 0x1e; // 콩 in slot 0
+    // Enemy 1 (slot 15) east of 유비 at (6,5)
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15 + 3] = 6;
+    ds[r15 + 4] = 5;
+    const o2 = 0x7a94 + 2 * 0x2c;
+    ds[o2 + 0x20] = 0; // infantry (~220 dmg/hit: kills 180 HP 유비, survivable after +600 콩!)
+    ds[o2 + 0x19] = 72;
+    // Enemy 2 (slot 16) west of 유비 at (4,5) so 유비 cannot simply flee out of both ranges
+    const r16 = 0xe2a2 + 16 * 14;
+    ds[r16] = 3;
+    ds[r16 + 3] = 4;
+    ds[r16 + 4] = 5;
+    ds[r16 + 5] = 0xff;
+    ds[r16 + 9] = 2;
+    ds[r16 + 0xb] = 1;
+    ds[r16 + 0xc] = 100;
+    const o3 = 0x7a94 + 3 * 0x2c;
+    ds[o3 + 0x18] = 65;
+    ds[o3 + 0x19] = 70;
+    ds[o3 + 0x1a] = 50;
+    ds[o3 + 0x1e] = 600 & 0xff;
+    ds[o3 + 0x1f] = 600 >> 8;
+    ds[o3 + 0x20] = 0;
+    ds[o3 + 0x21] = 12;
+    for (let i = 0; i < 8; i++) ds[o3 + 0x23 + i] = 0xff;
+
+    const sDanger = parseState(file)!;
+    sDanger.learnTable.fill(0xff);
+    const resDanger = planTurn(sDanger, terrain, EVOLVED_STRATEGY, { budgetMs: 250, maxDepth: 2 });
+    expect(resDanger.itemActions).toHaveLength(1);
+    expect(resDanger.itemActions[0]).toMatchObject({ slot: 0, itemIdx: 0, itemId: 0x1e, target: 0 });
+    expect(resDanger.best.leaderDeathRate).toBe(0);
+
+    // 2) Same critical pinch, but with 30 MP and free heal tactic #24 available -> prefers FREE tactic (+8 EXP) & conserves 콩!
+    ds[r0 + 0xd] = 30;
+    const sFreeTactic = parseState(file)!;
+    sFreeTactic.learnTable.fill(0xff);
+    sFreeTactic.learnTable[24 * CLASS_COUNT + 1] = 1;
+    const resFree = planTurn(sFreeTactic, terrain, EVOLVED_STRATEGY, { budgetMs: 250, maxDepth: 2 });
+    expect(resFree.actions.some((a) => a.tactic === 24 && a.target === 0)).toBe(true);
+    expect(resFree.itemActions).toEqual([]);
+
+    // 3) Safe & healthy: 유비 at full HP far from enemy with 콩 and 0 MP -> MUST conserve it!
+    const fileSafe = makeFullDump();
+    const dsSafe = fileSafe.subarray(1);
+    dsSafe[0xe2a2 + 0xd] = 0;
+    const o1Safe = 0x7a94 + 1 * 0x2c;
+    dsSafe[o1Safe + 0x1e] = 1200 & 0xff;
+    dsSafe[o1Safe + 0x1f] = 1200 >> 8;
+    dsSafe[o1Safe + 0x23] = 0x1e;
+    const sSafe = parseState(fileSafe)!;
+    sSafe.learnTable.fill(0xff);
+    const resSafe = planTurn(sSafe, terrain, EVOLVED_STRATEGY, { budgetMs: 180, maxDepth: 2 });
+    expect(resSafe.itemActions).toEqual([]);
   });
 });

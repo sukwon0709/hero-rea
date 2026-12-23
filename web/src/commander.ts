@@ -21,9 +21,9 @@
 // every turn here, so a battle never waits for the API. The page can make a Strategy from a
 // prompt (strategyprompt.ts).
 
-import { healUseful } from './engine/battle/combat';
+import { healingItemSpec, healUseful } from './engine/battle/combat';
 import { rangeCells, type Field } from './engine/battle/hex';
-import { castableTactics, healKind, maxHp, tacticTerrainOk } from './engine/battle/rules';
+import { castableTactics, healAmounts, healKind, maxHp, Rng, tacticTerrainOk, tryCure } from './engine/battle/rules';
 import {
   CLASS_BAND,
   CLASS_COUNT,
@@ -82,6 +82,7 @@ const ENEMY_COMMANDER = PLAYER_SLOTS; // slot 15
 
 const FINISH_TURNS = 3; // switch from EXP farming to boss kill with <= 3 turns left
 const MAX_ACTIONS = 15; // max tactic actions accepted by aiblob.asm
+const MAX_ITEM_RECORDS = 15; // max healing-item records accepted by aiblob.asm
 
 export interface BattleUnit {
   slot: number;
@@ -129,8 +130,8 @@ export interface BattleState {
   weather?: number;
   /** DS:0x7a84 & 0xf0 close-up battle scenes flag. */
   closeup?: boolean;
-  /** DS:0xd09a live item table (64 entries: value at +0xf, type at +0x10). */
-  itemTable?: { value: number; type: number }[];
+  /** DS:0xd09a live item table (64 entries: name at +0..+12, value at +0xf, type at +0x10). */
+  itemTable?: { value: number; type: number; name?: string }[];
 }
 
 /** Direct tactic cast sent in extended AIORDER.BIN (executed by aiblob.asm via 1cb6:b2d6). */
@@ -139,6 +140,16 @@ export interface TacticAction {
   tactic: number;
   target: number;
   exp: number;
+  /** Korean, for the page's log. */
+  text: string;
+}
+
+/** Direct healing item use sent in trailing AIORDER.BIN item queue (executed in DGROUP by aiblob.asm). */
+export interface ItemAction {
+  slot: number;
+  itemIdx: number;
+  itemId: number;
+  target: number;
   /** Korean, for the page's log. */
   text: string;
 }
@@ -191,14 +202,15 @@ export function parseState(file: Uint8Array): BattleState | null {
     if (slot >= PLAYER_SLOTS) enemies.push(u);
     else if (mask & (1 << slot)) ours.push(u);
   }
-  const itemTable: { value: number; type: number }[] = [];
+  const itemTable: { value: number; type: number; name?: string }[] = [];
   let hasItems = false;
   for (let i = 0; i < ITEM_SLOTS; i++) {
     const base = ITEMS_DGROUP + i * ITEM_RECORD_SIZE;
     const value = ds[base + 0xf];
     const type = ds[base + 0x10];
-    if (value !== 0 || type !== 0) hasItems = true;
-    itemTable.push({ value, type });
+    const name = cstr(ds.subarray(base, base + 13));
+    if (value !== 0 || type !== 0 || name.length > 0) hasItems = true;
+    itemTable.push(name ? { value, type, name } : { value, type });
   }
   return {
     seq: file[0],
@@ -1326,14 +1338,319 @@ export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY,
   return actions;
 }
 
+/** Display name for an item id using live DS:0xd09a table when available, else Korean default. */
+export function itemDisplayName(s: BattleState, itemId: number): string {
+  const live = s.itemTable?.[itemId]?.name?.trim();
+  if (live) return live;
+  return healingItemSpec(itemId)?.defaultName ?? `도구#${itemId}`;
+}
+
+/**
+ * Gold-conscious battle healing item decisions (콩/보리/쌀, 술류, 상약류, 원군서/격려서).
+ * Runs in ALL modes (not just farming), prefers free tactic heals first, and conserves rarer
+ * items by picking the smallest sufficient tier for emergencies (saving 유비 or dying allies).
+ */
+export function decideItemActions(
+  s: BattleState,
+  orders: Order[] = [],
+  tacticActions: TacticAction[] = [],
+): ItemAction[] {
+  if (!s.ours.length || !s.enemies.length) return [];
+
+  const gridField = { width: s.width, height: s.height } as Field;
+  const allies = [...s.bySlot.values()].filter((u) => u.slot < PLAYER_SLOTS);
+  const movingOnly = new Set(orders.filter((o) => o.mode === MODE_MOVE_ONLY).map((o) => o.slot));
+  const usedActors = new Set(tacticActions.map((a) => a.slot));
+
+  // Track allies already receiving a free tactic heal/cure this turn so we don't waste consumables.
+  const tacticHpHealed = new Set<number>();
+  const tacticMoraleHealed = new Set<number>();
+  for (const a of tacticActions) {
+    if (a.tactic >= 21 && a.tactic <= 29) {
+      const k = healKind(a.tactic);
+      if (k & 1) tacticHpHealed.add(a.target);
+      if (k & 2) tacticMoraleHealed.add(a.target);
+    } else if (a.tactic >= 30 && a.tactic <= 35) {
+      const caster = s.bySlot.get(a.slot);
+      if (!caster) continue;
+      const k = healKind(a.tactic);
+      const cells = new Set(rangeCells(gridField, caster.x, caster.y, ((a.tactic - 30) % 3) | 0x80, true).map(([x, y]) => y * s.width + x));
+      for (const al of allies) {
+        if (!cells.has(al.y * s.width + al.x)) continue;
+        if (k & 1) tacticHpHealed.add(al.slot);
+        if (k & 2) tacticMoraleHealed.add(al.slot);
+      }
+    }
+  }
+
+  const actions: ItemAction[] = [];
+  const itemHpHealed = new Set<number>();
+  const itemMoraleHealed = new Set<number>();
+
+  const inRangeAllies = (u: BattleUnit, shape: number): BattleUnit[] => {
+    const cells = new Set(rangeCells(gridField, u.x, u.y, shape, true).map(([x, y]) => y * s.width + x));
+    return allies.filter((a) => cells.has(a.y * s.width + a.x));
+  };
+
+  const canUseOn = (u: BattleUnit, target: BattleUnit, kind: number, shape: number): boolean => {
+    if (!inRangeAllies(u, shape).some((a) => a.slot === target.slot)) return false;
+    return healUseful(
+      kind,
+      { cls: target.cls, level: target.level, hp: target.troops } as Parameters<typeof healUseful>[1],
+      target.morale,
+      (target.flags & UnitFlag.Confused) !== 0,
+    );
+  };
+
+  const pickBestItemForTarget = (
+    target: BattleUnit,
+    wantKind: 1 | 2,
+    allowMovingSelf: boolean,
+  ): ItemAction | null => {
+    const missingHp = Math.max(0, target.maxTroops - target.troops);
+    // Prefer non-leader teammates first so 유비 keeps his action when an ally can feed him a bean.
+    const users = s.ours
+      .filter((u) => {
+        if (usedActors.has(u.slot) || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) return false;
+        if (movingOnly.has(u.slot) && !(allowMovingSelf && u.slot === target.slot)) return false;
+        return Boolean(u.items && u.items.some((id) => id !== NONE && healingItemSpec(id) !== null));
+      })
+      .sort((a, b) => {
+        const aIsLeader = a.slot === s.leader ? 1 : 0;
+        const bIsLeader = b.slot === s.leader ? 1 : 0;
+        if (aIsLeader !== bIsLeader) return aIsLeader - bIsLeader;
+        return dist(a, target) - dist(b, target);
+      });
+
+    let best: { action: ItemAction; costRank: number } | null = null;
+    for (const u of users) {
+      const inv = u.items ?? [];
+      for (let idx = 0; idx < inv.length; idx++) {
+        const id = inv[idx];
+        const spec = healingItemSpec(id);
+        if (!spec || spec.area) continue;
+        if ((spec.kind & wantKind) === 0) continue;
+        if (!canUseOn(u, target, spec.kind, spec.rangeShape)) continue;
+
+        // Cost rank: smaller is preferred. Prefer pure HP (콩/보리/쌀) over rare multi-stat (상약/명약/선약),
+        // and pick the cheapest tier that covers most of the missing HP.
+        let costRank: number;
+        if (wantKind === 1) {
+          const pureBonus = spec.kind === 1 ? 0 : 30;
+          const covers = spec.baseHp >= Math.min(missingHp, 1800) * 0.72;
+          const overhealWaste = Math.max(0, spec.baseHp - missingHp) / 400;
+          costRank = pureBonus + (covers ? spec.power * 3 + overhealWaste : 15 + (2 - spec.power) * 4);
+        } else {
+          const pureBonus = spec.kind === 2 ? 0 : 25;
+          costRank = pureBonus + spec.power * 4;
+        }
+        if (u.slot === s.leader) costRank += 2; // slight preference for an ally using their item instead of 유비
+
+        if (!best || costRank < best.costRank) {
+          const name = itemDisplayName(s, id);
+          const effectLabel = wantKind === 1 ? `+${Math.min(spec.baseHp, missingHp)} HP` : '사기·혼란 회복';
+          const tag = target.slot === s.leader ? '[유비 회복 도구]' : '[긴급 회복 도구]';
+          best = {
+            costRank,
+            action: {
+              slot: u.slot,
+              itemIdx: idx,
+              itemId: id,
+              target: target.slot,
+              text: `${u.name}: ${tag} ${name} → ${target.name} (${effectLabel})`,
+            },
+          };
+        }
+      }
+    }
+    return best?.action ?? null;
+  };
+
+  // 1) Emergency 유비 protection (HP < 55%, or < 65% with nearby enemy threat; or confused)
+  const leader = s.bySlot.get(s.leader);
+  if (leader) {
+    const leaderThreat = minEnemyDist(s, leader) <= 3;
+    const leaderHpUrgent = ratio(leader) < 0.55 || (ratio(leader) < 0.65 && leaderThreat);
+    if (leaderHpUrgent && (!tacticHpHealed.has(leader.slot) || ratio(leader) < 0.35)) {
+      const act = pickBestItemForTarget(leader, 1, ratio(leader) < 0.45);
+      if (act) {
+        actions.push(act);
+        usedActors.add(act.slot);
+        itemHpHealed.add(leader.slot);
+      }
+    }
+    if ((leader.flags & UnitFlag.Confused) !== 0 && !tacticMoraleHealed.has(leader.slot)) {
+      const act = pickBestItemForTarget(leader, 2, false);
+      if (act) {
+        actions.push(act);
+        usedActors.add(act.slot);
+        itemMoraleHealed.add(leader.slot);
+      }
+    }
+  }
+
+  // 2) Area HP healing items (원군서 0x2e..0x30) when 2+ allies in range are hurt
+  for (const u of s.ours) {
+    if (actions.length >= 6) break;
+    if (usedActors.has(u.slot) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) continue;
+    const inv = u.items ?? [];
+    for (let idx = 0; idx < inv.length; idx++) {
+      const id = inv[idx];
+      const spec = healingItemSpec(id);
+      if (!spec || !spec.area || spec.kind !== 1) continue;
+      const targets = inRangeAllies(u, spec.rangeShape).filter(
+        (a) => !tacticHpHealed.has(a.slot) && !itemHpHealed.has(a.slot) && ratio(a) < 0.7,
+      );
+      const totalMissing = targets.reduce((acc, a) => acc + Math.min(spec.baseHp, Math.max(0, a.maxTroops - a.troops)), 0);
+      const leaderHurt = leader && targets.some((a) => a.slot === leader.slot && ratio(leader) < 0.6);
+      if (targets.length >= 2 && (totalMissing >= 900 || leaderHurt)) {
+        const name = itemDisplayName(s, id);
+        actions.push({
+          slot: u.slot,
+          itemIdx: idx,
+          itemId: id,
+          target: u.slot,
+          text: `${u.name}: [광역 회복 도구] ${name} (${targets.length}부대)`,
+        });
+        usedActors.add(u.slot);
+        for (const t of targets) itemHpHealed.add(t.slot);
+        break;
+      }
+    }
+  }
+
+  // 3) Dying frontline allies (HP < 40%, or < 50% when adjacent to enemies)
+  const hurtAllies = allies
+    .filter((a) => a.slot !== s.leader && !tacticHpHealed.has(a.slot) && !itemHpHealed.has(a.slot))
+    .filter((a) => ratio(a) < 0.4 || (ratio(a) < 0.5 && minEnemyDist(s, a) <= 2))
+    .sort((a, b) => ratio(a) - ratio(b));
+  for (const ally of hurtAllies) {
+    if (actions.length >= 6) break;
+    const act = pickBestItemForTarget(ally, 1, ratio(ally) < 0.35);
+    if (act) {
+      actions.push(act);
+      usedActors.add(act.slot);
+      itemHpHealed.add(ally.slot);
+    }
+  }
+
+  // 4) Confused allies at risk of low-morale retreat (morale < 45)
+  const confusedAllies = allies.filter(
+    (a) =>
+      a.slot !== s.leader &&
+      (a.flags & UnitFlag.Confused) !== 0 &&
+      a.morale < 45 &&
+      !tacticMoraleHealed.has(a.slot) &&
+      !itemMoraleHealed.has(a.slot),
+  );
+  for (const ally of confusedAllies) {
+    if (actions.length >= 6) break;
+    const act = pickBestItemForTarget(ally, 2, false);
+    if (act) {
+      actions.push(act);
+      usedActors.add(act.slot);
+      itemMoraleHealed.add(ally.slot);
+    }
+  }
+
+  return actions;
+}
+
+interface EncodedItemRecord {
+  userSlot: number; // 0..14 primary, 0xfe area continuation
+  itemIdx: number;
+  itemId: number;
+  targetSlot: number;
+  hpAdd: number;
+  maxHp: number;
+  moraleAdd: number;
+  flags: number; // bit 0 = clear UnitFlag.Confused
+}
+
+function encodeItemActions(s: BattleState, itemActions: ItemAction[]): EncodedItemRecord[] {
+  const records: EncodedItemRecord[] = [];
+  const gridField = { width: s.width, height: s.height } as Field;
+  const allies = [...s.bySlot.values()].filter((u) => u.slot < PLAYER_SLOTS);
+  const rng = new Rng(((s.seq + 1) * 257 + (s.turn + 1) * 31 + 17) & 0x7fffffff);
+
+  for (const act of itemActions) {
+    if (records.length >= MAX_ITEM_RECORDS) break;
+    const user = s.bySlot.get(act.slot);
+    if (!user || act.slot >= PLAYER_SLOTS || act.itemIdx < 0 || act.itemIdx >= 8) continue;
+    const spec = healingItemSpec(act.itemId);
+    if (!spec) continue;
+    if (user.items && user.items[act.itemIdx] !== act.itemId) continue;
+
+    const targetList: BattleUnit[] = spec.area
+      ? allies.filter((a) => {
+          const cells = rangeCells(gridField, user.x, user.y, spec.rangeShape, true);
+          return cells.some(([x, y]) => x === a.x && y === a.y);
+        })
+      : s.bySlot.has(act.target)
+        ? [s.bySlot.get(act.target)!]
+        : [];
+
+    let first = true;
+    for (const target of targetList) {
+      if (records.length >= MAX_ITEM_RECORDS) break;
+      if (target.slot >= PLAYER_SLOTS) continue;
+      const o = {
+        lead: target.lead ?? 65,
+        force: target.force ?? 65,
+        intel: target.intel,
+        hp: target.troops,
+        cls: target.cls,
+        level: Math.max(1, target.level),
+        exp: target.exp,
+        items: target.items ?? [],
+      };
+      const useful = healUseful(spec.kind, o, target.morale, (target.flags & UnitFlag.Confused) !== 0);
+      if (!spec.area && !useful) continue;
+      const h = healAmounts(rng, spec.power, spec.kind, null, o, target.morale);
+      let cured = false;
+      if (spec.kind & 2) {
+        const newMorale = Math.min(100, target.morale + h.morale);
+        const simUnit = { morale: newMorale, flags: target.flags, status: ON_FIELD };
+        if ((newMorale > target.morale || newMorale === 100) && tryCure(rng, simUnit, o.lead)) {
+          cured = true;
+        }
+      }
+      records.push({
+        userSlot: first ? act.slot : 0xfe,
+        itemIdx: act.itemIdx,
+        itemId: act.itemId,
+        targetSlot: target.slot,
+        hpAdd: h.hp,
+        maxHp: target.maxTroops || maxHp(o),
+        moraleAdd: h.morale,
+        flags: cured ? 1 : 0,
+      });
+      first = false;
+    }
+  }
+  return records;
+}
+
 /**
  * AIORDER.BIN answering `s`.
- * Legacy (actions empty): 1 + 210 bytes (seq + 15 player records).
- * Extended (actions present): + actionCount byte + 3 bytes per action { slot, tactic, target }.
+ * Legacy (no tactics, no items): 1 + 210 bytes (seq + 15 player records).
+ * Tactic-extended (tactics only): + actionCount byte + 3 bytes per tactic { slot, tactic, target }.
+ * Full extended (with healing items): + itemCount byte + 10 bytes per healing-item record.
  */
-export function orderFile(s: BattleState, orders: Order[], actions: TacticAction[] = []): Uint8Array {
-  const extra = actions.length > 0 ? 1 + Math.min(actions.length, MAX_ACTIONS) * 3 : 0;
-  const out = new Uint8Array(1 + s.playerRecords.length + extra);
+export function orderFile(
+  s: BattleState,
+  orders: Order[],
+  actions: TacticAction[] = [],
+  itemActions: ItemAction[] = [],
+): Uint8Array {
+  const tacticCount = Math.min(actions.length, MAX_ACTIONS);
+  const encodedItems = itemActions.length > 0 ? encodeItemActions(s, itemActions) : [];
+  const itemCount = encodedItems.length;
+  const hasExtended = tacticCount > 0 || itemCount > 0;
+  const tacticExtra = hasExtended ? 1 + tacticCount * 3 : 0;
+  const itemExtra = itemCount > 0 ? 1 + itemCount * 10 : 0;
+
+  const out = new Uint8Array(1 + s.playerRecords.length + tacticExtra + itemExtra);
   out[0] = s.seq;
   out.set(s.playerRecords, 1);
   for (const o of orders) {
@@ -1343,15 +1660,32 @@ export function orderFile(s: BattleState, orders: Order[], actions: TacticAction
     out[r + 7] = o.ty;
     out[r + 0xb] = o.mode;
   }
-  if (extra > 0) {
-    const count = Math.min(actions.length, MAX_ACTIONS);
+  if (hasExtended) {
     const base = 1 + s.playerRecords.length;
-    out[base] = count;
-    for (let i = 0; i < count; i++) {
+    out[base] = tacticCount;
+    for (let i = 0; i < tacticCount; i++) {
       const a = actions[i];
       out[base + 1 + i * 3] = a.slot;
       out[base + 2 + i * 3] = a.tactic;
       out[base + 3 + i * 3] = a.target;
+    }
+    if (itemCount > 0) {
+      const ibase = base + 1 + tacticCount * 3;
+      out[ibase] = itemCount;
+      for (let i = 0; i < itemCount; i++) {
+        const rec = encodedItems[i];
+        const p = ibase + 1 + i * 10;
+        out[p] = rec.userSlot;
+        out[p + 1] = rec.itemIdx;
+        out[p + 2] = rec.itemId;
+        out[p + 3] = rec.targetSlot;
+        out[p + 4] = rec.hpAdd & 0xff;
+        out[p + 5] = (rec.hpAdd >> 8) & 0xff;
+        out[p + 6] = rec.maxHp & 0xff;
+        out[p + 7] = (rec.maxHp >> 8) & 0xff;
+        out[p + 8] = rec.moraleAdd & 0xff;
+        out[p + 9] = rec.flags & 0xff;
+      }
     }
   }
   return out;

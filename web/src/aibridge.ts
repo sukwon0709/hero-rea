@@ -5,6 +5,7 @@ import { AI_BLOB } from './autobattle';
 import {
   decide,
   decideActions,
+  decideItemActions,
   DEFAULT_STRATEGY,
   describeChanges,
   describeStrategy,
@@ -20,6 +21,7 @@ import {
   STATE_FILE,
   STATE_SIZE,
   type BattleState,
+  type ItemAction,
   type Order,
   type Strategy,
   type TacticAction,
@@ -122,7 +124,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   let lookaheadOn = loadLookahead();
   let budgetMs = loadBudget();
   let maps: BattleMap[] | null = null;
-  let fallbackItems: { value: number; type: number }[] | null | undefined;
+  let fallbackItems: { value: number; type: number; name?: string }[] | null | undefined;
   let worker: Worker | null = null;
   let workerReqId = 0;
   let lastSeq = -1;
@@ -167,11 +169,11 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     }
   };
 
-  const getFallbackItems = (): { value: number; type: number }[] | null => {
+  const getFallbackItems = (): { value: number; type: number; name?: string }[] | null => {
     if (fallbackItems !== undefined) return fallbackItems;
     try {
       const bak = files.get('BAKDATA.R3');
-      fallbackItems = bak ? parseBakData(bak).items.map((it) => ({ value: it.power, type: it.type })) : null;
+      fallbackItems = bak ? parseBakData(bak).items.map((it) => ({ value: it.power, type: it.type, name: it.name })) : null;
     } catch {
       fallbackItems = null;
     }
@@ -413,6 +415,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const mapTerrain = terrain(s.map);
       let orders: Order[];
       let actions: TacticAction[];
+      let itemActions: ItemAction[];
       let planNote: string | null = null;
       if (lookaheadOn) {
         if (statusEl) statusEl.textContent = `${s.turn + 1}턴 수읽기 중... (최대 ${(Math.min(budgetMs, 4600) / 1000).toFixed(1)}초)`;
@@ -421,30 +424,37 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         if (planned) {
           orders = planned.orders;
           actions = planned.actions;
+          itemActions = planned.itemActions;
           planNote = planned.reason;
           if (statusEl) statusEl.textContent = planned.reason;
         } else {
           orders = decide(s, mapTerrain, strategy);
           actions = decideActions(s, strategy, orders);
+          itemActions = decideItemActions(s, orders, actions);
           if (statusEl) statusEl.textContent = '수읽기 시간 초과 → 즉시 휴리스틱 전략 적용';
         }
       } else {
         orders = decide(s, mapTerrain, strategy);
         actions = decideActions(s, strategy, orders);
+        itemActions = decideItemActions(s, orders, actions);
       }
-      await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions));
+      await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions, itemActions));
       lastSeq = s.seq;
       const { active } = resolveStrategy(s, strategy);
       const expSum = actions.reduce((acc, a) => acc + a.exp, 0);
       const mpWarnings = s.ours.filter(hasMpOverflowRisk).map((u) => `  [주의] ${u.name}: 지력94·Lv.${u.level} (Lv.99 시 maxMp=0 버그 방지)`);
       const turnInfo = s.turnLimit > 0 ? `${s.turn + 1}/${s.turnLimit}턴` : `${s.turn + 1}턴`;
+      const badges: string[] = [];
+      if (actions.length) badges.push(`책략 ${actions.length}건, 예상 +${expSum} EXP`);
+      if (itemActions.length) badges.push(`회복도구 ${itemActions.length}건`);
       write(
-        actions.length ? `${turnInfo} (책략 ${actions.length}건, 예상 +${expSum} EXP)` : turnInfo,
+        badges.length ? `${turnInfo} (${badges.join(' · ')})` : turnInfo,
         ...(planNote ? [`  [수읽기] ${planNote}`] : []),
         ...adapted.notes.map((n) => `  [학습] ${n}`),
         ...mpWarnings,
         ...active.map((r) => `  [규칙] ${r.note || describeChanges(r)}`),
         ...actions.map((a) => `  ${a.text}`),
+        ...itemActions.map((ia) => `  ${ia.text}`),
         ...orders.map((o) => `  ${o.text}`),
       );
     } finally {

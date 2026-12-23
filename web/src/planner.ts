@@ -19,11 +19,13 @@ import {
   classReach,
   decide,
   decideActions,
+  decideItemActions,
   DEFAULT_FARMING_PARAMS,
   DEFAULT_STRATEGY,
   estimateFinishTurns,
   EVOLVED_STRATEGY,
   hasMpOverflowRisk,
+  itemDisplayName,
   minEnemyDist,
   MODE_ATTACK,
   MODE_HOLD,
@@ -35,13 +37,14 @@ import {
   resolveStrategy,
   type BattleState,
   type BattleUnit,
+  type ItemAction,
   type Order,
   type Strategy,
   type TacticAction,
   type TacticalMap,
 } from './commander';
 import { actionOrder, aiTakeTurn, createAiState, rebuildUnitMap } from './engine/battle/ai';
-import { castTactic, healUseful, unitLeaves } from './engine/battle/combat';
+import { castTactic, healingItemSpec, healUseful, unitLeaves, useHealingItem } from './engine/battle/combat';
 import { rangeCells, type Field } from './engine/battle/hex';
 import {
   castableTactics,
@@ -109,6 +112,7 @@ export interface RolloutSummary {
 export interface PlanResult {
   orders: Order[];
   actions: TacticAction[];
+  itemActions: ItemAction[];
   depthReached: number;
   evaluated: number;
   elapsedMs: number;
@@ -121,6 +125,7 @@ interface CandidatePlan {
   label: string;
   orders: Order[];
   actions: TacticAction[];
+  itemActions: ItemAction[];
 }
 
 interface SimSnapshot {
@@ -392,25 +397,16 @@ function runSingleRollout(
   const state = Object.assign(aiState, { closeup: snap.closeup, officerIds: snap.officerIds });
 
   const hasLeader = snap.leader !== NONE && snap.leader < PLAYER_SLOTS && units[snap.leader].status === Status.Field;
-  let leaderMinHpRatio = hasLeader
-    ? Math.max(0, officers[units[snap.leader].officer].hp / snap.initLeaderHp)
-    : 1;
+  let leaderMinHpRatio = 1;
   let won = false;
   let leaderDied = false;
   let turnsSimulated = 0;
   let hitTurnLimit = false;
 
-  const checkStatus = () => {
-    if (hasLeader) {
-      const lu = units[snap.leader];
-      if (lu.status !== Status.Field) {
-        leaderDied = true;
-        leaderMinHpRatio = 0;
-      } else {
-        const lo = officers[lu.officer];
-        const r = Math.max(0, lo.hp / Math.max(1, maxHp(lo)));
-        if (r < leaderMinHpRatio) leaderMinHpRatio = r;
-      }
+  const checkFlags = () => {
+    if (hasLeader && units[snap.leader].status !== Status.Field) {
+      leaderDied = true;
+      leaderMinHpRatio = 0;
     }
     const cmdDead = units[ENEMY_COMMANDER].status !== Status.Field;
     let aliveEnemies = 0;
@@ -418,6 +414,24 @@ function runSingleRollout(
       if (units[i].status === Status.Field) aliveEnemies++;
     }
     if (cmdDead || aliveEnemies === 0) won = true;
+  };
+
+  const recordLeaderMinHp = () => {
+    if (!hasLeader) return;
+    const lu = units[snap.leader];
+    if (lu.status !== Status.Field) {
+      leaderDied = true;
+      leaderMinHpRatio = 0;
+      return;
+    }
+    const lo = officers[lu.officer];
+    const r = Math.max(0, lo.hp / Math.max(1, maxHp(lo)));
+    if (r < leaderMinHpRatio) leaderMinHpRatio = r;
+  };
+
+  const checkStatus = () => {
+    checkFlags();
+    recordLeaderMinHp();
   };
 
   const runRegen = (isPlayer: boolean) => {
@@ -451,6 +465,16 @@ function runSingleRollout(
   };
 
   const fp = { ...DEFAULT_FARMING_PARAMS, ...(strategy.farmingParams ?? {}) };
+  let itemsCost = 0;
+
+  const itemScoreCost = (id: number): number => {
+    const spec = healingItemSpec(id);
+    if (!spec) return 2_500;
+    if (spec.area) return 4_500 + spec.power * 1_000;
+    if (spec.kind === 3) return 4_200 + spec.power * 1_100;
+    if (spec.kind === 1) return 2_200 + spec.power * 1_650; // 콩 2200, 보리 3850, 쌀 5500
+    return 1_800 + spec.power * 600; // 술류 1800..3000
+  };
 
   for (let ply = 0; ply < depth && !won && !leaderDied; ply++) {
     const curTurn = snap.turn + ply;
@@ -468,13 +492,16 @@ function runSingleRollout(
 
     let orders: Order[];
     let actions: TacticAction[];
+    let itemActions: ItemAction[];
     if (ply === 0) {
       orders = candidate.orders;
       actions = candidate.actions;
+      itemActions = candidate.itemActions;
     } else {
       const bs = snapshotToBattleState(units, officers, snap, curTurn, state.weather);
       orders = decide(bs, state.terrain, strategy);
       actions = decideActions(bs, strategy, orders);
+      itemActions = decideItemActions(bs, orders, actions);
     }
 
     for (const o of orders) {
@@ -491,9 +518,17 @@ function runSingleRollout(
       if (u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) continue;
       const res = castTactic(state, a.slot, a.tactic, a.target);
       for (const leftSlot of res.left) unitLeaves(state, leftSlot);
-      checkStatus();
+      checkFlags();
       if (won || leaderDied) break;
     }
+
+    if (!won && !leaderDied) {
+      for (const ia of itemActions) {
+        const res = useHealingItem(state, ia.slot, ia.itemIdx, ia.target);
+        if (res.ok) itemsCost += itemScoreCost(ia.itemId);
+      }
+    }
+    recordLeaderMinHp();
 
     if (!won && !leaderDied) {
       for (const slot of actionOrder(state, true)) {
@@ -520,6 +555,7 @@ function runSingleRollout(
       }
     }
   }
+  recordLeaderMinHp();
 
   const endTurn = snap.turn + turnsSimulated;
   const timedOut = !won && !leaderDied && snap.turnLimit > 0 && (hitTurnLimit || endTurn >= snap.turnLimit);
@@ -570,6 +606,7 @@ function runSingleRollout(
   const allyDeaths = Math.max(0, snap.initPlayerCount - endPlayerCount);
   const enemyKills = Math.max(0, snap.initEnemyCount - endEnemyCount);
   const allyDmg = Math.max(0, snap.initPlayerHp - endPlayerHp);
+  const allyHealNet = Math.max(0, endPlayerHp - snap.initPlayerHp);
   const enemyDmg = Math.max(0, snap.initEnemyHp - endEnemyHp);
 
   const remaining = snap.turnLimit > 0 ? snap.turnLimit - (snap.turn + 1) : Infinity;
@@ -693,13 +730,14 @@ function runSingleRollout(
   } else {
     score += enemyDmg * 5.5 - allyDmg * 9.5;
   }
+  score += allyHealNet * 5.5;
   score -= allyConfused * 2_400;
   score += enemyConfused * 2_200;
 
   const expWeight = strategy.farming && !inFinish ? 120 : 55;
   const lvWeight = strategy.farming && !inFinish ? 4_500 : 2_000;
   score += expGained * expWeight + levelsGained * lvWeight;
-  score += posScore + progressScore - stallPenalty;
+  score += posScore + progressScore - stallPenalty - itemsCost;
 
   return {
     score: Math.round(score),
@@ -783,14 +821,15 @@ function evaluateCandidate(
   };
 }
 
-function planSignature(orders: Order[], actions: TacticAction[]): string {
+function planSignature(orders: Order[], actions: TacticAction[], itemActions: ItemAction[] = []): string {
   const oKey = orders
     .slice()
     .sort((a, b) => a.slot - b.slot)
     .map((o) => `${o.slot}:${o.mode}:${o.target}:${o.tx},${o.ty}`)
     .join(';');
   const aKey = actions.map((a) => `${a.slot}#${a.tactic}>${a.target}`).join(',');
-  return `${oKey}|${aKey}`;
+  const iKey = itemActions.map((a) => `${a.slot}@${a.itemIdx}:${a.itemId}>${a.target}`).join(',');
+  return `${oKey}|${aKey}|${iKey}`;
 }
 
 function clonePlan(p: CandidatePlan): CandidatePlan {
@@ -798,6 +837,7 @@ function clonePlan(p: CandidatePlan): CandidatePlan {
     label: p.label,
     orders: p.orders.map((o) => ({ ...o })),
     actions: p.actions.map((a) => ({ ...a })),
+    itemActions: p.itemActions.map((a) => ({ ...a })),
   };
 }
 
@@ -897,6 +937,112 @@ function unitTacticChoices(s: BattleState, u: BattleUnit, order: Order, strategy
         const exp = isSupport ? 12 : 8;
         push({ slot: u.slot, tactic: t, target: needy.slot, exp, text: `${u.name}: [선견 격려] #${t} → ${needy.name} (+${exp} EXP)` });
         break;
+      }
+    }
+  }
+
+  return out;
+}
+
+/** Builds candidate healing item uses for a single unit during coordinate ascent (always includes null = conserve). */
+function unitItemChoices(s: BattleState, u: BattleUnit): (ItemAction | null)[] {
+  const out: (ItemAction | null)[] = [null];
+  if ((u.flags & (UnitFlag.Confused | UnitFlag.Acted)) !== 0) return out;
+  const inv = u.items;
+  if (!inv || !inv.some((id) => id !== NONE && healingItemSpec(id) !== null)) return out;
+
+  const gridField = { width: s.width, height: s.height } as Field;
+  const allies = [...s.bySlot.values()].filter((a) => a.slot < PLAYER_SLOTS);
+  const leader = s.bySlot.get(s.leader);
+  const inShape = (shape: number) => {
+    const cells = new Set(rangeCells(gridField, u.x, u.y, shape, true).map(([x, y]) => y * s.width + x));
+    return allies.filter((a) => cells.has(a.y * s.width + a.x));
+  };
+  const usefulOn = (t: BattleUnit, kind: number) =>
+    healUseful(
+      kind,
+      { cls: t.cls, level: t.level, hp: t.troops } as Parameters<typeof healUseful>[1],
+      t.morale,
+      (t.flags & UnitFlag.Confused) !== 0,
+    );
+
+  // Deduplicate by itemId + target so multiple identical 콩 only generate one choice.
+  const seen = new Set<string>();
+  const push = (a: ItemAction) => {
+    const k = `${a.itemId}:${a.target}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(a);
+    }
+  };
+
+  for (let idx = 0; idx < inv.length; idx++) {
+    const id = inv[idx];
+    const spec = healingItemSpec(id);
+    if (!spec) continue;
+    const name = itemDisplayName(s, id);
+    const inRange = inShape(spec.rangeShape);
+    if (!inRange.length) continue;
+
+    if (spec.area) {
+      const hurt = inRange.filter((a) => (spec.kind === 1 ? ratio(a) < 0.72 : (a.flags & UnitFlag.Confused) !== 0 || a.morale < 50));
+      if (hurt.length >= 2 || (leader && hurt.some((a) => a.slot === leader.slot && ratio(leader) < 0.65))) {
+        push({
+          slot: u.slot,
+          itemIdx: idx,
+          itemId: id,
+          target: u.slot,
+          text: `${u.name}: [선견 광역 도구] ${name} (${hurt.length}부대)`,
+        });
+      }
+      continue;
+    }
+
+    // 1) 유비 HP/confusion recovery if in range and needed
+    if (leader && inRange.some((a) => a.slot === leader.slot) && usefulOn(leader, spec.kind)) {
+      const needHp = (spec.kind & 1) !== 0 && ratio(leader) < 0.75;
+      const needCure = (spec.kind & 2) !== 0 && ((leader.flags & UnitFlag.Confused) !== 0 || leader.morale < 55);
+      if (needHp || needCure) {
+        const missing = Math.max(0, leader.maxTroops - leader.troops);
+        const eff = needHp ? `+${Math.min(spec.baseHp, missing)} HP` : '사기·혼란 회복';
+        push({
+          slot: u.slot,
+          itemIdx: idx,
+          itemId: id,
+          target: leader.slot,
+          text: `${u.name}: [선견 유비 도구] ${name} → ${leader.name} (${eff})`,
+        });
+      }
+    }
+
+    // 2) Lowest-HP wounded ally (or self) below 65% HP
+    if (spec.kind & 1) {
+      const hurt = inRange
+        .filter((a) => ratio(a) < 0.65 && usefulOn(a, spec.kind))
+        .sort((a, b) => ratio(a) - ratio(b))[0];
+      if (hurt) {
+        const missing = Math.max(0, hurt.maxTroops - hurt.troops);
+        push({
+          slot: u.slot,
+          itemIdx: idx,
+          itemId: id,
+          target: hurt.slot,
+          text: `${u.name}: [선견 회복 도구] ${name} → ${hurt.name} (+${Math.min(spec.baseHp, missing)} HP)`,
+        });
+      }
+    }
+
+    // 3) Confused ally in range
+    if (spec.kind & 2) {
+      const conf = inRange.find((a) => (a.flags & UnitFlag.Confused) !== 0 && usefulOn(a, spec.kind));
+      if (conf) {
+        push({
+          slot: u.slot,
+          itemIdx: idx,
+          itemId: id,
+          target: conf.slot,
+          text: `${u.name}: [선견 혼란 도구] ${name} → ${conf.name}`,
+        });
       }
     }
   }
@@ -1031,19 +1177,25 @@ function buildMacroPlans(
 ): CandidatePlan[] {
   const plans: CandidatePlan[] = [];
   const seen = new Set<string>();
-  const push = (label: string, rawOrders: Order[], actions?: TacticAction[]) => {
+  const push = (label: string, rawOrders: Order[], actions?: TacticAction[], itemActions?: ItemAction[]) => {
     const orders = safeOrders(s, rawOrders);
     const acts = actions ?? decideActions(s, strategy, orders);
-    const sig = planSignature(orders, acts);
+    const items = itemActions ?? decideItemActions(s, orders, acts);
+    const sig = planSignature(orders, acts, items);
     if (!seen.has(sig)) {
       seen.add(sig);
-      plans.push({ label, orders, actions: acts });
+      plans.push({ label, orders, actions: acts, itemActions: items });
     }
   };
 
-  // 1) Current strategy baseline
+  // 1) Current strategy baseline (+ conserve-items variant when baseline uses an item)
   const baseOrders = decide(s, terrain, strategy);
-  push('기본 전략', baseOrders);
+  const baseActs = decideActions(s, strategy, baseOrders);
+  const baseItems = decideItemActions(s, baseOrders, baseActs);
+  push('기본 전략', baseOrders, baseActs, baseItems);
+  if (baseItems.length > 0) {
+    push('기본 전략(도구 절약)', baseOrders, baseActs, []);
+  }
 
   // 2) Evolved champion baseline
   const evolvedOrders = decide(s, terrain, EVOLVED_STRATEGY);
@@ -1207,6 +1359,7 @@ export function planTurn(
   const st = resolveStrategy(s, baseStrategy).strategy;
   const baseOrders = decide(s, terrain, baseStrategy);
   const baseActions = decideActions(s, baseStrategy, baseOrders);
+  const baseItemActions = decideItemActions(s, baseOrders, baseActions);
 
   if (!s.ours.length || !s.enemies.length) {
     const empty: RolloutSummary = {
@@ -1229,6 +1382,7 @@ export function planTurn(
     return {
       orders: baseOrders,
       actions: baseActions,
+      itemActions: baseItemActions,
       depthReached: 0,
       evaluated: 0,
       elapsedMs: 0,
@@ -1254,7 +1408,7 @@ export function planTurn(
       m = new Map();
       cacheByDepth.set(depth, m);
     }
-    const sig = planSignature(plan.orders, plan.actions);
+    const sig = planSignature(plan.orders, plan.actions, plan.itemActions);
     const hit = m.get(sig);
     if (hit) return hit;
     const res = evaluateCandidate(snap, plan, st, depth, seeds);
@@ -1263,7 +1417,12 @@ export function planTurn(
     return res;
   };
 
-  const basePlan: CandidatePlan = { label: '기본 전략', orders: safeOrders(s, baseOrders), actions: baseActions };
+  const basePlan: CandidatePlan = {
+    label: '기본 전략',
+    orders: safeOrders(s, baseOrders),
+    actions: baseActions,
+    itemActions: baseItemActions,
+  };
   const baseEval1 = evalMemo(basePlan, 1, fastSeeds);
 
   // Stage A: Screen diverse macro plans at Depth 1 (2 ply)
@@ -1272,7 +1431,7 @@ export function planTurn(
   const seenSig = new Set<string>();
 
   const record = (plan: CandidatePlan, ev: RolloutSummary) => {
-    const sig = planSignature(plan.orders, plan.actions);
+    const sig = planSignature(plan.orders, plan.actions, plan.itemActions);
     if (!seenSig.has(sig)) {
       seenSig.add(sig);
       scored.push({ plan: clonePlan(plan), eval: ev, sig });
@@ -1341,7 +1500,31 @@ export function planTurn(
             if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
             const trial = clonePlan(curPlan);
             trial.actions = trial.actions.filter((a) => a.slot !== u.slot);
-            if (tac) trial.actions.push(tac);
+            if (tac) {
+              trial.actions.push(tac);
+              trial.itemActions = trial.itemActions.filter((ia) => ia.slot !== u.slot);
+            }
+            const ev = evalMemo(trial, depth, seeds);
+            if (ev.score > curEval.score + 5) {
+              curPlan = trial;
+              curEval = ev;
+              improved = true;
+              if (depth === 1) record(curPlan, curEval);
+            }
+          }
+        }
+
+        // Also test healing item choices (콩/보리/쌀/술/상약/원군서) vs conserving the item
+        const itemChoices = unitItemChoices(s, u);
+        if (itemChoices.length > 1) {
+          for (const ia of itemChoices) {
+            if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
+            const trial = clonePlan(curPlan);
+            trial.itemActions = trial.itemActions.filter((x) => x.slot !== u.slot);
+            if (ia) {
+              trial.itemActions.push(ia);
+              trial.actions = trial.actions.filter((a) => a.slot !== u.slot);
+            }
             const ev = evalMemo(trial, depth, seeds);
             if (ev.score > curEval.score + 5) {
               curPlan = trial;
@@ -1375,8 +1558,9 @@ export function planTurn(
   // Stage C: Iterative Deepening -> Depth 2 (4 ply = 2 full turns)
   if (maxDepth >= 2 && nowMs() < deadline - 25) {
     const topK = scored.slice(0, 6);
-    if (!topK.some((e) => e.sig === planSignature(basePlan.orders, basePlan.actions))) {
-      topK.push({ plan: basePlan, eval: baseEval1, sig: planSignature(basePlan.orders, basePlan.actions) });
+    const baseSig = planSignature(basePlan.orders, basePlan.actions, basePlan.itemActions);
+    if (!topK.some((e) => e.sig === baseSig)) {
+      topK.push({ plan: basePlan, eval: baseEval1, sig: baseSig });
     }
     const d2Results: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
     for (const item of topK) {
@@ -1463,6 +1647,7 @@ export function planTurn(
   return {
     orders: bestPlan.orders,
     actions: bestPlan.actions,
+    itemActions: bestPlan.itemActions,
     depthReached,
     evaluated,
     elapsedMs,

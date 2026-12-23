@@ -276,3 +276,121 @@ export function inEnemyZoc(s: Field, slot: number): boolean {
   const u = s.units[slot];
   return enemyAdjacent(s, sideOf(slot), u.x, u.y);
 }
+
+export interface HealingItemSpec {
+  id: number;
+  kind: 1 | 2 | 3; // 1 = HP, 2 = morale (+ confusion cure), 3 = both
+  power: 0 | 1 | 2;
+  area: boolean;
+  rangeShape: number; // power | 0x80
+  baseHp: number;
+  baseMorale: number;
+  defaultName: string;
+}
+
+/** Returns healing item metadata for battle consumables (docs/BATTLE.md: 0x1b..0x20, 0x2e..0x36), or null. */
+export function healingItemSpec(id: number): HealingItemSpec | null {
+  if (id >= 0x1b && id <= 0x20) {
+    const power = (id % 3) as 0 | 1 | 2;
+    const kind = (id >= 0x1e ? 1 : 2) as 1 | 2;
+    const names: Record<number, string> = {
+      0x1b: '술',
+      0x1c: '미주',
+      0x1d: '명주',
+      0x1e: '콩',
+      0x1f: '보리',
+      0x20: '쌀',
+    };
+    return {
+      id,
+      kind,
+      power,
+      area: false,
+      rangeShape: power | 0x80,
+      baseHp: kind === 1 ? (power + 1) * 600 : 0,
+      baseMorale: kind === 2 ? (power + 3) * 10 : 0,
+      defaultName: names[id] ?? `회복도구#${id}`,
+    };
+  }
+  if (id >= 0x2e && id <= 0x33) {
+    const power = ((id - 0x2e) % 3) as 0 | 1 | 2;
+    const kind = (id >= 0x31 ? 2 : 1) as 1 | 2;
+    const names: Record<number, string> = {
+      0x2e: '원군서',
+      0x2f: '원군서(중)',
+      0x30: '원군서(대)',
+      0x31: '격려서',
+      0x32: '격려서(중)',
+      0x33: '격려서(대)',
+    };
+    return {
+      id,
+      kind,
+      power,
+      area: true,
+      rangeShape: power | 0x80,
+      baseHp: kind === 1 ? (power + 1) * 600 : 0,
+      baseMorale: kind === 2 ? (power + 3) * 10 : 0,
+      defaultName: names[id] ?? `광역도구#${id}`,
+    };
+  }
+  if (id >= 0x34 && id <= 0x36) {
+    const power = (id - 0x34) as 0 | 1 | 2;
+    const names: Record<number, string> = {
+      0x34: '상약',
+      0x35: '명약',
+      0x36: '선약',
+    };
+    return {
+      id,
+      kind: 3,
+      power,
+      area: false,
+      rangeShape: power | 0x80,
+      baseHp: (power + 1) * 600,
+      baseMorale: (power + 3) * 10,
+      defaultName: names[id] ?? `만능약#${id}`,
+    };
+  }
+  return null;
+}
+
+/**
+ * Executes a battle healing item (docs/BATTLE.md 1cb6:ab86, 0x1b..0x20, 0x2e..0x36):
+ * consumes officer.items[itemIdx] -> 0xff, heals target (or all allies in range for area items)
+ * via healAmounts (no caster bonus) + setMorale, and sets UnitFlag.Acted (0x80). Grants 0 EXP.
+ */
+export function useHealingItem(s: CombatState, userSlot: number, itemIdx: number, targetSlot: number): CastResult {
+  const res: CastResult = { ok: false, hits: [], confused: [], healed: [], left: [] };
+  const u = s.units[userSlot];
+  if (!u || u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) return res;
+  const o = officerOf(s, userSlot);
+  if (itemIdx < 0 || itemIdx >= o.items.length) return res;
+  const itemId = o.items[itemIdx];
+  const spec = healingItemSpec(itemId);
+  if (!spec) return res;
+
+  if (spec.area) {
+    const list = unitsInRange(s, u, spec.rangeShape, u.x, u.y, true);
+    if (list.length === 0) return res;
+    for (const v of list) applyHeal(s, v, spec.power, spec.kind, null, res);
+    o.items[itemIdx] = NONE;
+    u.flags |= UnitFlag.Acted;
+    res.ok = true;
+    return res;
+  }
+
+  if (targetSlot === NONE || targetSlot < 0 || targetSlot >= UNIT_SLOTS) return res;
+  const tu = s.units[targetSlot];
+  if (tu.status !== Status.Field || sideOf(targetSlot) !== sideOf(userSlot)) return res;
+  const inRange = unitsInRange(s, u, spec.rangeShape, u.x, u.y, true);
+  if (!inRange.includes(targetSlot)) return res;
+  const ot = officerOf(s, targetSlot);
+  if (!healUseful(spec.kind, ot, tu.morale, (tu.flags & UnitFlag.Confused) !== 0)) return res;
+
+  applyHeal(s, targetSlot, spec.power, spec.kind, null, res);
+  o.items[itemIdx] = NONE;
+  u.flags |= UnitFlag.Acted;
+  res.ok = true;
+  return res;
+}
