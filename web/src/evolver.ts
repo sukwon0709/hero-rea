@@ -1355,14 +1355,14 @@ export function adaptFromTurn(
     const likelyTimeout = prev.turnLimit > 0 && prev.turn + 1 >= prev.turnLimit && prev.enemiesCount > 0;
     if (likelyTimeout) {
       mem.timeouts++;
-      if (fp.finishTurns < 8) {
+      if (fp.finishTurns < 10) {
         fp.finishTurns++;
         notes.push(`지난 전투 시간초과 감지 → 마무리 시작을 ${fp.finishTurns}턴 전으로 앞당김`);
       }
     } else {
       mem.wins++;
       const spared = prev.turnLimit > 0 ? prev.turnLimit - (prev.turn + 1) : 0;
-      if (spared >= 5 && fp.finishTurns > 2) {
+      if (spared >= 6 && fp.finishTurns > 4) {
         fp.finishTurns--;
         notes.push(`지난 전투 여유 승리(${spared}턴 남음) → 더 오래 파밍하도록 마무리 ${fp.finishTurns}턴 전으로 조정`);
       }
@@ -1408,7 +1408,7 @@ export function adaptFromTurn(
     }
 
     const remaining = snap.turnLimit > 0 ? snap.turnLimit - (snap.turn + 1) : Infinity;
-    if (remaining <= fp.finishTurns + 2 && snap.commanderHpRatio > 0.65 && fp.finishTurns < 8) {
+    if (remaining <= fp.finishTurns + 3 && snap.commanderHpRatio > 0.65 && fp.finishTurns < 10) {
       fp.finishTurns++;
       notes.push(`남은 ${remaining}턴·적 대장 ${Math.round(snap.commanderHpRatio * 100)}% → 마무리 기준을 ${fp.finishTurns}턴 전으로 상향`);
     }
