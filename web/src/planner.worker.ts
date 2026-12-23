@@ -11,7 +11,7 @@ export interface PlannerWorkerRequest {
   strategy: Strategy;
   budgetMs: number;
   maxDepth?: number;
-  itemTable?: { value: number; type: number }[] | null;
+  itemTable?: { value: number; type: number; name?: string }[] | null;
 }
 
 export interface PlannerWorkerResponse {
