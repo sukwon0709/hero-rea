@@ -519,4 +519,30 @@ describe('EXP farming mode (step 1 + step 2)', () => {
     );
     expect(noTeleportPkt.length).toBe(223);
   });
+
+  it('does not retreat low-morale or moderately wounded fighters to far corner forts during finish phase', () => {
+    const file = dumpFarm(
+      [
+        { slot: 0, officer: 1, x: 15, y: 10, cls: 1, level: 15, morale: 100 },
+        { slot: 1, officer: 2, x: 17, y: 12, cls: 6, level: 15, troops: 650, morale: 25 }, // low morale < 40!
+        { slot: 15, officer: 3, x: 19, y: 12, cls: 6, level: 16, troops: 900 },
+      ],
+      0b11,
+      27, // turn 28/30 (remaining = 2)
+      30,
+    );
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(s.width * s.height);
+    // Corner villages at (0, 2) and (1, 16) (terrain 6 = village/recovery)
+    terrain[2 * s.width + 0] = 6;
+    terrain[16 * s.width + 1] = 6;
+
+    const orders = decide(s, terrain, FARMING_STRATEGY);
+    const oZhang = orders.find((o) => o.slot === 1)!;
+    expect(oZhang.text).not.toContain('후퇴해서');
+    expect(oZhang.target).toBe(15);
+    const oLiu = orders.find((o) => o.slot === 0)!;
+    expect(oLiu.text).not.toContain('후방 대기');
+  });
 });
+

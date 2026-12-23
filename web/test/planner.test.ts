@@ -600,4 +600,182 @@ describe('multi-turn lookahead planner', () => {
     expect(o0.tx).toBe(2);
     expect(o0.ty).toBe(0);
   });
+
+  it('focuses a fortified enemy commander during final crunch instead of farming soft archers or retreating', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    ds[0xe194] = 24;
+    ds[0xe195] = 20;
+    ds[0xe198] = 26; // turn 27/30 (remaining = 3)
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b1111; // 4 player slots controlled
+    ds[0x3ad6] = 0;
+
+    // 4 fighters near fortified boss at (18, 12), some with low morale and moderate HP (~45%)
+    const ourSpecs = [
+      { slot: 0, off: 1, x: 15, y: 12, hp: 1000, morale: 90, cls: 1 }, // 유비 100%
+      { slot: 1, off: 2, x: 17, y: 12, hp: 600, morale: 25, cls: 6 },  // 관우 low morale
+      { slot: 2, off: 3, x: 18, y: 11, hp: 520, morale: 30, cls: 6 },  // 장비 low morale
+      { slot: 3, off: 4, x: 17, y: 13, hp: 480, morale: 28, cls: 1 },  // 관순 low morale
+    ];
+    for (const sp of ourSpecs) {
+      const r = 0xe2a2 + sp.slot * 14;
+      ds[r] = sp.off;
+      ds[r + 3] = sp.x;
+      ds[r + 4] = sp.y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xc] = sp.morale;
+      const o = 0x7a94 + sp.off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 90;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = sp.hp & 0xff;
+      ds[o + 0x1f] = sp.hp >> 8;
+      ds[o + 0x20] = sp.cls;
+      ds[o + 0x21] = 18;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    }
+
+    // Fortified boss at (18, 12) on fortress tile (terrain 7 = +30% DEF & regen)
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15] = 20;
+    ds[r15 + 3] = 18;
+    ds[r15 + 4] = 12;
+    ds[r15 + 5] = 0xff;
+    ds[r15 + 9] = 2;
+    ds[r15 + 0xb] = 2; // HOLD
+    ds[r15 + 0xc] = 100;
+    const o20 = 0x7a94 + 20 * 0x2c;
+    ds[o20 + 0x18] = 80;
+    ds[o20 + 0x19] = 80;
+    ds[o20 + 0x1a] = 60;
+    ds[o20 + 0x1e] = 900 & 0xff;
+    ds[o20 + 0x1f] = 900 >> 8;
+    ds[o20 + 0x20] = 6;
+    ds[o20 + 0x21] = 17;
+    for (let k = 0; k < 8; k++) ds[o20 + 0x23 + k] = 0xff;
+
+    // Distracting soft archer at (15, 14) on plains with low HP (tempting easy kill!)
+    const r16 = 0xe2a2 + 16 * 14;
+    ds[r16] = 21;
+    ds[r16 + 3] = 15;
+    ds[r16 + 4] = 14;
+    ds[r16 + 5] = 0xff;
+    ds[r16 + 9] = 2;
+    ds[r16 + 0xb] = 2;
+    ds[r16 + 0xc] = 80;
+    const o21 = 0x7a94 + 21 * 0x2c;
+    ds[o21 + 0x18] = 55;
+    ds[o21 + 0x19] = 55;
+    ds[o21 + 0x1a] = 45;
+    ds[o21 + 0x1e] = 260 & 0xff;
+    ds[o21 + 0x1f] = 260 >> 8;
+    ds[o21 + 0x20] = 3; // archer
+    ds[o21 + 0x21] = 12;
+    for (let k = 0; k < 8; k++) ds[o21 + 0x23 + k] = 0xff;
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    const terrain = new Uint8Array(24 * 20);
+    terrain[12 * 24 + 18] = 7; // boss fortress
+    terrain[16 * 24 + 1] = 6;  // distant corner village (1, 16)
+    terrain[19 * 24 + 18] = 6; // southern village (18, 19)
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 3 });
+    expect(res.best.winRate).toBe(1);
+    expect(res.best.timeoutRate).toBe(0);
+    // Zero units may retreat to distant villages during final crunch!
+    expect(res.orders.some((o) => o.text.includes('후퇴해서') || o.text.includes('안전 회복 이동'))).toBe(false);
+    // Majority of fighters focus the boss (slot 15) rather than the distracting archer (slot 16)
+    const bossAttackers = res.orders.filter((o) => o.target === 15 || o.mode === 0);
+    expect(bossAttackers.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('triggers multi-turn emergency escape at point-of-no-return when fortified boss still has high HP', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    ds[0xe194] = 24;
+    ds[0xe195] = 20;
+    ds[0xe198] = 26; // turn 27/30 (remaining = 3 turns left!)
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    ds[0x3ad6] = 0;
+
+    // 유비 at (6, 2) — 6 tiles from exit (2, 0), can escape in 2 turns!
+    const r0 = 0xe2a2;
+    ds[r0] = 1;
+    ds[r0 + 3] = 6;
+    ds[r0 + 4] = 2;
+    ds[r0 + 9] = 2;
+    ds[r0 + 0xc] = 100;
+    const o1 = 0x7a94 + 1 * 0x2c;
+    ds[o1 + 0x18] = 80;
+    ds[o1 + 0x19] = 80;
+    ds[o1 + 0x1a] = 80;
+    ds[o1 + 0x1e] = 1200 & 0xff;
+    ds[o1 + 0x1f] = 1200 >> 8;
+    ds[o1 + 0x20] = 6; // cavalry move=6
+    ds[o1 + 0x21] = 18;
+    for (let k = 0; k < 8; k++) ds[o1 + 0x23 + k] = 0xff;
+
+    // Ally at (19, 12) right next to a super-tanky full-HP boss at (20, 12) (so endMinCmdDist === 1!)
+    const r1 = 0xe2a2 + 14;
+    ds[r1] = 2;
+    ds[r1 + 3] = 19;
+    ds[r1 + 4] = 12;
+    ds[r1 + 9] = 2;
+    ds[r1 + 0xc] = 90;
+    const o2 = 0x7a94 + 2 * 0x2c;
+    ds[o2 + 0x18] = 60;
+    ds[o2 + 0x19] = 60;
+    ds[o2 + 0x1a] = 50;
+    ds[o2 + 0x1e] = 400 & 0xff;
+    ds[o2 + 0x1f] = 400 >> 8;
+    ds[o2 + 0x20] = 1;
+    ds[o2 + 0x21] = 10;
+    for (let k = 0; k < 8; k++) ds[o2 + 0x23 + k] = 0xff;
+
+    // Super-tanky boss at (20, 12) with 3000 HP on fortress (cannot die in 3 turns to 1 weak ally!)
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15] = 20;
+    ds[r15 + 3] = 20;
+    ds[r15 + 4] = 12;
+    ds[r15 + 5] = 0xff;
+    ds[r15 + 9] = 2;
+    ds[r15 + 0xb] = 2;
+    ds[r15 + 0xc] = 100;
+    const o20 = 0x7a94 + 20 * 0x2c;
+    ds[o20 + 0x18] = 95;
+    ds[o20 + 0x19] = 95;
+    ds[o20 + 0x1a] = 80;
+    ds[o20 + 0x1e] = 3000 & 0xff;
+    ds[o20 + 0x1f] = 3000 >> 8;
+    ds[o20 + 0x20] = 6;
+    ds[o20 + 0x21] = 30;
+    for (let k = 0; k < 8; k++) ds[o20 + 0x23 + k] = 0xff;
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    const terrain = new Uint8Array(24 * 20);
+    terrain[12 * 24 + 20] = 7;
+
+    const stageIntel = {
+      duels: [],
+      victoryOfficer: 20,
+      defeatOfficer: 1,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [{ officer: 1, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 0 }],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 3, stageIntel });
+    expect(res.best.winRate).toBe(1);
+    expect(res.best.timeoutRate).toBe(0);
+    const o0 = res.orders.find((o) => o.slot === 0)!;
+    // 유비 must sprint strictly closer to exit (2, 0) (initial dist = 6)
+    expect(Math.abs(o0.tx - 2) + Math.abs(o0.ty - 0)).toBeLessThan(6);
+  });
 });
+

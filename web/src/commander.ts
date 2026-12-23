@@ -634,11 +634,19 @@ function ruleOf(st: Strategy, u: BattleUnit): UnitRule | undefined {
   return st.units.find((r) => r.name === u.name);
 }
 
-function isWeak(u: BattleUnit, s: BattleState, st: Strategy): boolean {
+function isWeak(u: BattleUnit, s: BattleState, st: Strategy, finishNow = false, remaining = Infinity): boolean {
   const rule = ruleOf(st, u);
   const at = rule?.retreatAt ?? (u.slot === s.leader ? st.leaderRetreatAt : st.retreatAt);
   if (at <= 0) return false;
-  return ratio(u) <= at || u.morale < 40;
+  if (u.slot !== s.leader && finishNow) {
+    // Never pull fighters off the boss in the final 4 turns (no time to walk to a fort and return)
+    // and never retreat purely on low morale during finish breakthrough.
+    if (remaining <= 4) return false;
+    return ratio(u) <= Math.min(at, 0.25);
+  }
+  // Low morale alone should only trigger retreat when the unit is also meaningfully hurt (< 70% HP),
+  // preventing healthy frontliners from trekking 20 tiles to a corner village late in long battles.
+  return ratio(u) <= at || (u.morale < 40 && ratio(u) < 0.7);
 }
 
 function needsExp(u: BattleUnit): boolean {
@@ -1078,19 +1086,25 @@ function decideFarming(
     if (u.slot !== s.leader || params.leaderRole === 'normal' || !hasBodyguards) return null;
     const ed = minEnemyDist(s, u);
     const hp = ratio(u);
+    const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
     if (params.leaderRole === 'evasive') {
-      if (hp < 0.75 || ed <= 1) return safeLeaderRetreat(u, s, terrain, occupied, claimed, '유비 보호');
-      if (phase === 'finish') return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 대기 (아군 마무리)` };
+      if (hp < 0.75 || (ed <= 1 && hp < 0.88)) return safeLeaderRetreat(u, s, terrain, occupied, claimed, '유비 보호');
+      if (phase === 'finish') {
+        // When healthy in finish crunch, let 유비 join the assault instead of idling at 100% HP for 10+ turns!
+        if (hp >= 0.78 && remaining <= 8) return null;
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 대기 (아군 마무리)` };
+      }
       return null;
     }
     // safe-rear: let 유비 stay in formation and fight when healthy; hold/retreat only when hurt or finishing.
-    if (phase === 'finish' && hp < 0.7) return safeLeaderRetreat(u, s, terrain, occupied, claimed, '마무리 보호');
+    if (phase === 'finish' && hp < 0.65) return safeLeaderRetreat(u, s, terrain, occupied, claimed, '마무리 보호');
     if (phase === 'mid' && hp < 0.6) return safeLeaderRetreat(u, s, terrain, occupied, claimed, '전선 보호');
     return null;
   };
 
   // Finish phase: converge on the enemy commander so the highest-level non-overflow officer can take the +48 kill bonus.
   if (inFinishPhase(s, params)) {
+    const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
     const target = commander ?? s.enemies[0];
     const finishers = fighters
       .filter((u) => needsExp(u) && (params.leaderRole === 'normal' || !hasBodyguards || u.slot !== s.leader))
@@ -1106,7 +1120,7 @@ function decideFarming(
         orders.push(lp);
         continue;
       }
-      if (preferred !== null && u.slot !== preferred && ratio(target) <= params.bossMargin && dist(u, target) <= 2) {
+      if (remaining > 4 && preferred !== null && u.slot !== preferred && ratio(target) <= params.bossMargin && dist(u, target) <= 2) {
         orders.push({ slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 막타 양보 대기 (${target.name})` });
       } else {
         orders.push({ slot: u.slot, mode: MODE_MOVE, target: target.slot, tx: target.x, ty: target.y, text: `${u.name}: 마무리 돌격 → ${target.name}` });
@@ -1230,10 +1244,12 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
   if (!s.enemies.length) return orders;
   const occupied = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
   const claimed = new Set<number>();
+  const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+  const finishNow = st.farming ? inFinishPhase(s, getFarmingParams(st)) : remaining <= 6;
 
   const fighters: BattleUnit[] = [];
   for (const u of s.ours) {
-    if (!isWeak(u, s, st)) {
+    if (!isWeak(u, s, st, finishNow, remaining)) {
       fighters.push(u);
       continue;
     }
@@ -1245,14 +1261,17 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
     }
     let best = -1;
     let bestD = Infinity;
+    const maxRetreatDist = u.slot === s.leader ? Infinity : finishNow ? 6 : 11;
     if (terrain) {
       for (let i = 0; i < terrain.length; i++) {
         if (!RECOVERY.has(terrain[i]) || occupied.has(i) || claimed.has(i)) continue;
         const cell = { x: i % s.width, y: Math.floor(i / s.width) };
+        const rawDist = dist(u, cell);
+        if (rawDist > maxRetreatDist) continue;
         // Avoid cells next to the enemy: each cell closer than 4 to an enemy counts as 3 more; prefer high-DEF fortress.
         const threat = Math.max(0, 4 - Math.min(...s.enemies.map((e) => dist(e, cell))));
         const defBonus = terrainDefence(terrain[i]) * 0.08;
-        const d = dist(u, cell) + 3 * threat - defBonus;
+        const d = rawDist + 3 * threat - defBonus;
         if (d < bestD) [best, bestD] = [i, d];
       }
     }
@@ -1261,6 +1280,9 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
       const tx = best % s.width;
       const ty = Math.floor(best / s.width);
       orders.push({ slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx, ty, text: `${u.name}: 후퇴해서 (${tx},${ty}) 회복` });
+    } else if (u.slot !== s.leader && finishNow) {
+      // No nearby recovery tile during finish breakthrough: keep fighting instead of idling away from the boss!
+      fighters.push(u);
     } else {
       orders.push({ slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 약해서 제자리 대기` });
     }
