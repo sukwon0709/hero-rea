@@ -45,7 +45,7 @@ TACTIC_MP   equ 0x44ec             ; DS:0x44ec = MP cost table (36 bytes)
 TACTIC_CNT  equ 36
 TARGET_VAR  equ 0xe51c             ; DS:0xe51c = AI target slot read by 1cb6:b2d6
 SEGOFF_1CB6 equ 0x313a - 0x1cb6    ; DGROUP -> segment 1cb6 (relocation-safe delta)
-TIMEOUT     equ 182                ; timer ticks (18.2 per second)
+TIMEOUT     equ 655                ; timer ticks (18.2 per second -> ~36s, supports up to 30s deep lookahead)
 
 entry:
     cmp byte [bp-3], 0

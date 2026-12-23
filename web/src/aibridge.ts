@@ -35,10 +35,12 @@ import {
   type LearningMemory,
 } from './evolver';
 import { loadBattleMaps, type BattleMap } from './engine/battle/map';
+import type { Stage } from './formats/scenario';
 import { parseBakData } from './formats/tables';
 import type { GameFiles } from './gamefiles';
 import { planTurn, type PlanResult } from './planner';
 import type { PlannerWorkerRequest, PlannerWorkerResponse } from './planner.worker';
+import { analyzeStageIntel, describeStageIntel, parseChapterStages, type StageIntel } from './stageintel';
 
 export interface BridgeCI {
   fsReadFile(file: string): Promise<Uint8Array>;
@@ -54,7 +56,7 @@ const PROMPT_KEY = 'hero-custom-ai-prompt';
 const API_KEY = 'hero-anthropic-api-key';
 const POLL_MS = 200;
 const LOG_LINES = 40;
-const DEFAULT_BUDGET_MS = 4600;
+const DEFAULT_BUDGET_MS = 29000;
 
 function load(key: string): string | null {
   try {
@@ -79,7 +81,7 @@ const loadLookahead = () => load(LOOKAHEAD_KEY) !== '0';
 const saveLookahead = (on: boolean) => save(LOOKAHEAD_KEY, on ? '1' : '0');
 const loadBudget = () => {
   const v = Number(load(BUDGET_KEY));
-  return Number.isFinite(v) && v >= 200 && v <= 5000 ? v : DEFAULT_BUDGET_MS;
+  return Number.isFinite(v) && v >= 200 && v <= 30000 ? v : DEFAULT_BUDGET_MS;
 };
 const saveBudget = (ms: number) => save(BUDGET_KEY, String(ms));
 
@@ -125,6 +127,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   let budgetMs = loadBudget();
   let maps: BattleMap[] | null = null;
   let fallbackItems: { value: number; type: number; name?: string }[] | null | undefined;
+  const chapterCache = new Map<number, Stage[] | null>();
   let worker: Worker | null = null;
   let workerReqId = 0;
   let lastSeq = -1;
@@ -145,7 +148,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     budgetSelect.value = String(budgetMs);
     budgetSelect.onchange = () => {
       const v = Number(budgetSelect.value);
-      budgetMs = Number.isFinite(v) && v >= 200 && v <= 5000 ? v : DEFAULT_BUDGET_MS;
+      budgetMs = Number.isFinite(v) && v >= 200 && v <= 30000 ? v : DEFAULT_BUDGET_MS;
       saveBudget(budgetMs);
     };
   }
@@ -180,6 +183,23 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     return fallbackItems;
   };
 
+  const getStageIntel = (s: BattleState): StageIntel | null => {
+    const ctx = s.scriptContext;
+    if (!ctx) return null;
+    let stages = chapterCache.get(ctx.chapter);
+    if (stages === undefined) {
+      try {
+        const dFile = files.get(`SNR${ctx.chapter}D.R3`);
+        stages = dFile ? parseChapterStages(ctx.chapter, dFile) : null;
+      } catch {
+        stages = null;
+      }
+      chapterCache.set(ctx.chapter, stages);
+    }
+    const stage = stages?.[ctx.stage] ?? null;
+    return analyzeStageIntel(s, stage);
+  };
+
   const ensureWorker = (): Worker | null => {
     if (worker) return worker;
     if (typeof Worker === 'undefined') return null;
@@ -191,13 +211,19 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     }
   };
 
-  const runLookahead = (s: BattleState, mapTerrain: Uint8Array | null, st: Strategy): Promise<PlanResult | null> => {
-    const safeBudget = Math.min(budgetMs, 4600);
+  const runLookahead = (
+    s: BattleState,
+    mapTerrain: Uint8Array | null,
+    st: Strategy,
+    stageIntel: StageIntel | null,
+  ): Promise<PlanResult | null> => {
+    const safeBudget = Math.min(budgetMs, 29000);
+    const maxDepth = safeBudget >= 8000 ? 4 : 3;
     const items = s.itemTable ?? getFallbackItems();
     const w = ensureWorker();
     if (!w) {
       const lookup = items ? (id: number) => items[id] : undefined;
-      return Promise.resolve(planTurn(s, mapTerrain, st, { budgetMs: safeBudget, maxDepth: 3, items: lookup }));
+      return Promise.resolve(planTurn(s, mapTerrain, st, { budgetMs: safeBudget, maxDepth, items: lookup, stageIntel }));
     }
     const id = ++workerReqId;
     return new Promise<PlanResult | null>((resolve) => {
@@ -223,7 +249,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         worker?.terminate();
         worker = null;
         done(null);
-      }, safeBudget + 2000);
+      }, safeBudget + 4000);
       w.addEventListener('message', onMsg);
       w.addEventListener('error', onErr);
       const req: PlannerWorkerRequest = {
@@ -232,8 +258,9 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         terrain: mapTerrain,
         strategy: st,
         budgetMs: safeBudget,
-        maxDepth: 3,
+        maxDepth,
         itemTable: items,
+        stageIntel,
       };
       w.postMessage(req);
     });
@@ -413,13 +440,14 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       save(MEMORY_KEY, JSON.stringify(memory));
       if (adapted.notes.length) save(STRATEGY_KEY, JSON.stringify(strategy));
       const mapTerrain = terrain(s.map);
+      const stageIntel = getStageIntel(s);
       let orders: Order[];
       let actions: TacticAction[];
       let itemActions: ItemAction[];
       let planNote: string | null = null;
       if (lookaheadOn) {
-        if (statusEl) statusEl.textContent = `${s.turn + 1}턴 수읽기 중... (최대 ${(Math.min(budgetMs, 4600) / 1000).toFixed(1)}초)`;
-        const planned = await runLookahead(s, mapTerrain, strategy);
+        if (statusEl) statusEl.textContent = `${s.turn + 1}턴 정밀 수읽기 중... (최대 ${(Math.min(budgetMs, 29000) / 1000).toFixed(1)}초)`;
+        const planned = await runLookahead(s, mapTerrain, strategy, stageIntel);
         if (!on) return;
         if (planned) {
           orders = planned.orders;
@@ -443,6 +471,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const { active } = resolveStrategy(s, strategy);
       const expSum = actions.reduce((acc, a) => acc + a.exp, 0);
       const mpWarnings = s.ours.filter(hasMpOverflowRisk).map((u) => `  [주의] ${u.name}: 지력94·Lv.${u.level} (Lv.99 시 maxMp=0 버그 방지)`);
+      const intelLines = describeStageIntel(stageIntel, s).map((l) => `  [전장] ${l}`);
       const turnInfo = s.turnLimit > 0 ? `${s.turn + 1}/${s.turnLimit}턴` : `${s.turn + 1}턴`;
       const badges: string[] = [];
       if (actions.length) badges.push(`책략 ${actions.length}건, 예상 +${expSum} EXP`);
@@ -450,6 +479,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       write(
         badges.length ? `${turnInfo} (${badges.join(' · ')})` : turnInfo,
         ...(planNote ? [`  [수읽기] ${planNote}`] : []),
+        ...intelLines,
         ...adapted.notes.map((n) => `  [학습] ${n}`),
         ...mpWarnings,
         ...active.map((r) => `  [규칙] ${r.note || describeChanges(r)}`),

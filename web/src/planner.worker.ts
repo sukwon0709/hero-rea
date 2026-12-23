@@ -3,6 +3,7 @@
 
 import type { BattleState, Strategy } from './commander';
 import { planTurn, type PlanResult } from './planner';
+import type { StageIntel } from './stageintel';
 
 export interface PlannerWorkerRequest {
   id: number;
@@ -12,6 +13,7 @@ export interface PlannerWorkerRequest {
   budgetMs: number;
   maxDepth?: number;
   itemTable?: { value: number; type: number; name?: string }[] | null;
+  stageIntel?: StageIntel | null;
 }
 
 export interface PlannerWorkerResponse {
@@ -21,10 +23,10 @@ export interface PlannerWorkerResponse {
 }
 
 self.onmessage = (ev: MessageEvent<PlannerWorkerRequest>) => {
-  const { id, state, terrain, strategy, budgetMs, maxDepth, itemTable } = ev.data;
+  const { id, state, terrain, strategy, budgetMs, maxDepth, itemTable, stageIntel } = ev.data;
   try {
     const items = itemTable ? (itemId: number) => itemTable[itemId] : undefined;
-    const result = planTurn(state, terrain, strategy, { budgetMs, maxDepth, items });
+    const result = planTurn(state, terrain, strategy, { budgetMs, maxDepth, items, stageIntel });
     const msg: PlannerWorkerResponse = { id, result };
     self.postMessage(msg);
   } catch (e) {

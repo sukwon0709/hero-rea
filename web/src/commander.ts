@@ -132,6 +132,21 @@ export interface BattleState {
   closeup?: boolean;
   /** DS:0xd09a live item table (64 entries: name at +0..+12, value at +0xf, type at +0x10). */
   itemTable?: { value: number; type: number; name?: string }[];
+  /** DS:0xd4dc live scenario script context (chapter, stage, block, group, flags, victory/defeat targets). */
+  scriptContext?: ScriptContextInfo;
+}
+
+/** Live scenario script state read from DS:0xd4dc (docs/SCRIPT.md). */
+export interface ScriptContextInfo {
+  chapter: number;
+  stage: number;
+  block: number;
+  group: number;
+  flags: Uint8Array;
+  victoryEnabled: boolean;
+  victoryOfficer: number;
+  defeatEnabled: boolean;
+  defeatOfficer: number;
 }
 
 /** Direct tactic cast sent in extended AIORDER.BIN (executed by aiblob.asm via 1cb6:b2d6). */
@@ -156,6 +171,7 @@ export interface ItemAction {
 
 /** Size of AISTATE.BIN: the sequence byte and DGROUP:0000..fff0. */
 export const STATE_SIZE = 1 + 0xfff0;
+const SCRIPT_CTX = 0xd4dc;
 
 export function parseState(file: Uint8Array): BattleState | null {
   if (file.length !== STATE_SIZE) return null;
@@ -212,6 +228,32 @@ export function parseState(file: Uint8Array): BattleState | null {
     if (value !== 0 || type !== 0 || name.length > 0) hasItems = true;
     itemTable.push(name ? { value, type, name } : { value, type });
   }
+  const chapter = u16(SCRIPT_CTX);
+  const stage = u16(SCRIPT_CTX + 2);
+  const block = u16(SCRIPT_CTX + 4);
+  const group = u16(SCRIPT_CTX + 6);
+  const mapKind = (ds[SCRIPT_CTX + 0xb] & 0xf0) >> 4;
+  const victoryEnabled = u16(SCRIPT_CTX + 0x3bc) !== 0;
+  const victoryOfficer = u16(SCRIPT_CTX + 0x3be);
+  const defeatEnabled = u16(SCRIPT_CTX + 0x3c0) !== 0;
+  const defeatOfficer = u16(SCRIPT_CTX + 0x3c2);
+  const hasScriptCtx =
+    chapter <= 4 &&
+    stage < 16 &&
+    (mapKind === 3 || victoryEnabled || defeatEnabled || block > 0 || chapter > 0 || stage > 0);
+  const scriptContext: ScriptContextInfo | undefined = hasScriptCtx
+    ? {
+        chapter,
+        stage,
+        block,
+        group,
+        flags: ds.slice(SCRIPT_CTX + 0x11, SCRIPT_CTX + 0x11 + 32),
+        victoryEnabled,
+        victoryOfficer,
+        defeatEnabled,
+        defeatOfficer,
+      }
+    : undefined;
   return {
     seq: file[0],
     map: ds[BATTLE],
@@ -228,6 +270,7 @@ export function parseState(file: Uint8Array): BattleState | null {
     weather: ds[BATTLE + 4] < WEATHER_TYPE.length ? ds[BATTLE + 4] : 0,
     closeup: (ds[0x7a84] & 0xf0) !== 0,
     itemTable: hasItems ? itemTable : undefined,
+    scriptContext,
   };
 }
 
