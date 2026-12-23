@@ -179,14 +179,18 @@ function activeGroupRecords(stage: Stage, ctx: ScriptContextInfo): EventRecord[]
   return out;
 }
 
-/** Counts enemy reinforcements / ambush spawns triggered by a command list. */
+/** Counts enemy reinforcements / ambush spawns / garrison wake-ups triggered by a command list. */
 function countEnemySpawns(cmds: Command[], ourOfficers: Set<number>): number {
   let count = 0;
   for (const c of cmds) {
-    if (c.name === 'REINFORCE') {
+    if (c.name === 'REINFORCE' || c.name === 'PLACE') {
       if (!ourOfficers.has(c.officer)) count++;
     } else if (c.name === 'BATTLE_UNITS' && c.side === 0) {
       count += c.units.filter((u) => u.officer !== 0xffff).length;
+    } else if (c.name === 'SET_AI') {
+      // algo 1 = AttackNearest, 3/4 = MoveTo (ORDER_TO_MODE): waking a sleeping enemy garrison!
+      const wakesAggressive = c.algo === 1 || c.algo === 3 || c.algo === 4;
+      if (wakesAggressive && !ourOfficers.has(c.officer)) count++;
     }
   }
   return count;
@@ -274,10 +278,10 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
       const isVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
 
-      // 2) Turn-based or defeat-triggered enemy reinforcements (ambush warnings)
+      // 2) Turn-based (trigger 9) or defeat/area-triggered enemy reinforcements & garrison wake-ups
       const enemySpawns = countEnemySpawns(cmds, ourOfficers);
       if (enemySpawns > 0 && !isVictory && !hasGameOver) {
-        if (r.trigger === 1 && r.p1 >= s.turn) {
+        if (r.trigger === 9 && r.p1 >= s.turn) {
           const key = `turn:${r.p1}`;
           if (!seenAmbushes.has(key)) {
             seenAmbushes.add(key);
@@ -416,6 +420,23 @@ export function isInAmbushZone(intel: StageIntel | null | undefined, officer: nu
       y >= am.y1 &&
       y <= am.y2,
   );
+}
+
+/** Returns an upcoming turn-based enemy reinforcement within `windowTurns` turns, or null. */
+export function hasImminentTurnAmbush(
+  intel: StageIntel | null | undefined,
+  currentTurn: number,
+  windowTurns = 3,
+): AmbushWarning | null {
+  if (!intel?.ambushes?.length) return null;
+  let soonest: AmbushWarning | null = null;
+  for (const am of intel.ambushes) {
+    if (am.kind !== 'turn') continue;
+    if (am.turn >= currentTurn && am.turn <= currentTurn + windowTurns) {
+      if (!soonest || am.turn < soonest.turn) soonest = am;
+    }
+  }
+  return soonest;
 }
 
 /** Concise Korean summary lines for the live battle log. */

@@ -250,8 +250,10 @@ describe('stageintel live script analyzer', () => {
         { index: 1, trigger: 4, group: 0, resident: false, p1: 0, p2: 5, p3: 0, code: 200 },
         // Event 2: trigger 11 (unitInArea) any player in (8,2)-(12,6) -> REINFORCE (area ambush!)
         { index: 2, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (2 << 8) | 8, p3: (6 << 8) | 12, code: 300 },
-        // Event 3: trigger 1 (turn 5) -> REINFORCE (turn reinforcement!)
-        { index: 3, trigger: 1, group: 0, resident: false, p1: 5, p2: 0, p3: 0, code: 400 },
+        // Event 3: trigger 9 (turn 5) -> REINFORCE (turn reinforcement!)
+        { index: 3, trigger: 9, group: 0, resident: false, p1: 5, p2: 0, p3: 0, code: 400 },
+        // Event 4: trigger 11 (unitInArea) any player in (14,10)-(22,16) -> SET_AI aggressive (wakes sleeping garrison!)
+        { index: 4, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (10 << 8) | 14, p3: (16 << 8) | 22, code: 500 },
       ],
       new Map<number, Command[]>([
         [
@@ -283,6 +285,13 @@ describe('stageintel live script analyzer', () => {
             { op: 0x00, name: 'END', size: 1 },
           ],
         ],
+        [
+          500,
+          [
+            { op: 0x1c, name: 'SET_AI', size: 6, officer: 30, algo: 1, a: 0, b: 0 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
       ]),
     );
 
@@ -290,12 +299,14 @@ describe('stageintel live script analyzer', () => {
     const intel = analyzeStageIntel(s, stage)!;
     expect(intel.treasures).toEqual([{ officer: 0x400, x1: 3, y1: 7, x2: 3, y2: 7, itemIds: [0x20] }]);
     expect(intel.adjEvents).toEqual([{ actorOfficer: 0, enemyOfficer: 5, kind: 'defect' }]);
-    expect(intel.ambushes).toHaveLength(2);
+    expect(intel.ambushes).toHaveLength(3);
     expect(intel.ambushes?.some((a) => a.kind === 'area' && a.spawnCount === 2)).toBe(true);
+    expect(intel.ambushes?.some((a) => a.kind === 'area' && a.x1 === 14 && a.y1 === 10)).toBe(true);
     expect(intel.ambushes?.some((a) => a.kind === 'turn' && a.turn === 5)).toBe(true);
     expect(isInTreasureZone(intel, 0, 3, 7)).toBe(true);
     expect(isInTreasureZone(intel, 0, 4, 7)).toBe(false);
     expect(isInAmbushZone(intel, 0, 9, 4)).toBe(true);
+    expect(isInAmbushZone(intel, 0, 18, 12)).toBe(true);
     expect(isInAmbushZone(intel, 0, 2, 2)).toBe(false);
     const desc = describeStageIntel(intel, s).join('\n');
     expect(desc).toContain('보물');

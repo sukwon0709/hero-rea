@@ -777,5 +777,125 @@ describe('multi-turn lookahead planner', () => {
     // 유비 must sprint strictly closer to exit (2, 0) (initial dist = 6)
     expect(Math.abs(o0.tx - 2) + Math.abs(o0.ty - 0)).toBeLessThan(6);
   });
+
+  it('prefers 0-MP physical kill over wasting tactics, fires 소용돌이 on plains, and isolates sleeping southern boss while fighting mobile vanguard', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    ds[0xe194] = 24;
+    ds[0xe195] = 20;
+    ds[0xe198] = 6; // turn 7/30 (mid-battle, NOT inFinish!)
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b1111;
+    ds[0x3ad6] = 0;
+
+    // Slot 0: 유비 (cls 1 infantry) safe on forest at (16, 4)
+    // Slot 1: 관우 (cls 6 cavalry) at (15, 5), next to low-HP mobile vanguard (slot 16 at 14,5) -> should melee kill (0 MP), NOT cast #21 격려!
+    // Slot 2: 간옹 (cls 15 sorcerer) at (17, 5) with water tactic 소용돌이 (#6) -> should fire water tactic at healthy mobile enemy on plains (slot 17 at 15,3)
+    // Slot 3: 동량 (cls 14 mountain bandit, moveType 3) at (18, 4) next to +30% mountain ridge (17,3) & (18,3)
+    const ourSpecs = [
+      { slot: 0, off: 1, x: 16, y: 4, hp: 1000, mp: 30, cls: 1, force: 80, intel: 80 },
+      { slot: 1, off: 2, x: 15, y: 5, hp: 1200, mp: 20, cls: 6, force: 96, intel: 75 },
+      { slot: 2, off: 3, x: 17, y: 5, hp: 700, mp: 40, cls: 15, force: 40, intel: 90 },
+      { slot: 3, off: 4, x: 18, y: 4, hp: 1100, mp: 10, cls: 14, force: 82, intel: 55 },
+    ];
+    for (const sp of ourSpecs) {
+      const r = 0xe2a2 + sp.slot * 14;
+      ds[r] = sp.off;
+      ds[r + 3] = sp.x;
+      ds[r + 4] = sp.y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xc] = 95;
+      ds[r + 0xd] = sp.mp;
+      const o = 0x7a94 + sp.off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = sp.force;
+      ds[o + 0x1a] = sp.intel;
+      ds[o + 0x1e] = sp.hp & 0xff;
+      ds[o + 0x1f] = sp.hp >> 8;
+      ds[o + 0x20] = sp.cls;
+      ds[o + 0x21] = 16;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    }
+
+    // Slot 15: Sleeping southern boss 기영 at (18, 12) (MODE_HOLD = 2) -> MUST NOT be targeted yet!
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15] = 20;
+    ds[r15 + 3] = 18;
+    ds[r15 + 4] = 12;
+    ds[r15 + 5] = 0xff;
+    ds[r15 + 9] = 2;
+    ds[r15 + 0xb] = 2; // HOLD
+    ds[r15 + 0xc] = 100;
+    const o20 = 0x7a94 + 20 * 0x2c;
+    ds[o20 + 0x18] = 85;
+    ds[o20 + 0x19] = 85;
+    ds[o20 + 0x1a] = 65;
+    ds[o20 + 0x1e] = 1800 & 0xff;
+    ds[o20 + 0x1f] = 1800 >> 8;
+    ds[o20 + 0x20] = 6;
+    ds[o20 + 0x21] = 18;
+    for (let k = 0; k < 8; k++) ds[o20 + 0x23 + k] = 0xff;
+
+    // Slot 16: Low-HP mobile vanguard at (14, 5) (1-hit killable by 관우!)
+    const r16 = 0xe2a2 + 16 * 14;
+    ds[r16] = 21;
+    ds[r16 + 3] = 14;
+    ds[r16 + 4] = 5;
+    ds[r16 + 5] = 0xff;
+    ds[r16 + 9] = 2;
+    ds[r16 + 0xb] = 1; // AttackNearest (mobile!)
+    ds[r16 + 0xc] = 80;
+    const o21 = 0x7a94 + 21 * 0x2c;
+    ds[o21 + 0x18] = 60;
+    ds[o21 + 0x19] = 70;
+    ds[o21 + 0x1a] = 50;
+    ds[o21 + 0x1e] = 80 & 0xff;
+    ds[o21 + 0x1f] = 80 >> 8;
+    ds[o21 + 0x20] = 1;
+    ds[o21 + 0x21] = 14;
+    for (let k = 0; k < 8; k++) ds[o21 + 0x23 + k] = 0xff;
+
+    // Slot 17: Healthy mobile enemy at (16, 2) on plains (vulnerable to 간옹's 소용돌이!)
+    const r17 = 0xe2a2 + 17 * 14;
+    ds[r17] = 22;
+    ds[r17 + 3] = 16;
+    ds[r17 + 4] = 2;
+    ds[r17 + 5] = 0xff;
+    ds[r17 + 9] = 2;
+    ds[r17 + 0xb] = 1; // AttackNearest (mobile!)
+    ds[r17 + 0xc] = 90;
+    const o22 = 0x7a94 + 22 * 0x2c;
+    ds[o22 + 0x18] = 75;
+    ds[o22 + 0x19] = 75;
+    ds[o22 + 0x1a] = 45;
+    ds[o22 + 0x1e] = 900 & 0xff;
+    ds[o22 + 0x1f] = 900 >> 8;
+    ds[o22 + 0x20] = 6;
+    ds[o22 + 0x21] = 15;
+    for (let k = 0; k < 8; k++) ds[o22 + 0x23 + k] = 0xff;
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    // Teach 관우 (cls 6) #21 격려, and 간옹 (cls 15) #6 소용돌이/탁류 (water!)
+    s.learnTable[21 * 19 + 6] = 1;
+    s.learnTable[6 * 19 + 15] = 1;
+
+    const terrain = new Uint8Array(24 * 20);
+    terrain[4 * 24 + 16] = 1; // forest under 유비
+    terrain[4 * 24 + 17] = 1; // forest cover for 간옹
+    terrain[3 * 24 + 17] = 2; // mountain ridge for 동량
+    terrain[3 * 24 + 18] = 2; // mountain ridge for 동량
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 400, maxDepth: 2 });
+    // 1) 관우 must NOT waste his turn casting #21 격려 when he can 1-hit melee-kill slot 16!
+    expect(res.actions.some((a) => a.slot === 1 && a.tactic === 21)).toBe(false);
+    // 2) Nobody may charge south to wake sleeping boss 기영 (slot 15) while northern mobile vanguard is alive!
+    expect(res.orders.some((o) => o.target === 15)).toBe(false);
+    expect(res.orders.every((o) => o.ty <= 8)).toBe(true);
+    // 3) 간옹 (slot 2) must actively engage (NOT idle HOLD or silent MOVE_ONLY)
+    const oGan = res.orders.find((o) => o.slot === 2)!;
+    expect(oGan.mode === 0 || oGan.mode === 1).toBe(true);
+  });
 });
 

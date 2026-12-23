@@ -24,11 +24,15 @@
 import { healingItemSpec, healUseful } from './engine/battle/combat';
 import { rangeCells, type Field } from './engine/battle/hex';
 import {
+  attackPower,
   castableTactics,
+  defencePower,
   healAmounts,
   healKind,
+  type ItemLookup,
   maxHp,
   moraleDrop,
+  physicalDamage,
   Rng,
   tacticSucceeds,
   tacticTerrainOk,
@@ -872,6 +876,101 @@ export function reachableCells(
 }
 
 /**
+ * Class-specific terrain affinity bonus:
+ * - Mountain specialists (moveType 3: 산적/흉적/의적/무도가/맹수 like 동량, 번궁) thrive on mountains
+ *   (terrain 2: +30% DEF, impassable to enemy infantry/cavalry/archers/sorcerers, fire/water immune)
+ *   and forests (terrain 1: +20% DEF, impassable to enemy cavalry).
+ * - Foot/archers/sorcerers (moveType 0: 유비, 관순, 간옹) gain strong defensive cover in forests
+ *   where enemy cavalry cannot enter.
+ */
+export function classTerrainBonus(cls: number, terrainId: number): number {
+  const mt = CLASS_MOVE_TYPE[cls] ?? 0;
+  if (mt === 3) {
+    if (terrainId === 2) return 38; // mountain ridge (+30% DEF, infantry/cavalry cannot enter!)
+    if (terrainId === 1) return 18; // forest (+20% DEF, cavalry cannot enter!)
+    return 0;
+  }
+  if (mt === 0) {
+    if (terrainId === 1) return 16; // forest cover (impassable to cavalry)
+    return 0;
+  }
+  if (mt === 2) {
+    if (terrainId === 1) return 10; // forest cover (cost 2, impassable to cavalry)
+    return 0;
+  }
+  return 0;
+}
+
+function unitToOfficer(u: BattleUnit): Parameters<typeof attackPower>[0] {
+  return {
+    lead: u.lead && u.lead > 0 ? u.lead : 65,
+    force: u.force && u.force > 0 ? u.force : 65,
+    intel: u.intel,
+    hp: u.troops,
+    cls: u.cls,
+    level: Math.max(1, u.level),
+    exp: u.exp,
+    items: u.items && u.items.length === 8 ? u.items : [NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE],
+  };
+}
+
+/** Exact deterministic physical damage `u` deals to `foe` on `foeTerrain` (1cb6:df14). */
+export function estimateUnitPhysicalDamage(
+  u: BattleUnit,
+  foe: BattleUnit,
+  foeTerrain: number,
+  items?: ItemLookup,
+): number {
+  const lookup: ItemLookup = items ?? ((id: number) => undefined);
+  const ou = unitToOfficer(u);
+  const of = unitToOfficer(foe);
+  return physicalDamage({
+    attack: attackPower(ou, u.morale, lookup),
+    defence: defencePower(of, foe.morale, lookup),
+    attackerClass: ou.cls,
+    defenderClass: of.cls,
+    defenderTerrain: foeTerrain,
+    defenderHp: foe.troops,
+    counter: false,
+  });
+}
+
+/**
+ * Returns the highest-value enemy that `u` can guaranteed 1-hit kill via physical attack from `(x, y)`
+ * (0 MP spent, zero counterattack per rules.ts:214, full kill EXP), or null if none.
+ */
+export function findGuaranteedPhysicalKill(
+  s: BattleState,
+  u: BattleUnit,
+  x: number,
+  y: number,
+  terrain: Uint8Array | null,
+  items?: ItemLookup,
+): BattleUnit | null {
+  const rt = CLASS_RANGE[u.cls];
+  if (rt === undefined || rt === 0xff || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) return null;
+  const gridField = { width: s.width, height: s.height } as Field;
+  const cells = new Set(rangeCells(gridField, x, y, rt, false).map(([cx, cy]) => cy * s.width + cx));
+  const lookup: ItemLookup = items ?? (s.itemTable ? (id: number) => s.itemTable?.[id] : () => undefined);
+  let best: BattleUnit | null = null;
+  let bestVal = -1;
+  for (const foe of s.enemies) {
+    const fIdx = foe.y * s.width + foe.x;
+    if (!cells.has(fIdx)) continue;
+    const fTerr = terrain ? terrain[fIdx] : 0;
+    const dmg = estimateUnitPhysicalDamage(u, foe, fTerr, lookup);
+    if (dmg >= foe.troops) {
+      const val = (foe.slot === ENEMY_COMMANDER ? 500 : 0) + (foe.cls === CLASS_SORCERER ? 120 : 0) + foe.level * 10 + foe.troops * 0.05;
+      if (val > bestVal) {
+        bestVal = val;
+        best = foe;
+      }
+    }
+  }
+  return best;
+}
+
+/**
  * Picks a terrain- and range-aware order for `u`:
  * - If already in attack range on high-DEF / tactic-immune ground, WAIT (fight from cover, don't walk off).
  * - If not yet in attack range and advancing blindly walks onto tactic-vulnerable ground or eats a free hit,
@@ -934,6 +1033,7 @@ function tacticalAdvanceOrder(
     if (c.idx === curIdx) continue;
     const t = terrain[c.idx];
     const def = Math.max(0, tmap.defAt(c.idx));
+    const clsAff = classTerrainBonus(u.cls, t);
     const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
     const atk = tmap.attackersAt(c.x, c.y);
     const ed = minEnemyDist(s, c);
@@ -947,7 +1047,7 @@ function tacticalAdvanceOrder(
     const baitBonus = !allStaticEnemies && atk === 0 && ed <= enemyMaxThreat + 2 ? (cautious ? 16 : 10) : 0;
     const freeHitPen = atk >= 1 && !canHit ? (cautious ? 16 : 10) : 0;
     const hitBonus = canHit && haz === 0 ? 14 : canHit ? 6 : 0;
-    const score = progress + def * defW + rec + baitBonus + hitBonus - haz * hazW - atk * threatW - freeHitPen;
+    const score = progress + def * defW + clsAff * 0.55 + rec + baitBonus + hitBonus - haz * hazW - atk * threatW - freeHitPen;
     if (score > bestScore) {
       bestScore = score;
       bestCell = c;

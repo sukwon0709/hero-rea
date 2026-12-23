@@ -17,12 +17,14 @@
 import {
   buildTacticalMap,
   classReach,
+  classTerrainBonus,
   decide,
   decideActions,
   decideItemActions,
   DEFAULT_FARMING_PARAMS,
   DEFAULT_STRATEGY,
   EVOLVED_STRATEGY,
+  findGuaranteedPhysicalKill,
   hasMpOverflowRisk,
   isSleepingEnemy,
   itemDisplayName,
@@ -57,26 +59,32 @@ import {
   regenerate,
   Rng,
   setMorale,
+  tacticTerrainOk,
   tryCure,
   type ItemLookup,
 } from './engine/battle/rules';
 import {
   CLASS_BAND,
+  CLASS_MOVE_TYPE,
   CLASS_SORCERER,
   CLASS_SUPPLY,
   NONE,
   PLAYER_SLOTS,
+  RAIN,
+  resistsTactics,
   Status,
   TACTIC_MP,
   TACTIC_POWER,
+  TERRAIN_FOREST,
   terrainDefence,
   UNIT_SLOTS,
   UnitFlag,
+  WEATHER_TYPE,
   newUnit,
   type Officer,
   type Unit,
 } from './engine/battle/types';
-import { isInAmbushZone, isInExitZone, isInTreasureZone, type StageIntel } from './stageintel';
+import { hasImminentTurnAmbush, isInAmbushZone, isInExitZone, isInTreasureZone, type StageIntel } from './stageintel';
 
 export interface PlannerOptions {
   /** Maximum wall-clock planning time in milliseconds (default 4500, max safe ~29000 for 36s aiblob timeout). */
@@ -159,6 +167,7 @@ interface SimSnapshot {
   items: ItemLookup;
   initLeaderHp: number;
   initPlayerHp: number;
+  initPlayerMp: number;
   initEnemyHp: number;
   initCmdHp: number;
   initPlayerCount: number;
@@ -168,6 +177,7 @@ interface SimSnapshot {
   initMinCmdDist: number;
   initNearDist: number;
   staticDefenders: boolean;
+  imminentReinforcement: boolean;
   mixedAggro: boolean;
   outnumbered: boolean;
   initExpTotal: Map<number, number>;
@@ -223,6 +233,7 @@ function buildSnapshot(
   for (const u of s.ours) controlledMask |= 1 << u.slot;
 
   let initPlayerHp = 0;
+  let initPlayerMp = 0;
   let initEnemyHp = 0;
   let initPlayerCount = 0;
   let initEnemyCount = 0;
@@ -260,6 +271,7 @@ function buildSnapshot(
     if (bu.slot < PLAYER_SLOTS) {
       playerSlots.push(bu.slot);
       initPlayerHp += o.hp;
+      initPlayerMp += bu.mp;
       initPlayerCount++;
       initExpTotal.set(bu.slot, o.level * 100 + o.exp);
       if (bu.slot === s.leader) initLeaderHp = Math.max(1, maxHp(o));
@@ -304,8 +316,11 @@ function buildSnapshot(
   const hasCloseMobile = s.enemies.some(
     (e) => !isSleepingEnemy(e) && s.ours.some((u) => dist(u, e) <= 7),
   );
+  // If turn-based enemy reinforcements (e.g. 여포 원군 on Turn 6) are arriving within 3 turns,
+  // hold high-DEF ground instead of rushing into the sleeping southern garrison and getting pincered!
+  const imminentReinforcement = Boolean(hasImminentTurnAmbush(intel, s.turn, 3));
   const staticDefenders =
-    allStatic || (Boolean(cmdUnit && isSleepingEnemy(cmdUnit)) && !hasCloseMobile);
+    !imminentReinforcement && (allStatic || (Boolean(cmdUnit && isSleepingEnemy(cmdUnit)) && !hasCloseMobile));
 
   const initAvgPlayerLevel =
     playerSlots.length > 0
@@ -333,6 +348,7 @@ function buildSnapshot(
     items: makeItemLookup(s, fallbackItems),
     initLeaderHp,
     initPlayerHp,
+    initPlayerMp,
     initEnemyHp,
     initCmdHp,
     initPlayerCount,
@@ -342,6 +358,7 @@ function buildSnapshot(
     initMinCmdDist,
     initNearDist,
     staticDefenders,
+    imminentReinforcement,
     mixedAggro,
     outnumbered,
     initExpTotal,
@@ -781,7 +798,8 @@ function runSingleRollout(
       }
     }
 
-    // 3) Area ambush trigger warning: penalize tripping an ambush while 유비 or any teammate is wounded
+    // 3) Area ambush / garrison wake-up warning: penalize crossing an ambush line while already engaged
+    //    with mobile enemies (prevents 2-front pincer!) OR while 유비/any ally is wounded.
     if (!trippedWoundedAmbush && isInAmbushZone(intel, actorOffId, u.x, u.y)) {
       const lu = hasLeader ? units[snap.leader] : null;
       const leaderLow = lu && lu.status === Status.Field && officers[lu.officer].hp / Math.max(1, maxHp(officers[lu.officer])) < 0.72;
@@ -789,7 +807,15 @@ function runSingleRollout(
         const pu = units[ps];
         return pu.status === Status.Field && officers[pu.officer].hp / Math.max(1, maxHp(officers[pu.officer])) < 0.52;
       });
-      if (leaderLow || anyAllyLow) trippedWoundedAmbush = true;
+      let engagedMobile = false;
+      for (let es = PLAYER_SLOTS; es < UNIT_SLOTS; es++) {
+        const eu = units[es];
+        if (eu.status === Status.Field && !isSleepingEnemy(eu)) {
+          engagedMobile = true;
+          break;
+        }
+      }
+      if (leaderLow || anyAllyLow || engagedMobile) trippedWoundedAmbush = true;
     }
 
     // 4) Exit victory zone check (unitAt / unitInArea -> BATTLE_END):
@@ -809,17 +835,40 @@ function runSingleRollout(
     }
   };
 
-  const recordLeaderMinHp = () => {
-    if (!hasLeader) return;
-    const lu = units[snap.leader];
-    if (lu.status !== Status.Field) {
-      leaderDied = true;
-      leaderMinHpRatio = 0;
-      return;
+  const allyMinHp = new Map<number, number>();
+  for (const slot of snap.playerSlots) {
+    if (slot === snap.leader) continue;
+    const u = units[slot];
+    if (u.status === Status.Field) {
+      const o = officers[u.officer];
+      allyMinHp.set(slot, Math.max(0, o.hp / Math.max(1, maxHp(o))));
     }
-    const lo = officers[lu.officer];
-    const r = Math.max(0, lo.hp / Math.max(1, maxHp(lo)));
-    if (r < leaderMinHpRatio) leaderMinHpRatio = r;
+  }
+
+  const recordLeaderMinHp = () => {
+    if (hasLeader) {
+      const lu = units[snap.leader];
+      if (lu.status !== Status.Field) {
+        leaderDied = true;
+        leaderMinHpRatio = 0;
+      } else {
+        const lo = officers[lu.officer];
+        const r = Math.max(0, lo.hp / Math.max(1, maxHp(lo)));
+        if (r < leaderMinHpRatio) leaderMinHpRatio = r;
+      }
+    }
+    for (const slot of snap.playerSlots) {
+      if (slot === snap.leader) continue;
+      const au = units[slot];
+      const prev = allyMinHp.get(slot) ?? 1;
+      if (au.status !== Status.Field) {
+        allyMinHp.set(slot, 0);
+      } else {
+        const ao = officers[au.officer];
+        const r = Math.max(0, ao.hp / Math.max(1, maxHp(ao)));
+        if (r < prev) allyMinHp.set(slot, r);
+      }
+    }
   };
 
   const checkStatus = () => {
@@ -1025,6 +1074,7 @@ function runSingleRollout(
   }
 
   let endPlayerHp = 0;
+  let endPlayerMp = 0;
   let endPlayerCount = 0;
   let endEnemyHp = 0;
   let endEnemyCount = 0;
@@ -1043,11 +1093,13 @@ function runSingleRollout(
     if (u.status === Status.Field) {
       endPlayerCount++;
       endPlayerHp += o.hp;
+      endPlayerMp += u.mp;
       if (u.flags & UnitFlag.Confused) allyConfused++;
       if (slot !== snap.leader) {
-        const r = Math.max(0, o.hp / Math.max(1, maxHp(o)));
-        if (r < 0.4) woundedAllyPenalty += (0.4 - r) * 18_000;
-        if (r < 0.2) woundedAllyPenalty += (0.2 - r) * 35_000;
+        const endR = Math.max(0, o.hp / Math.max(1, maxHp(o)));
+        const minR = Math.min(endR, allyMinHp.get(slot) ?? endR);
+        if (minR < 0.42) woundedAllyPenalty += (0.42 - minR) * 22_000;
+        if (minR < 0.22) woundedAllyPenalty += (0.22 - minR) * 48_000;
       }
     }
     const startVal = snap.initExpTotal.get(slot) ?? 0;
@@ -1079,6 +1131,7 @@ function runSingleRollout(
   const enemyKills = Math.max(0, snap.initEnemyCount - endEnemyCount);
   const allyDmg = Math.max(0, snap.initPlayerHp - endPlayerHp);
   const allyHealNet = Math.max(0, endPlayerHp - snap.initPlayerHp);
+  const mpSpent = Math.max(0, snap.initPlayerMp - endPlayerMp);
   const enemyDmg = Math.max(0, snap.initEnemyHp - endEnemyHp);
   const bossDmg = Math.max(0, snap.initCmdHp - endCmdHp);
   const nonBossDmg = Math.max(0, enemyDmg - bossDmg);
@@ -1150,7 +1203,7 @@ function runSingleRollout(
     }
   }
 
-  // Positional, chokepoint/relative-terrain, aggro discipline, cohesion, forward progress & anti-stall score
+  // Positional, chokepoint/relative-terrain, class-terrain affinity, aggro discipline, cohesion & anti-stall score
   let posScore = 0;
   let progressScore = 0;
   let stallPenalty = 0;
@@ -1167,6 +1220,7 @@ function runSingleRollout(
       const t = state.terrain[idx];
       const def = Math.max(0, tmap.defAt(idx));
       const tAdv = tmap.terrainAdvantageAt(u.x, u.y, idx);
+      const clsAff = classTerrainBonus(u.cls, t);
       const haz = tmap.elemHazardAt(u.x, u.y, idx);
       const atk = tmap.attackersAt(u.x, u.y);
       const sleepAtk = tmap.sleepingAttackersAt(u.x, u.y);
@@ -1174,15 +1228,16 @@ function runSingleRollout(
       const cmdDist = endCmd ? dist(u, endCmd) : ed;
       const isLeader = u.slot === snap.leader;
       const isVip = u.slot === snap.vipSlot;
+      const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
       const wMul = isLeader ? 2.2 : isVip ? 2.0 : 1.0;
 
-      // Relative terrain + chokepoint narrowness advantage (high DEF overlooking plains/river, bridges, gates).
+      // Relative terrain + chokepoint narrowness + class terrain affinity (e.g. 동량 on mountains, casters in forest).
       // NEVER reward units for camping far away on forests/forts during inFinish or against distant static defenders!
       const nearFight = ed <= 6;
       const farStaticCamp = (endOnlyStatic || inFinish) && !safeFarmingWindow && !nearFight && ratio(u) >= 0.8;
       const finishFarCamp = inFinish && cmdDist > 2 && (!isLeader || ratio(u) >= 0.6);
       if (!farStaticCamp && !finishFarCamp) {
-        posScore += (nearFight ? tAdv * 28 : def * 24) * wMul;
+        posScore += ((nearFight ? tAdv * 28 : def * 24) + clsAff * (nearFight ? 28 : 16)) * wMul;
       }
       if (
         !finishFarCamp &&
@@ -1195,16 +1250,23 @@ function runSingleRollout(
       posScore -= haz * (finalCrunch ? 20 : 55) * wMul;
 
       // Gang-up / focus-fire prevention (beyond-horizon Turn 5 wipeout protection)
-      if (!finalCrunch && atk >= 2 && ratio(u) < 0.85) posScore -= atk * (inFinish ? 350 : 850) * wMul;
-      if (atk >= 3 && !inFinish) posScore -= (atk - 2) * 1_450 * wMul;
-      if ((isLeader || isVip) && atk >= 1 && ratio(u) < 0.7) posScore -= atk * 1800;
+      if (!finalCrunch && atk >= 2 && ratio(u) < 0.85) posScore -= atk * (inFinish ? 350 : 1_100) * wMul;
+      if (atk >= 3 && !inFinish) posScore -= (atk - 2) * 2_200 * wMul;
+      if ((isLeader || isVip) && atk >= 1 && ratio(u) < 0.72) posScore -= atk * 2_400;
+      if (isSupport && atk >= 1 && !finalCrunch) posScore -= atk * 1_600;
 
-      // Two-phase piecemeal aggro discipline: do NOT wake sleeping garrison while mobile vanguard is still alive!
-      if (endMixedAggro && !inFinish && sleepAtk > 0) {
-        posScore -= sleepAtk * 1_800 * wMul;
+      // Strict two-phase front separation: NEVER wake sleeping garrison (e.g. 원술군/기영)
+      // while mobile vanguard / reinforcements (e.g. 여포 원군) are still alive!
+      if (endMixedAggro && !inFinish) {
+        if (sleepAtk > 0) posScore -= sleepAtk * 7_500 * wMul;
+        if (endCmd && isSleepingEnemy(endCmd) && cmdDist <= 3) posScore -= 6_500;
+      }
+      // Before imminent turn-based reinforcements arrive, hold high ground instead of waking sleeping garrison!
+      if (snap.imminentReinforcement && !inFinish && sleepAtk > 0) {
+        posScore -= sleepAtk * 5_500 * wMul;
       }
 
-      // Squad cohesion & anti-overextension (prevents lone fast cavalry from diving out of support range)
+      // Squad cohesion & anti-overextension (prevents lone fast cavalry like 관우/장비 from diving into pincers)
       if (endBs.ours.length >= 2) {
         let nearestAlly = Infinity;
         for (const a of endBs.ours) {
@@ -1213,9 +1275,9 @@ function runSingleRollout(
           if (ad < nearestAlly) nearestAlly = ad;
         }
         if (atk >= 2 && nearestAlly >= 3 && !inFinish) {
-          posScore -= atk * (nearestAlly - 1) * 1_100 * wMul;
+          posScore -= atk * (nearestAlly - 1) * 1_400 * wMul;
         } else if (nearestAlly <= 2 && nearFight && def >= 10 && !inFinish) {
-          posScore += 320;
+          posScore += 360;
         }
       }
 
@@ -1279,7 +1341,7 @@ function runSingleRollout(
               }
             }
           }
-        } else if (endOnlyStatic || snap.staticDefenders) {
+        } else if ((endOnlyStatic || snap.staticDefenders) && !snap.imminentReinforcement) {
           progressScore = -(endSumNearDist * 200 + endSumCmdDist * 140 + endMinCmdDist * 400);
         } else if (urgentPush) {
           progressScore = -(endSumNearDist * 110 + endSumCmdDist * 110);
@@ -1289,6 +1351,7 @@ function runSingleRollout(
 
         if (
           !safeFarmingWindow &&
+          !snap.imminentReinforcement &&
           enemyDmg === 0 &&
           enemyKills === 0 &&
           distShrank < 1.0 &&
@@ -1308,15 +1371,16 @@ function runSingleRollout(
     score -= 1_000_000;
   } else {
     score += leaderMinHpRatio * 12_000;
-    if (leaderMinHpRatio < 0.7) score -= (0.7 - leaderMinHpRatio) * 18_000;
-    if (leaderMinHpRatio < 0.45) score -= (0.45 - leaderMinHpRatio) * 65_000;
-    if (leaderMinHpRatio < 0.25) score -= (0.25 - leaderMinHpRatio) * 160_000;
+    if (leaderMinHpRatio < 0.7) score -= (0.7 - leaderMinHpRatio) * 20_000;
+    if (leaderMinHpRatio < 0.45) score -= (0.45 - leaderMinHpRatio) * 90_000;
+    if (leaderMinHpRatio < 0.25) score -= (0.25 - leaderMinHpRatio) * 280_000;
+    if (leaderMinHpRatio < 0.15) score -= (0.15 - leaderMinHpRatio) * 480_000;
   }
 
   if (vipDied) score -= 800_000;
   if (timedOut) score -= 600_000;
   if (prematureExit && !inFinish) score -= 140_000;
-  if (trippedWoundedAmbush && !inFinish) score -= 40_000;
+  if (trippedWoundedAmbush && !inFinish) score -= 45_000;
 
   score -= mpOverflows * 250_000;
 
@@ -1343,7 +1407,8 @@ function runSingleRollout(
     } else if (inFinish || leaderMinHpRatio < 0.55) {
       score += 240_000;
     } else if (earlyBossSnipe) {
-      score += 60_000;
+      // Do NOT reward early boss sniping while many non-boss enemies remain to be cleared for team EXP!
+      score += 15_000;
     } else {
       score += 105_000;
     }
@@ -1351,7 +1416,8 @@ function runSingleRollout(
     score += 16_000;
   }
 
-  score -= allyDeaths * 65_000;
+  // Whole-team survival priority: never trade 관우/장비's life for 200 EXP or extra damage!
+  score -= allyDeaths * (finalCrunch ? 95_000 : 150_000);
   // In finish breakthrough (and especially final 4 turns), never let low-HP fear pull fighters 15 tiles away from the boss!
   score -= woundedAllyPenalty * (finalCrunch ? 0 : inFinish ? 0.25 : 1.0);
   score += enemyKills * (safeFarmingWindow ? 1_000 : inFinish ? (finalCrunch ? 1_500 : 3_000) : 7_500);
@@ -1367,6 +1433,8 @@ function runSingleRollout(
   score += allyHealNet * (finalCrunch ? 2.5 : 6.0);
   score -= allyConfused * 2_800;
   score += enemyConfused * 2_400;
+  // MP conservation: breaks ties cleanly in favor of 0-MP melee kills while never blocking high-value 소용돌이/heals!
+  score -= mpSpent * 35;
 
   const expWeight = strategy.farming && !inFinish ? 140 : finalCrunch ? 10 : 25;
   const lvWeight = strategy.farming && !inFinish ? 5_200 : finalCrunch ? 400 : 900;
@@ -1436,7 +1504,7 @@ function evaluateCandidate(
   let blended = 0.45 * avgScore + 0.55 * worstScore;
   if (leaderDeaths > 0) blended -= leaderDeaths * 400_000;
   if (timeouts > 0) blended -= timeouts * 200_000;
-  if (worstAllyDeaths > 0) blended -= worstAllyDeaths * 25_000;
+  if (worstAllyDeaths > 0) blended -= worstAllyDeaths * 45_000;
 
   return {
     score: Math.round(blended),
@@ -1519,7 +1587,14 @@ function safeOrders(s: BattleState, base: Order[]): Order[] {
 }
 
 /** Builds candidate single-unit tactics (emergency heal, threat confusion, farming +12/+8). */
-function unitTacticChoices(s: BattleState, u: BattleUnit, order: Order, strategy: Strategy): (TacticAction | null)[] {
+function unitTacticChoices(
+  s: BattleState,
+  u: BattleUnit,
+  order: Order,
+  strategy: Strategy,
+  terrain: Uint8Array | null = null,
+  items?: ItemLookup,
+): (TacticAction | null)[] {
   const out: (TacticAction | null)[] = [null];
   if (order.mode === MODE_MOVE_ONLY || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) return out;
   if (hasMpOverflowRisk(u)) return out;
@@ -1541,6 +1616,12 @@ function unitTacticChoices(s: BattleState, u: BattleUnit, order: Order, strategy
     );
 
   const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+  const fp = { ...DEFAULT_FARMING_PARAMS, ...(strategy.farmingParams ?? {}) };
+  const inActiveFight = s.enemies.length > fp.spareEnemies;
+  // If this fighter can guaranteed 1-hit physical-kill an enemy right now (0 MP, 0 counterattack, full kill EXP),
+  // prefer melee kill over low-value buff/debuff tactics!
+  const meleeKillHere = !isSupport ? findGuaranteedPhysicalKill(s, u, u.x, u.y, terrain, items) : null;
+
   const seen = new Set<string>();
   const push = (a: TacticAction | null) => {
     if (!a) return;
@@ -1574,11 +1655,11 @@ function unitTacticChoices(s: BattleState, u: BattleUnit, order: Order, strategy
     }
   }
 
-  // 2) Confusion on closest/most dangerous unconfused enemy
+  // 2) Confusion on closest/most dangerous unconfused enemy (skip confusing an enemy we can already 1-hit melee-kill!)
   const confs = avail.filter((t) => t >= 15 && t <= 17).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
   for (const t of confs) {
     const targets = inShape(TACTIC_POWER[t] | 0x80, false)
-      .filter((e) => (e.flags & UnitFlag.Confused) === 0)
+      .filter((e) => (e.flags & UnitFlag.Confused) === 0 && (!meleeKillHere || e.slot !== meleeKillHere.slot))
       .sort((a, b) => (b.cls === CLASS_SORCERER ? 1 : 0) - (a.cls === CLASS_SORCERER ? 1 : 0) || (leader ? dist(a, leader) - dist(b, leader) : 0));
     if (targets.length) {
       push({ slot: u.slot, tactic: t, target: targets[0].slot, exp: 8, text: `${u.name}: [선견 혼란] #${t} → ${targets[0].name} (+8 EXP)` });
@@ -1586,15 +1667,24 @@ function unitTacticChoices(s: BattleState, u: BattleUnit, order: Order, strategy
     }
   }
 
-  // 3) Guaranteed +8 EXP area heal / +12 support heal when farming
+  // 3) Guaranteed +8 EXP area heal / +12 support heal when farming:
+  //    During active combat, never let frontline melee heroes (관우/장비) skip their attack/kill to cast +8 EXP 격려!
+  const allowFrontlineMoraleFarm =
+    isSupport ||
+    !inActiveFight ||
+    (!meleeKillHere && (u.cls === CLASS_SORCERER || minEnemyDist(s, u) > 2));
   if (strategy.farming && needsExp(u)) {
     const areaHeals = avail.filter((t) => t >= 30 && t <= 35).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
-    if (areaHeals.length) {
+    if (areaHeals.length && allowFrontlineMoraleFarm) {
       push({ slot: u.slot, tactic: areaHeals[0], target: u.slot, exp: 8, text: `${u.name}: [선견 광역] #${areaHeals[0]} (+8 EXP)` });
     }
     const moraleHeals = avail.filter((t) => t >= 21 && t <= 23).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
     for (const t of moraleHeals) {
-      const needy = inShape(TACTIC_POWER[t] | 0x80, true).find((a) => canHeal(a, t));
+      const candidates = inShape(TACTIC_POWER[t] | 0x80, true).filter((a) => canHeal(a, t));
+      // Even in active combat, always allow curing a confused ally; otherwise require allowFrontlineMoraleFarm.
+      const needy = allowFrontlineMoraleFarm
+        ? candidates[0]
+        : candidates.find((a) => (a.flags & UnitFlag.Confused) !== 0);
       if (needy) {
         const exp = isSupport ? 12 : 8;
         push({ slot: u.slot, tactic: t, target: needy.slot, exp, text: `${u.name}: [선견 격려] #${t} → ${needy.name} (+${exp} EXP)` });
@@ -2067,24 +2157,31 @@ function unitOrderChoices(
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
   const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
   const finishFighterCrunch = inFinish && remaining <= 6 && u.slot !== s.leader && !isSupport;
+  const mixedAggro = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
+  const imminentReinforce = Boolean(hasImminentTurnAmbush(stageIntel, s.turn, 3));
+  const isolateSleeping = !inFinish && (mixedAggro || imminentReinforce);
 
   if (!finishFighterCrunch) {
     add({ slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 현위치 사수 대기` });
     add({ slot: u.slot, mode: MODE_WAIT, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 사정거리 진입 대기` });
   }
-  add({ slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 가까운 적 교전` });
+  if (!isSupport || inFinish) {
+    add({ slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 가까운 적 교전` });
+  }
 
   const commander = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
-  const isolatedVanguard = pickIsolatedVanguard(s, victorySlot, false);
-  const sortedByDanger = s.enemies
+  const mobilePool = s.enemies.filter((e) => !isSleepingEnemy(e));
+  const activePool = isolateSleeping && mobilePool.length > 0 ? mobilePool : s.enemies;
+  const isolatedVanguard = pickIsolatedVanguard(s, victorySlot, !inFinish);
+  const sortedByDanger = activePool
     .slice()
     .sort(
       (a, b) =>
         (b.cls === CLASS_SORCERER && b.mp >= 4 ? 1 : 0) - (a.cls === CLASS_SORCERER && a.mp >= 4 ? 1 : 0) ||
         dist(u, a) - dist(u, b),
     );
-  const weakest = s.enemies.reduce((a, e) => (ratio(e) + dist(u, e) * 0.08 < ratio(a) + dist(u, a) * 0.08 ? e : a));
-  const nonBossWeakest = s.enemies
+  const weakest = activePool.reduce((a, e) => (ratio(e) + dist(u, e) * 0.08 < ratio(a) + dist(u, a) * 0.08 ? e : a));
+  const nonBossWeakest = activePool
     .filter((e) => e.slot !== victorySlot)
     .sort((a, b) => ratio(a) + dist(u, a) * 0.08 - (ratio(b) + dist(u, b) * 0.08))[0];
   const bossBlocker = commander
@@ -2092,9 +2189,14 @@ function unitOrderChoices(
         .filter((e) => e.slot !== commander.slot && dist(e, commander) <= 2)
         .sort((a, b) => dist(u, a) - dist(u, b) || ratio(a) - ratio(b))[0]
     : undefined;
-  const focusList = inFinish
-    ? [commander, bossBlocker, weakest, sortedByDanger[0]]
-    : [isolatedVanguard, sortedByDanger[0], weakest, nonBossWeakest, commander];
+  const focusList =
+    isSupport && !inFinish
+      ? []
+      : inFinish
+        ? [commander, bossBlocker, weakest, sortedByDanger[0]]
+        : isolateSleeping
+          ? [isolatedVanguard, sortedByDanger[0], nonBossWeakest, weakest]
+          : [isolatedVanguard, sortedByDanger[0], weakest, nonBossWeakest, commander];
   for (const foe of focusList) {
     if (!foe) continue;
     add({
@@ -2113,14 +2215,180 @@ function unitOrderChoices(
       : () => false;
   const leader = s.bySlot.get(s.leader);
   const avoidAmbush =
-    stageIntel?.ambushes?.length && leader && ratio(leader) < 0.75
+    !inFinish && stageIntel?.ambushes?.length && ((leader && ratio(leader) < 0.75) || tmap.hasMobileEnemies)
       ? (x: number, y: number) => isInAmbushZone(stageIntel, u.officer, x, y)
       : () => false;
 
-  const mixedAggro = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
   const myReach = classReach(u.cls);
-  const closest = s.enemies.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
+  const closest = activePool.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
   const curDist = dist(u, closest);
+
+  // 1) Guaranteed 1-hit physical kill candidate (0 MP, zero counterattack, full kill EXP — prefer over wasting tactics!)
+  if (!isSupport && myReach > 0) {
+    let bestKill: { c: { x: number; y: number; idx: number }; foe: BattleUnit; score: number } | null = null;
+    for (const c of cells) {
+      if (avoidExitTrap(c.x, c.y) || avoidAmbush(c.x, c.y)) continue;
+      if (isolateSleeping && tmap.sleepingAttackersAt(c.x, c.y) > 0) continue;
+      const foe = findGuaranteedPhysicalKill(s, u, c.x, c.y, terrain);
+      if (!foe) continue;
+      if (isolateSleeping && isSleepingEnemy(foe)) continue;
+      const def = Math.max(0, tmap.defAt(c.idx));
+      const clsAff = classTerrainBonus(u.cls, terrain[c.idx]);
+      const atk = tmap.attackersAt(c.x, c.y);
+      const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
+      const sc =
+        (foe.slot === victorySlot ? 120 : 0) +
+        (foe.cls === CLASS_SORCERER ? 40 : 0) +
+        foe.level * 2 +
+        def * 0.8 +
+        clsAff * 0.6 -
+        atk * 14 -
+        haz * 1.2;
+      if (!bestKill || sc > bestKill.score) bestKill = { c, foe, score: sc };
+    }
+    if (bestKill) {
+      add({
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: bestKill.foe.slot,
+        tx: bestKill.c.x,
+        ty: bestKill.c.y,
+        text: `${u.name}: 근접 마무리 처치 (${bestKill.c.x},${bestKill.c.y}) → ${bestKill.foe.name}`,
+      });
+    }
+  }
+
+  // 2) Offensive tactic firing positions (element-agnostic: 화계/수계/낙석 for any caster)
+  //    Positions the caster on high-DEF/safe ground within tactic range of an enemy standing on matching terrain!
+  if (!isSupport && (u.flags & (UnitFlag.Confused | UnitFlag.Acted)) === 0) {
+    const availOff = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable).filter(
+      (t) => t <= 14,
+    );
+    if (availOff.length > 0) {
+      const gridField = { width: s.width, height: s.height } as Field;
+      const rain = WEATHER_TYPE[s.weather ?? 0] === RAIN;
+      let bestTac: { c: { x: number; y: number; idx: number }; foe: BattleUnit; elem: number; score: number } | null = null;
+      let secondTac: { c: { x: number; y: number; idx: number }; foe: BattleUnit; elem: number; score: number } | null = null;
+      for (const c of cells) {
+        if (avoidExitTrap(c.x, c.y) || avoidAmbush(c.x, c.y)) continue;
+        const sleepAtk = isolateSleeping ? tmap.sleepingAttackersAt(c.x, c.y) : 0;
+        if (sleepAtk > 0) continue;
+        // Skip recommending tactic firing from a cell where we already have a guaranteed 0-MP physical kill
+        const physKill = findGuaranteedPhysicalKill(s, u, c.x, c.y, terrain);
+        const def = Math.max(0, tmap.defAt(c.idx));
+        const clsAff = classTerrainBonus(u.cls, terrain[c.idx]);
+        const atk = tmap.attackersAt(c.x, c.y);
+        const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
+        let cellBestFoe: BattleUnit | null = null;
+        let cellBestElem = 0;
+        let cellBestVal = 0;
+        for (const t of availOff) {
+          const elem = Math.trunc(t / 5);
+          if (elem === 0 && rain) continue;
+          const pw = TACTIC_POWER[t];
+          const reachSet = new Set(rangeCells(gridField, c.x, c.y, pw | 0x80, false).map(([rx, ry]) => ry * s.width + rx));
+          for (const foe of activePool) {
+            if (physKill && foe.slot === physKill.slot) continue;
+            const fIdx = foe.y * s.width + foe.x;
+            if (!reachSet.has(fIdx)) continue;
+            const fTerr = terrain[fIdx];
+            if (!tacticTerrainOk(elem, fTerr)) continue;
+            let est = (pw * 4 + elem + 2) * 100 + u.intel * 2 - foe.intel;
+            if (resistsTactics(foe.cls)) est = Math.trunc(est / 2);
+            if ((elem === 0 && fTerr === TERRAIN_FOREST) || (elem === 1 && rain)) est = Math.trunc(est * 1.25);
+            const effDmg = Math.min(Math.max(40, est), foe.troops);
+            // Element-agnostic tactical value: damage + kill bonus + ranged no-counter bonus + DEF-bypass bonus - MP cost
+            const rangedNoCounter = dist(c, foe) > myReach ? 16 : 0;
+            const defBypass = tmap.defAt(fIdx) >= 20 ? 12 : 0;
+            const tacKill = effDmg >= foe.troops ? 26 : 0;
+            const val =
+              effDmg * 0.22 +
+              rangedNoCounter +
+              defBypass +
+              tacKill +
+              (foe.slot === victorySlot && inFinish ? 60 : 0) -
+              TACTIC_MP[t] * 0.8;
+            if (val > cellBestVal) {
+              cellBestVal = val;
+              cellBestFoe = foe;
+              cellBestElem = elem;
+            }
+          }
+        }
+        if (!cellBestFoe) continue;
+        const sc = cellBestVal + def * 1.1 + clsAff * 0.8 - atk * 14 - haz * 1.5;
+        if (!bestTac || sc > bestTac.score) {
+          secondTac = bestTac;
+          bestTac = { c, foe: cellBestFoe, elem: cellBestElem, score: sc };
+        } else if (!secondTac || sc > secondTac.score) {
+          secondTac = { c, foe: cellBestFoe, elem: cellBestElem, score: sc };
+        }
+      }
+      for (const pick of [bestTac, secondTac]) {
+        if (!pick) continue;
+        const elemTag = pick.elem === 1 ? '수계' : pick.elem === 0 ? '화계' : '낙석';
+        add({
+          slot: u.slot,
+          mode: MODE_MOVE,
+          target: pick.foe.slot,
+          tx: pick.c.x,
+          ty: pick.c.y,
+          text: `${u.name}: ${elemTag} 책략 사격 (${pick.c.x},${pick.c.y}) → ${pick.foe.name}`,
+        });
+      }
+    }
+  }
+
+  // 3) Class-exclusive terrain stronghold positioning:
+  //    - MoveType 3 (산적·무도가·맹수계): claim +30% mountain ridge (impassable to all other move types)
+  //    - MoveType 0 (보병·궁병·책사계) vs enemy cavalry (MoveType 1): claim +20% forest (impassable to cavalry)
+  const myMt = CLASS_MOVE_TYPE[u.cls] ?? 0;
+  if (!inFinish && myMt === 3) {
+    const mtnCells = cells
+      .filter((c) => terrain[c.idx] === 2 && !avoidExitTrap(c.x, c.y) && !avoidAmbush(c.x, c.y))
+      .map((c) => {
+        const dFront = dist(c, closest);
+        const sleepPen = isolateSleeping ? tmap.sleepingAttackersAt(c.x, c.y) * 65 : 0;
+        const atk = tmap.attackersAt(c.x, c.y);
+        const canHit = myReach > 0 && minEnemyDist(s, c) <= myReach;
+        const sc = (canHit ? 42 : 0) + (curDist - dFront) * 6 + 38 - atk * 6 - sleepPen;
+        return { c, sc };
+      })
+      .sort((a, b) => b.sc - a.sc);
+    if (mtnCells[0]) {
+      add({
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: NONE,
+        tx: mtnCells[0].c.x,
+        ty: mtnCells[0].c.y,
+        text: `${u.name}: 산지 거점 교전 (${mtnCells[0].c.x},${mtnCells[0].c.y}, 방어+30%)`,
+      });
+    }
+  } else if (!inFinish && myMt === 0 && !isSupport && activePool.some((e) => (CLASS_MOVE_TYPE[e.cls] ?? 0) === 1)) {
+    const forestCells = cells
+      .filter((c) => terrain[c.idx] === TERRAIN_FOREST && !avoidExitTrap(c.x, c.y) && !avoidAmbush(c.x, c.y))
+      .map((c) => {
+        const dFront = dist(c, closest);
+        const sleepPen = isolateSleeping ? tmap.sleepingAttackersAt(c.x, c.y) * 65 : 0;
+        const atk = tmap.attackersAt(c.x, c.y);
+        const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
+        const canHit = myReach > 0 && minEnemyDist(s, c) <= myReach;
+        const sc = (canHit ? 34 : 0) + (curDist - dFront) * 5 + 24 - atk * 8 - haz * 1.4 - sleepPen;
+        return { c, sc };
+      })
+      .sort((a, b) => b.sc - a.sc);
+    if (forestCells[0]) {
+      add({
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: NONE,
+        tx: forestCells[0].c.x,
+        ty: forestCells[0].c.y,
+        text: `${u.name}: 숲 거점 교전 (${forestCells[0].c.x},${forestCells[0].c.y}, 방어+20%)`,
+      });
+    }
+  }
 
   // During inFinish, always offer top boss-closing attack positions so fighters surround and strike the boss directly!
   if (inFinish && commander && (!isSupport || ratio(u) >= 0.6)) {
@@ -2131,9 +2399,10 @@ function unitOrderChoices(
         const dCmd = dist(c, commander);
         const canHitBoss = myReach > 0 && dCmd <= myReach;
         const def = Math.max(0, tmap.defAt(c.idx));
+        const clsAff = classTerrainBonus(u.cls, terrain[c.idx]);
         const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
         const atk = tmap.attackersAt(c.x, c.y);
-        const score = (canHitBoss ? 48 : 0) + (curCmdDist - dCmd) * 14 + def * 0.6 - haz * 0.8 - atk * 4;
+        const score = (canHitBoss ? 48 : 0) + (curCmdDist - dCmd) * 14 + def * 0.6 + clsAff * 0.4 - haz * 0.8 - atk * 4;
         return { c, score, def };
       })
       .sort((a, b) => b.score - a.score);
@@ -2149,30 +2418,33 @@ function unitOrderChoices(
     }
   }
 
-  const attackScored = cells
-    .filter((c) => (c.x !== u.x || c.y !== u.y) && !avoidExitTrap(c.x, c.y) && !avoidAmbush(c.x, c.y))
-    .map((c) => {
-      const def = Math.max(0, tmap.defAt(c.idx));
-      const tAdv = tmap.terrainAdvantageAt(c.x, c.y, c.idx);
-      const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
-      const atk = tmap.attackersAt(c.x, c.y);
-      const sleepPen = mixedAggro && !inFinish ? tmap.sleepingAttackersAt(c.x, c.y) * 26 : 0;
-      const ed = minEnemyDist(s, c);
-      const canHit = myReach > 0 && ed <= myReach;
-      const score = tAdv * 1.15 + (canHit ? 14 : 0) + (curDist - dist(c, closest)) * 3.0 - haz * 1.3 - atk * 8 - sleepPen;
-      return { c, score, def, haz, atk };
-    })
-    .sort((a, b) => b.score - a.score);
+  if (!isSupport || inFinish) {
+    const attackScored = cells
+      .filter((c) => (c.x !== u.x || c.y !== u.y) && !avoidExitTrap(c.x, c.y) && !avoidAmbush(c.x, c.y))
+      .map((c) => {
+        const def = Math.max(0, tmap.defAt(c.idx));
+        const tAdv = tmap.terrainAdvantageAt(c.x, c.y, c.idx);
+        const clsAff = classTerrainBonus(u.cls, terrain[c.idx]);
+        const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
+        const atk = tmap.attackersAt(c.x, c.y);
+        const sleepPen = isolateSleeping ? tmap.sleepingAttackersAt(c.x, c.y) * 65 : 0;
+        const ed = minEnemyDist(s, c);
+        const canHit = myReach > 0 && ed <= myReach;
+        const score = tAdv * 1.15 + clsAff * 0.9 + (canHit ? 14 : 0) + (curDist - dist(c, closest)) * 3.0 - haz * 1.3 - atk * 9 - sleepPen;
+        return { c, score, def, haz, atk };
+      })
+      .sort((a, b) => b.score - a.score);
 
-  for (const pick of attackScored.slice(0, finishFighterCrunch ? 1 : 2)) {
-    add({
-      slot: u.slot,
-      mode: MODE_MOVE,
-      target: NONE,
-      tx: pick.c.x,
-      ty: pick.c.y,
-      text: `${u.name}: 선견 지형 교전 (${pick.c.x},${pick.c.y}, 방어+${pick.def}%)`,
-    });
+    for (const pick of attackScored.slice(0, finishFighterCrunch ? 1 : 2)) {
+      add({
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: NONE,
+        tx: pick.c.x,
+        ty: pick.c.y,
+        text: `${u.name}: 선견 지형 교전 (${pick.c.x},${pick.c.y}, 방어+${pick.def}%)`,
+      });
+    }
   }
 
   if (!finishFighterCrunch) {
@@ -2181,17 +2453,19 @@ function unitOrderChoices(
       .map((c) => {
         const def = Math.max(0, tmap.defAt(c.idx));
         const tAdv = tmap.terrainAdvantageAt(c.x, c.y, c.idx);
+        const clsAff = classTerrainBonus(u.cls, terrain[c.idx]);
         const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
         const atk = tmap.attackersAt(c.x, c.y);
-        const sleepPen = mixedAggro ? tmap.sleepingAttackersAt(c.x, c.y) * 32 : 0;
+        const sleepPen = isolateSleeping ? tmap.sleepingAttackersAt(c.x, c.y) * 70 : 0;
         const ed = minEnemyDist(s, c);
         const isLeader = u.slot === s.leader;
         const score =
-          (atk === 0 ? 28 : -atk * 18) +
+          (atk === 0 ? 32 : -atk * 22) +
           (haz === 0 ? 18 : -haz * 1.6) +
-          tAdv * 1.05 -
+          tAdv * 1.05 +
+          clsAff * 0.7 -
           sleepPen +
-          (isLeader ? Math.min(ed, 6) * 5 : (curDist - dist(c, closest)) * 2.0);
+          (isLeader || isSupport ? Math.min(ed, 6) * 5 : (curDist - dist(c, closest)) * 2.0);
         return { c, score, def, atk, haz };
       })
       .sort((a, b) => b.score - a.score);
@@ -2209,8 +2483,8 @@ function unitOrderChoices(
     }
   }
 
-  // Controlled single-enemy bait/pull cell (attackersAt === 1 on high-DEF/chokepoint ground) for tanky frontline units
-  if (!inFinish && tmap.hasSleepingEnemies && u.slot !== s.leader && !isSupport && ratio(u) >= 0.72) {
+  // Controlled single-enemy bait/pull cell ONLY when no mobile enemies are active & no imminent reinforcements!
+  if (!inFinish && !isolateSleeping && tmap.hasSleepingEnemies && u.slot !== s.leader && !isSupport && ratio(u) >= 0.72) {
     const baitCell = cells
       .filter(
         (c) =>
@@ -2341,28 +2615,44 @@ function buildMacroPlans(
   }
 
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+  const mixedAggroEarly = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
+  const imminentReinforceEarly = Boolean(hasImminentTurnAmbush(stageIntel, s.turn, 3));
+  const isolateSleepingEarly = !inFinish && (mixedAggroEarly || imminentReinforceEarly);
+  const mobileNonBossCount = s.enemies.filter((e) => !isSleepingEnemy(e) && e.slot !== victorySlot).length;
 
-  // 6) Focus most dangerous enemy caster/archer (skip during late finish crunch so we focus the boss)
+  // 6) Focus most dangerous enemy caster/archer (skip during late finish crunch; prefer mobile threats when isolating!)
+  const dangerousPool = isolateSleepingEarly
+    ? s.enemies.filter((e) => !isSleepingEnemy(e))
+    : s.enemies;
   const dangerous =
     inFinish && remaining <= 8
       ? undefined
-      : s.enemies
+      : dangerousPool
           .filter((e) => e.cls === CLASS_SORCERER || e.cls === 3 || e.cls === 4 || e.cls === 5)
           .sort((a, b) => (b.cls === CLASS_SORCERER ? 1 : 0) - (a.cls === CLASS_SORCERER ? 1 : 0) || b.mp - a.mp)[0];
   if (dangerous) {
     const focusCaster: Order[] = s.ours.map((u) => {
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) {
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+      }
       if (u.slot === s.leader && ratio(u) < 0.7) return baseOrders.find((o) => o.slot === u.slot)!;
       return { slot: u.slot, mode: MODE_MOVE, target: dangerous.slot, tx: dangerous.x, ty: dangerous.y, text: `${u.name}: 위험 적 ${dangerous.name} 점사` };
     });
     push(`위험 적(${dangerous.name}) 점사`, focusCaster);
   }
 
-  // 7) Focus stage boss / enemy commander (decisive kill / finish check)
+  // 7) Focus stage boss / enemy commander (ONLY during inFinish or when no active vanguard/reinforcement front remains!)
   const cmd = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
-  if (cmd) {
+  const allowBossRushMacro =
+    Boolean(cmd) &&
+    (inFinish || (!isolateSleepingEarly && !(strategy.farming && mobileNonBossCount >= 2)));
+  if (cmd && allowBossRushMacro) {
     const focusCmd: Order[] = s.ours.map((u) => {
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (!inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY)) {
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+      }
       if (u.slot === s.leader && ratio(u) < (inFinish ? 0.55 : 0.65)) return baseOrders.find((o) => o.slot === u.slot)!;
       return { slot: u.slot, mode: MODE_MOVE, target: cmd.slot, tx: cmd.x, ty: cmd.y, text: `${u.name}: 적 대장 ${cmd.name} 집중` };
     });
@@ -2371,6 +2661,9 @@ function buildMacroPlans(
     if (staticDefenders || inFinish) {
       const breachOrders: Order[] = s.ours.map((u) => {
         if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        if (!inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY)) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+        }
         if (u.slot === s.leader && ratio(u) < 0.55) return baseOrders.find((o) => o.slot === u.slot)!;
         const blockers = s.enemies.filter((e) => e.slot !== cmd.slot && dist(u, e) <= 4);
         if (!inFinish && blockers.length) {
@@ -2390,27 +2683,34 @@ function buildMacroPlans(
     }
   }
 
-  // 8) All attack nearest
-  const attackAll: Order[] = s.ours.map((u) =>
-    hasMpOverflowRisk(u)
-      ? baseOrders.find((o) => o.slot === u.slot)!
-      : { slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 가까운 적 교전` },
-  );
+  // 8) All attack nearest (keep frail support units out of melee suicide outside inFinish)
+  const attackAll: Order[] = s.ours.map((u) => {
+    if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+    if (!inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY)) {
+      return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+    }
+    return { slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 가까운 적 교전` };
+  });
   push('전원 근접 교전', attackAll);
 
-  // 9) High-DEF cover advance (skip during late finish crunch so units don't camp on forests)
+  // 9) High-DEF & class-affinity cover advance (skip during late finish crunch so units don't camp on forests)
   if (!inFinish || remaining > 8) {
     const claimed = new Set<number>();
+    const coverPool = isolateSleepingEarly && s.enemies.some((e) => !isSleepingEnemy(e))
+      ? s.enemies.filter((e) => !isSleepingEnemy(e))
+      : s.enemies;
     const coverOrders: Order[] = s.ours.map((u) => {
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
       const cells = reachableCells(u, s, terrain, occupied, claimed);
-      const closest = s.enemies.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
+      const closest = coverPool.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
       const best = cells.reduce((a, c) => {
         const sc = (x: { x: number; y: number; idx: number }) =>
           Math.max(0, tmap.defAt(x.idx)) * 1.2 +
+          classTerrainBonus(u.cls, terrain[x.idx]) * 0.9 +
           (RECOVERY.has(terrain[x.idx]) ? 20 : 0) -
           tmap.elemHazardAt(x.x, x.y, x.idx) * 1.4 -
-          tmap.attackersAt(x.x, x.y) * 8 +
+          tmap.attackersAt(x.x, x.y) * 8 -
+          (isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 60 : 0) +
           (dist(u, closest) - dist(x, closest)) * (staticDefenders || inFinish ? 6 : 3);
         return sc(c) > sc(a) ? c : a;
       });
@@ -2684,8 +2984,9 @@ function buildMacroPlans(
 
   const mixedAggro = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
 
-  // 16) Fortify Terrain & Chokepoint Defensive Line (move onto nearby high-DEF/fortress/bridge tiles & hold cohesive wall!)
-  if (!inFinish && (tmap.hasMobileEnemies || s.enemies.length > s.ours.length)) {
+  // 16) Fortify Terrain & Chokepoint Defensive Line (동량 claims mountains, casters claim forest & cast 소용돌이,
+  //     and squad holds consolidated high-ground before imminent turn reinforcements or against mobile vanguard!)
+  if (!inFinish && (tmap.hasMobileEnemies || imminentReinforceEarly || s.enemies.length > s.ours.length)) {
     const fortClaimed = new Set<number>();
     const squadCenter = {
       x: s.ours.reduce((a, u) => a + u.x, 0) / Math.max(1, s.ours.length),
@@ -2694,18 +2995,23 @@ function buildMacroPlans(
     const fortOrders: Order[] = s.ours.map((u) => {
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
       const isRear = u.slot === s.leader || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || u.cls === CLASS_SORCERER;
+      const hasOffTactic =
+        u.cls !== CLASS_BAND &&
+        u.cls !== CLASS_SUPPLY &&
+        castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable).some((t) => t <= 14);
       const uCells = reachableCells(u, s, terrain, occupied, fortClaimed);
       const best = uCells.reduce((a, c) => {
         const sc = (x: { x: number; y: number; idx: number }) => {
           const tAdv = tmap.terrainAdvantageAt(x.x, x.y, x.idx);
+          const clsAff = classTerrainBonus(u.cls, terrain[x.idx]);
           const haz = tmap.elemHazardAt(x.x, x.y, x.idx);
           const atk = tmap.attackersAt(x.x, x.y);
-          const sleepPen = mixedAggro ? tmap.sleepingAttackersAt(x.x, x.y) * 45 : 0;
+          const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 75 : 0;
           const cohesion = -dist(x, squadCenter) * 4.5;
           if (isRear) {
-            return (atk === 0 ? 36 : -atk * 24) + tAdv * 1.1 - haz * 2.0 - sleepPen + cohesion;
+            return (atk === 0 ? 36 : -atk * 24) + tAdv * 1.1 + clsAff * 0.9 - haz * 2.0 - sleepPen + cohesion;
           }
-          return tAdv * 1.45 - haz * 1.5 - (atk >= 3 ? atk * 18 : atk * 5) - sleepPen + cohesion;
+          return tAdv * 1.45 + clsAff * 1.1 - haz * 1.5 - (atk >= 3 ? atk * 18 : atk * 5) - sleepPen + cohesion;
         };
         return sc(c) > sc(a) ? c : a;
       });
@@ -2720,9 +3026,10 @@ function buildMacroPlans(
           text: `${u.name}: 길목·고방어 지형 방어선 사수`,
         };
       }
+      // Let offensive-tactic casters (관순/간옹) move onto cover with MODE_MOVE so they still cast 소용돌이!
       return {
         slot: u.slot,
-        mode: MODE_MOVE_ONLY,
+        mode: hasOffTactic && u.slot !== s.leader ? MODE_MOVE : MODE_MOVE_ONLY,
         target: NONE,
         tx: best.x,
         ty: best.y,
@@ -3041,7 +3348,7 @@ export function planTurn(
         }
 
         // Standing direct tactic action choices
-        const tacChoices = unitTacticChoices(s, u, curPlan.orders[idx], st);
+        const tacChoices = unitTacticChoices(s, u, curPlan.orders[idx], st, snap.terrain, snap.items);
         if (tacChoices.length > 1) {
           for (const tac of tacChoices) {
             if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
@@ -3112,7 +3419,7 @@ export function planTurn(
     for (const o of orderChoices.slice(1, maxMoves)) {
       moves.push({ order: o, tactic: o.mode === MODE_MOVE_ONLY ? null : curTac, item: curItem, preMove: null });
     }
-    const tacChoices = unitTacticChoices(s, u, curOrder, st);
+    const tacChoices = unitTacticChoices(s, u, curOrder, st, snap.terrain, snap.items);
     for (const t of tacChoices.slice(1, 3)) {
       if (t) moves.push({ order: curOrder, tactic: t, item: null, preMove: null });
     }
