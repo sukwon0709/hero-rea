@@ -661,21 +661,23 @@ function getFarmingParams(st: Strategy): Required<FarmingParams> {
   return { ...DEFAULT_FARMING_PARAMS, ...(st.farmingParams ?? {}) };
 }
 
-export function estimateFinishTurns(s: BattleState, baseFinishTurns: number): number {
+export function estimateFinishTurns(s: BattleState, baseFinishTurns: number, terrain: Uint8Array | null = null): number {
   const cmd = s.enemies.find((e) => e.slot === ENEMY_COMMANDER) ?? s.enemies[0];
   if (!cmd || !s.ours.length) return baseFinishTurns;
   const dists = s.ours.map((u) => dist(u, cmd));
   const minDistToCmd = Math.min(...dists);
   const avgDistToCmd = dists.reduce((a, b) => a + b, 0) / dists.length;
-  // Account for terrain-slowed squad march (~2.3 tiles/turn avg) plus ~3 turns to breach guards and kill the boss.
-  const travelNeeded = Math.max(Math.ceil(avgDistToCmd / 2.3) + 3, Math.ceil(minDistToCmd / 2.6) + 2);
-  const cap = s.turnLimit > 0 ? Math.max(baseFinishTurns, Math.floor(s.turnLimit * 0.6)) : baseFinishTurns;
-  return Math.max(baseFinishTurns, Math.min(16, cap, travelNeeded));
+  // Account for terrain-slowed squad march (~2.3 tiles/turn avg), boss regen on fortress/recovery tiles, and guard breach.
+  const cmdOnRecovery = terrain ? RECOVERY.has(terrain[cmd.y * s.width + cmd.x]) : false;
+  const regenExtra = cmdOnRecovery ? 2 : 0;
+  const travelNeeded = Math.max(Math.ceil(avgDistToCmd / 2.3) + 3, Math.ceil(minDistToCmd / 2.6) + 2) + regenExtra;
+  const cap = s.turnLimit > 0 ? Math.max(baseFinishTurns, Math.floor(s.turnLimit * 0.65)) : baseFinishTurns;
+  return Math.max(baseFinishTurns, Math.min(18, cap, travelNeeded));
 }
 
-function inFinishPhase(s: BattleState, params: Required<FarmingParams>): boolean {
+function inFinishPhase(s: BattleState, params: Required<FarmingParams>, terrain: Uint8Array | null = null): boolean {
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
-  return remaining <= estimateFinishTurns(s, params.finishTurns) || !s.ours.some(needsExp);
+  return remaining <= estimateFinishTurns(s, params.finishTurns, terrain) || !s.ours.some(needsExp);
 }
 
 export function minEnemyDist(s: BattleState, cell: { x: number; y: number }): number {
@@ -731,18 +733,25 @@ export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalM
     const move = e.mode === MODE_HOLD ? 0 : (CLASS_MOVE[e.cls] ?? 4);
     const atkReach = classReach(e.cls);
     const elems: number[] = [];
+    let hasDebuff = false;
+    let tacRange = 0;
     if (e.mp >= 4 && (e.flags & UnitFlag.Confused) === 0) {
       const avail = castableTactics({ cls: e.cls, level: e.level } as Parameters<typeof castableTactics>[0], e.mp, s.learnTable);
       if (!rain && avail.some((t) => t >= 0 && t <= 4)) elems.push(0); // Fire (fails in rain)
       if (avail.some((t) => t >= 5 && t <= 9)) elems.push(1); // Water / 탁류 (+25% in rain)
       if (avail.some((t) => t >= 10 && t <= 14)) elems.push(2); // Rock
+      if (avail.some((t) => t >= 15 && t <= 20)) hasDebuff = true; // Confusion / morale drop
+      if (elems.length || hasDebuff) {
+        tacRange = e.cls === CLASS_SORCERER || avail.some((t) => t <= 20 && t % 5 >= 1) ? 3 : 2;
+      }
       // Fallback: if learnTable wasn't populated for an enemy sorcerer with MP, still respect fire/water risk.
-      if (!elems.length && e.cls === CLASS_SORCERER && s.learnTable.every((v) => v === 0xff)) {
+      if (!elems.length && !hasDebuff && e.cls === CLASS_SORCERER && s.learnTable.every((v) => v === 0xff)) {
         if (!rain) elems.push(0);
         elems.push(1);
+        tacRange = 3;
       }
     }
-    return { unit: e, move, atkReach, tacReach: elems.length ? move + 2 : 0, elems, sleeping };
+    return { unit: e, move, atkReach, tacReach: tacRange > 0 ? move + tacRange : 0, elems, sleeping };
   });
 
   const hasMobileEnemies = threats.some((th) => !th.sleeping);
@@ -788,10 +797,10 @@ export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalM
       if (filter === 'active' && th.sleeping) continue;
       if (filter === 'sleeping' && !th.sleeping) continue;
       if ((th.unit.flags & UnitFlag.Confused) !== 0) continue;
-      const reach = Math.max(th.atkReach, th.elems.length ? 2 : 0);
-      if (reach <= 0) continue;
+      const maxReach = Math.max(th.atkReach > 0 ? th.move + th.atkReach : 0, th.tacReach);
+      if (maxReach <= 0) continue;
       const d = Math.abs(th.unit.x - x) + Math.abs(th.unit.y - y);
-      if (d <= th.move + reach) n++;
+      if (d <= maxReach) n++;
     }
     return n;
   };
@@ -816,7 +825,7 @@ export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalM
       }
       haz += worst;
     }
-    return Math.min(haz, 60);
+    return Math.min(haz, 140);
   };
 
   const openNeighborsAt = (x: number, y: number) => openMap[y * s.width + x] ?? 4;
@@ -997,7 +1006,14 @@ function tacticalAdvanceOrder(
   // Already in attack range: stay on a tactic-immune recovery tile (village/fortress/barracks); otherwise attack normally!
   if (myReach > 0 && curEnemyDist <= myReach) {
     if (RECOVERY.has(terrain[curIdx]) && curHaz === 0) {
-      return { slot: u.slot, mode: MODE_WAIT, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 면역 회복 지형(방어+${curDef}%) 사수` };
+      return {
+        slot: u.slot,
+        mode: u.slot === s.leader ? MODE_HOLD : MODE_WAIT,
+        target: NONE,
+        tx: u.x,
+        ty: u.y,
+        text: `${u.name}: 면역 회복 지형(방어+${curDef}%) 사수`,
+      };
     }
     return null;
   }
@@ -1203,7 +1219,7 @@ function decideFarming(
   };
 
   // Finish phase: converge on the enemy commander so the highest-level non-overflow officer can take the +48 kill bonus.
-  if (inFinishPhase(s, params)) {
+  if (inFinishPhase(s, params, terrain)) {
     const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
     const target = commander ?? s.enemies[0];
     const finishers = fighters
@@ -1231,9 +1247,21 @@ function decideFarming(
 
   const tmap = terrain && params.terrainSense !== 'off' ? buildTacticalMap(s, terrain) : null;
 
-  // Only <= spareEnemies enemies left: spare them, form a battery around the 군악대 (class 12), and avoid accidental clears.
-  if (s.enemies.length <= params.spareEnemies) {
-    const band = [...s.bySlot.values()].find((u) => u.slot < PLAYER_SLOTS && u.cls === CLASS_BAND);
+  // Only <= spareEnemies enemies left: spare them ONLY if we actually have active tactic-farming potential
+  // (a live 군악대 MP battery, or at least one non-overflow ally with MP for support/area farming tactics).
+  // Otherwise, don't sit idle for 10+ dead turns while a fortress boss chips us down!
+  const band = [...s.bySlot.values()].find((u) => u.slot < PLAYER_SLOTS && u.cls === CLASS_BAND);
+  const hasActiveFarmPotential =
+    Boolean(band) ||
+    s.ours.some(
+      (u) =>
+        needsExp(u) &&
+        (u.flags & (UnitFlag.Confused | UnitFlag.Acted)) === 0 &&
+        castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable).some(
+          (t) => t >= 21 && t <= 35,
+        ),
+    );
+  if (s.enemies.length <= params.spareEnemies && hasActiveFarmPotential) {
     const adjSlots: { x: number; y: number }[] = [];
     if (band) {
       for (const [dx, dy] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) {
@@ -1345,7 +1373,7 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
   const occupied = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
   const claimed = new Set<number>();
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
-  const finishNow = st.farming ? inFinishPhase(s, getFarmingParams(st)) : remaining <= 6;
+  const finishNow = st.farming ? inFinishPhase(s, getFarmingParams(st), terrain) : remaining <= 6;
 
   const fighters: BattleUnit[] = [];
   for (const u of s.ours) {
@@ -1362,14 +1390,19 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
     let best = -1;
     let bestD = Infinity;
     const maxRetreatDist = u.slot === s.leader ? Infinity : finishNow ? 6 : 11;
+    const curEnemyDist = minEnemyDist(s, u);
     if (terrain) {
       for (let i = 0; i < terrain.length; i++) {
         if (!RECOVERY.has(terrain[i]) || occupied.has(i) || claimed.has(i)) continue;
         const cell = { x: i % s.width, y: Math.floor(i / s.width) };
         const rawDist = dist(u, cell);
         if (rawDist > maxRetreatDist) continue;
+        const cellEnemyDist = Math.min(...s.enemies.map((e) => dist(e, cell)));
+        // Never retreat into an enemy-held fortress or march past enemies to reach a recovery tile behind enemy lines!
+        if (cellEnemyDist <= 2) continue;
+        if (rawDist > 4 && cellEnemyDist < curEnemyDist) continue;
         // Avoid cells next to the enemy: each cell closer than 4 to an enemy counts as 3 more; prefer high-DEF fortress.
-        const threat = Math.max(0, 4 - Math.min(...s.enemies.map((e) => dist(e, cell))));
+        const threat = Math.max(0, 4 - cellEnemyDist);
         const defBonus = terrainDefence(terrain[i]) * 0.08;
         const d = rawDist + 3 * threat - defBonus;
         if (d < bestD) [best, bestD] = [i, d];
@@ -1446,7 +1479,12 @@ export function decide(s: BattleState, terrain: Uint8Array | null, base: Strateg
  *  3. Confusion (15..17) / morale drop (18..20) on any surviving enemy -> +8 EXP
  *  4. Single heal/boost (t 21..29) for other classes on a needy ally -> +8 EXP
  */
-export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY, orders: Order[] = []): TacticAction[] {
+export function decideActions(
+  s: BattleState,
+  base: Strategy = DEFAULT_STRATEGY,
+  orders: Order[] = [],
+  vipSlot: number = NONE,
+): TacticAction[] {
   const st = resolveStrategy(s, base).strategy;
   const params = getFarmingParams(st);
   if (!st.farming || !s.enemies.length) return [];
@@ -1472,56 +1510,111 @@ export function decideActions(s: BattleState, base: Strategy = DEFAULT_STRATEGY,
     );
 
   // Emergency protection pass (runs in ALL phases, even before allowEarlyFarm):
-  // Only use support/casters (or critically hurt leader himself) and ACTUAL HP heals (24..29, NOT morale-only 21..23!).
+  // Protects both leader and any separate defeat-condition VIP (vipSlot), plus cures confusion using actual morale/cure tactics (healKind & 2).
+  const protectedUnits: BattleUnit[] = [];
   const leader = s.bySlot.get(s.leader);
-  const needLeaderHp = leader && ratio(leader) < 0.65;
-  const leaderConfused = leader && (leader.flags & UnitFlag.Confused) !== 0;
-  if (leader && (needLeaderHp || leaderConfused)) {
+  if (leader) protectedUnits.push(leader);
+  if (vipSlot !== NONE && vipSlot !== s.leader) {
+    const vip = s.bySlot.get(vipSlot);
+    if (vip) protectedUnits.push(vip);
+  }
+
+  for (const pUnit of protectedUnits) {
+    const needHp = ratio(pUnit) < 0.65;
+    const isConfused = (pUnit.flags & UnitFlag.Confused) !== 0;
+    if (!needHp && !isConfused) continue;
+    const isLeader = pUnit.slot === s.leader;
+    const tag = isLeader ? '유비' : 'VIP';
     for (const u of s.ours) {
       if (actions.length >= MAX_ACTIONS) break;
-      if (!needsExp(u) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
+      if (usedCasters.has(u.slot) || !needsExp(u) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
       const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
       const isCaster = isSupport || u.cls === 15;
-      if (!isCaster && u.slot !== leader.slot) continue;
-      if (u.slot === leader.slot && ratio(leader) >= 0.5) continue;
       const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
       if (!avail.length) continue;
+
+      if (isConfused) {
+        // Any ally who can cure confusion on leader/VIP should do so immediately!
+        const singleCures = avail
+          .filter((t) => t >= 21 && t <= 29 && (healKind(t) & 2) !== 0)
+          .sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+        for (const t of singleCures) {
+          if (unitsInShape(u, TACTIC_POWER[t] | 0x80, true).some((a) => a.slot === pUnit.slot) && canHeal(pUnit, t)) {
+            const exp = isSupport ? 12 : 8;
+            actions.push({ slot: u.slot, tactic: t, target: pUnit.slot, exp, text: `${u.name}: [${tag} 혼란 해제] #${t} → ${pUnit.name} (+${exp} EXP)` });
+            usedCasters.add(u.slot);
+            break;
+          }
+        }
+        if (usedCasters.has(u.slot)) continue;
+        const areaCures = avail
+          .filter((t) => t >= 30 && t <= 35 && (healKind(t) & 2) !== 0)
+          .sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+        for (const t of areaCures) {
+          if (unitsInShape(u, ((t - 30) % 3) | 0x80, true).some((a) => a.slot === pUnit.slot)) {
+            actions.push({ slot: u.slot, tactic: t, target: u.slot, exp: 8, text: `${u.name}: [${tag} 광역 혼란 해제] #${t} (+8 EXP)` });
+            usedCasters.add(u.slot);
+            break;
+          }
+        }
+        if (usedCasters.has(u.slot)) continue;
+      }
+
+      if (!isCaster && u.slot !== pUnit.slot) continue;
+      if (u.slot === pUnit.slot && ratio(pUnit) >= 0.5) continue;
       const hpHeals = avail.filter((t) => t >= 24 && t <= 29).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
-      if (needLeaderHp) {
+      if (needHp) {
         for (const t of hpHeals) {
-          if (unitsInShape(u, TACTIC_POWER[t] | 0x80, true).some((a) => a.slot === leader.slot) && canHeal(leader, t)) {
+          if (unitsInShape(u, TACTIC_POWER[t] | 0x80, true).some((a) => a.slot === pUnit.slot) && canHeal(pUnit, t)) {
             const exp = isSupport ? 12 : 8;
-            actions.push({ slot: u.slot, tactic: t, target: leader.slot, exp, text: `${u.name}: [유비 긴급 치유] #${t} → ${leader.name} (+${exp} EXP)` });
+            actions.push({ slot: u.slot, tactic: t, target: pUnit.slot, exp, text: `${u.name}: [${tag} 긴급 치유] #${t} → ${pUnit.name} (+${exp} EXP)` });
             usedCasters.add(u.slot);
             break;
           }
         }
         if (usedCasters.has(u.slot)) continue;
       }
-      if (leaderConfused) {
-        const cureHeals = avail.filter((t) => t >= 21 && t <= 29).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
-        for (const t of cureHeals) {
-          if (unitsInShape(u, TACTIC_POWER[t] | 0x80, true).some((a) => a.slot === leader.slot) && canHeal(leader, t)) {
-            const exp = isSupport ? 12 : 8;
-            actions.push({ slot: u.slot, tactic: t, target: leader.slot, exp, text: `${u.name}: [유비 혼란 해제] #${t} → ${leader.name} (+${exp} EXP)` });
-            usedCasters.add(u.slot);
-            break;
-          }
-        }
-        if (usedCasters.has(u.slot)) continue;
-      }
-      if (isCaster && ratio(leader) < 0.65) {
-        const threats = s.enemies.filter((e) => dist(e, leader) <= 2 && (e.flags & UnitFlag.Confused) === 0);
+      if (isCaster && ratio(pUnit) < 0.65) {
+        const threats = s.enemies.filter((e) => dist(e, pUnit) <= 2 && (e.flags & UnitFlag.Confused) === 0);
         if (threats.length) {
           const confusions = avail.filter((t) => t >= 15 && t <= 17).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
           for (const t of confusions) {
             const foe = unitsInShape(u, TACTIC_POWER[t] | 0x80, false).find((e) => threats.some((th) => th.slot === e.slot));
             if (foe) {
-              actions.push({ slot: u.slot, tactic: t, target: foe.slot, exp: 8, text: `${u.name}: [유비 보호 혼란] #${t} → ${foe.name} (+8 EXP)` });
+              actions.push({ slot: u.slot, tactic: t, target: foe.slot, exp: 8, text: `${u.name}: [${tag} 보호 혼란] #${t} → ${foe.name} (+8 EXP)` });
               usedCasters.add(u.slot);
               break;
             }
           }
+        }
+      }
+    }
+  }
+
+  // Also cure any other confused ally using support/caster units (prevents paralyzed frontliners from dying without counterattack!)
+  const confusedAllies = allies.filter((a) => (a.flags & UnitFlag.Confused) !== 0 && !protectedUnits.some((p) => p.slot === a.slot));
+  if (confusedAllies.length) {
+    const curedSlots = new Set<number>();
+    for (const u of s.ours) {
+      if (actions.length >= MAX_ACTIONS) break;
+      if (usedCasters.has(u.slot) || !needsExp(u) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
+      const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+      const isCaster = isSupport || u.cls === 15;
+      if (!isCaster) continue;
+      const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
+      const singleCures = avail
+        .filter((t) => t >= 21 && t <= 29 && (healKind(t) & 2) !== 0)
+        .sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+      for (const t of singleCures) {
+        const target = unitsInShape(u, TACTIC_POWER[t] | 0x80, true).find(
+          (a) => !curedSlots.has(a.slot) && confusedAllies.some((ca) => ca.slot === a.slot) && canHeal(a, t),
+        );
+        if (target) {
+          const exp = isSupport ? 12 : 8;
+          actions.push({ slot: u.slot, tactic: t, target: target.slot, exp, text: `${u.name}: [아군 혼란 해제] #${t} → ${target.name} (+${exp} EXP)` });
+          usedCasters.add(u.slot);
+          curedSlots.add(target.slot);
+          break;
         }
       }
     }
@@ -1612,6 +1705,7 @@ export function decideItemActions(
   s: BattleState,
   orders: Order[] = [],
   tacticActions: TacticAction[] = [],
+  vipSlot: number = NONE,
 ): ItemAction[] {
   if (!s.ours.length || !s.enemies.length) return [];
 
@@ -1724,25 +1818,31 @@ export function decideItemActions(
     return best?.action ?? null;
   };
 
-  // 1) Emergency 유비 protection (HP < 55%, or < 65% with nearby enemy threat; or confused)
+  // 1) Emergency 유비 & VIP protection (HP < 55%, or < 65% with nearby enemy threat; or confused)
   const leader = s.bySlot.get(s.leader);
-  if (leader) {
-    const leaderThreat = minEnemyDist(s, leader) <= 3;
-    const leaderHpUrgent = ratio(leader) < 0.55 || (ratio(leader) < 0.65 && leaderThreat);
-    if (leaderHpUrgent && (!tacticHpHealed.has(leader.slot) || ratio(leader) < 0.35)) {
-      const act = pickBestItemForTarget(leader, 1, ratio(leader) < 0.45);
+  const protectedTargets: BattleUnit[] = [];
+  if (leader) protectedTargets.push(leader);
+  if (vipSlot !== NONE && vipSlot !== s.leader) {
+    const vip = s.bySlot.get(vipSlot);
+    if (vip) protectedTargets.push(vip);
+  }
+  for (const pUnit of protectedTargets) {
+    const pThreat = minEnemyDist(s, pUnit) <= 3;
+    const pHpUrgent = ratio(pUnit) < 0.55 || (ratio(pUnit) < 0.65 && pThreat);
+    if (pHpUrgent && (!tacticHpHealed.has(pUnit.slot) || ratio(pUnit) < 0.35)) {
+      const act = pickBestItemForTarget(pUnit, 1, ratio(pUnit) < 0.45);
       if (act) {
         actions.push(act);
         usedActors.add(act.slot);
-        itemHpHealed.add(leader.slot);
+        itemHpHealed.add(pUnit.slot);
       }
     }
-    if ((leader.flags & UnitFlag.Confused) !== 0 && !tacticMoraleHealed.has(leader.slot)) {
-      const act = pickBestItemForTarget(leader, 2, false);
+    if ((pUnit.flags & UnitFlag.Confused) !== 0 && !tacticMoraleHealed.has(pUnit.slot)) {
+      const act = pickBestItemForTarget(pUnit, 2, false);
       if (act) {
         actions.push(act);
         usedActors.add(act.slot);
-        itemMoraleHealed.add(leader.slot);
+        itemMoraleHealed.add(pUnit.slot);
       }
     }
   }

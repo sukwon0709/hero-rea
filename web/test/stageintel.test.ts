@@ -191,7 +191,9 @@ describe('stageintel live script analyzer', () => {
     // Flag 12 clear -> duel is active!
     const sActive = parseState(makeDumpWithContext({ setFlags: [] }))!;
     const intel = analyzeStageIntel(sActive, stage)!;
-    expect(intel.duels).toEqual([{ actorOfficer: 1, enemyOfficer: 5, givesItem: true, defeatsEnemy: true }]);
+    expect(intel.duels).toEqual([
+      { actorOfficer: 1, enemyOfficer: 5, givesItem: true, defeatsEnemy: true, endsBattle: true, removesCount: 1 },
+    ]);
     expect(intel.hasCombatVictory).toBe(true);
     expect(intel.combatVictoryBonusExp).toBe(50);
     expect(intel.exits).toEqual([{ officer: 0, x1: 12, y1: 5, x2: 12, y2: 5, teamBonusExp: 20 }]);
@@ -298,7 +300,9 @@ describe('stageintel live script analyzer', () => {
     const s = parseState(makeDumpWithContext())!;
     const intel = analyzeStageIntel(s, stage)!;
     expect(intel.treasures).toEqual([{ officer: 0x400, x1: 3, y1: 7, x2: 3, y2: 7, itemIds: [0x20] }]);
-    expect(intel.adjEvents).toEqual([{ actorOfficer: 0, enemyOfficer: 5, kind: 'defect' }]);
+    expect(intel.adjEvents).toEqual([
+      { actorOfficer: 0, enemyOfficer: 5, kind: 'defect', endsBattle: true, removesCount: 1 },
+    ]);
     expect(intel.ambushes).toHaveLength(3);
     expect(intel.ambushes?.some((a) => a.kind === 'area' && a.spawnCount === 2)).toBe(true);
     expect(intel.ambushes?.some((a) => a.kind === 'area' && a.x1 === 14 && a.y1 === 10)).toBe(true);
@@ -313,5 +317,57 @@ describe('stageintel live script analyzer', () => {
     expect(desc).toContain('특수 인접');
     expect(desc).toContain('매복');
     expect(desc).toContain('적 증원 예고');
+  });
+
+  it('detects chained trigger-12 battle ends and multi-enemy routs (removesCount >= 2) and defers them until sweep', () => {
+    const stage = makeStage(
+      [
+        // Event 0: trigger 4 adjacent 관우(1) <-> 부장(6) -> DUEL + REMOVE(6) + REMOVE(7) (multi-rout!)
+        { index: 0, trigger: 4, group: 0, resident: false, p1: 1, p2: 6, p3: 0, code: 100 },
+        // Event 1: trigger 12 (부장 6 defeated) -> BATTLE_END
+        { index: 1, trigger: 12, group: 0, resident: false, p1: 6, p2: 0, p3: 0, code: 200 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x32, name: 'DUEL', size: 6, a: 1, b: 6, outcome: 0 },
+            { op: 0x19, name: 'REMOVE', size: 3, officer: 6 },
+            { op: 0x19, name: 'REMOVE', size: 3, officer: 7 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          200,
+          [
+            { op: 0x28, name: 'BATTLE_END', size: 1 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const buf = makeDumpWithContext();
+    const ds = buf.subarray(1);
+    // Add extra enemy officer 6 at slot 16 and officer 7 at slot 17
+    for (const [slot, offId, x, y] of [
+      [16, 6, 8, 5],
+      [17, 7, 9, 5],
+    ]) {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = offId;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = 1;
+      ds[r + 0xc] = 100;
+    }
+    const s = parseState(buf)!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.duels).toEqual([
+      { actorOfficer: 1, enemyOfficer: 6, givesItem: false, defeatsEnemy: true, endsBattle: true, removesCount: 2 },
+    ]);
+    expect(describeStageIntel(intel, s).join('\n')).toContain('적 소탕 후 마무리 일기토 예약');
   });
 });
