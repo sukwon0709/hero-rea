@@ -13,7 +13,9 @@
 
 import { unpackLs11 } from './formats/ls11';
 import { parseCommand, type Block, type Command, type EventRecord, type Stage } from './formats/scenario';
-import type { BattleState, ScriptContextInfo } from './commander';
+import { isSleepingEnemy, type BattleState, type ScriptContextInfo } from './commander';
+
+const ENEMY_COMMANDER = 15;
 
 export interface DuelOpportunity {
   /** Acting player officer ID required (or 0x400 = any player officer). */
@@ -23,6 +25,10 @@ export interface DuelOpportunity {
   /** True if the event removes/defeats the enemy or awards an item. */
   givesItem: boolean;
   defeatsEnemy: boolean;
+  /** True if triggering this duel ends the battle, targets the enemy commander, or routs multiple enemies. */
+  endsBattle?: boolean;
+  /** Number of on-field enemy officers removed/defected/retreated by this event. */
+  removesCount?: number;
 }
 
 export interface ExitObjective {
@@ -53,6 +59,10 @@ export interface AdjacencyEvent {
   enemyOfficer: number;
   /** Effect kind: 'defect' (UNIT_FORCE), 'remove' (enemy leaves), 'halve' (enemy halved), 'item' (ADD_ITEM). */
   kind: 'defect' | 'remove' | 'halve' | 'item';
+  /** True if triggering this event ends the battle, targets the enemy commander, or routs multiple enemies. */
+  endsBattle?: boolean;
+  /** Number of on-field enemy officers removed/defected/retreated by this event. */
+  removesCount?: number;
 }
 
 export interface AmbushWarning {
@@ -196,6 +206,84 @@ function countEnemySpawns(cmds: Command[], ourOfficers: Set<number>): number {
   return count;
 }
 
+/** Checks whether a command list directly ends the battle or removes/routs multiple enemies. */
+function inspectTerminationCommands(
+  cmds: Command[],
+  enemyOfficers: Set<number>,
+): { endsBattle: boolean; removed: Set<number> } {
+  const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
+  const endsBattle =
+    !hasGameOver &&
+    cmds.some(
+      (c) =>
+        c.name === 'BATTLE_END' ||
+        c.name === 'GOTO_BLOCK' ||
+        c.name === 'NEXT_CHAPTER' ||
+        c.name === 'ENDING' ||
+        c.name === 'CLEAR_CHARS' ||
+        c.name === 'LEAVE_GROUP',
+    );
+  const removed = new Set<number>();
+  for (const c of cmds) {
+    if ((c.name === 'REMOVE' || c.name === 'UNIT_FORCE') && enemyOfficers.has(c.officer)) {
+      removed.add(c.officer);
+    } else if (c.name === 'SET_AI' && c.algo === 2 && enemyOfficers.has(c.officer)) {
+      // algo 2 = retreat/flee
+      removed.add(c.officer);
+    }
+  }
+  return { endsBattle, removed };
+}
+
+/**
+ * Classifies whether a duel or adjacency event ends the battle, defeats the enemy commander,
+ * or routs multiple enemies (including via chained defeat trigger 12 or SET_FLAG records).
+ */
+function analyzeEventTermination(
+  cmds: Command[],
+  targetOfficer: number,
+  commanderOfficer: number | null,
+  enemyOfficers: Set<number>,
+  recs: EventRecord[],
+  stage: Stage,
+  flags: Uint8Array,
+): { endsBattle: boolean; removesCount: number } {
+  const direct = inspectTerminationCommands(cmds, enemyOfficers);
+  let endsBattle = direct.endsBattle || (commanderOfficer !== null && targetOfficer === commanderOfficer);
+  const removed = new Set(direct.removed);
+
+  // Check chained trigger 12 (targetOfficer defeated) records in the same active group
+  const setFlags = cmds
+    .filter((c): c is Extract<Command, { name: 'SET_FLAG' }> => c.name === 'SET_FLAG' && c.clear === 0)
+    .map((c) => c.flag);
+  const nextFlags = setFlags.length ? new Uint8Array(flags) : flags;
+  for (const f of setFlags) {
+    if (f >= 0 && f < 256 && nextFlags.length >= 32) {
+      nextFlags[f >> 3] |= 0x80 >> (f & 7);
+    }
+  }
+
+  for (const r2 of recs) {
+    const isChainedDefeat = r2.trigger === 12 && r2.p1 === targetOfficer;
+    const checkWithFlags = isChainedDefeat || setFlags.length > 0;
+    if (!checkWithFlags) continue;
+    const cmds2 = walkReachableCommands(stage, r2.code, nextFlags);
+    if (!cmds2.length) continue;
+    if (!isChainedDefeat) {
+      // Only treat non-defeat record as chained if it actually became newly reachable due to setFlags
+      const before = walkReachableCommands(stage, r2.code, flags);
+      if (before.length === cmds2.length) continue;
+    }
+    const sub = inspectTerminationCommands(cmds2, enemyOfficers);
+    if (sub.endsBattle) endsBattle = true;
+    for (const off of sub.removed) removed.add(off);
+  }
+
+  if (removed.size >= 2) endsBattle = true;
+  if (commanderOfficer !== null && removed.has(commanderOfficer)) endsBattle = true;
+  return { endsBattle, removesCount: removed.size };
+}
+
 /**
  * Analyzes the active battle's script context + stage data to discover active duels,
  * all victory routes (combat vs position/area exits), treasures, special persuasion/debuff
@@ -219,6 +307,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
 
   const ourOfficers = new Set(s.ours.map((u) => u.officer));
   const enemyOfficers = new Set(s.enemies.map((u) => u.officer));
+  const commanderOfficer = victoryOfficer ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER)?.officer ?? null;
 
   if (stage && ctx) {
     const recs = activeGroupRecords(stage, ctx);
@@ -245,11 +334,14 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               const defeatsEnemy = cmds.some(
                 (c) => (c.name === 'REMOVE' && c.officer === r.p2) || c.name === 'BATTLE_END',
               );
+              const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, flags);
               duels.push({
                 actorOfficer: r.p1,
                 enemyOfficer: r.p2,
                 givesItem,
                 defeatsEnemy,
+                endsBattle: term.endsBattle,
+                removesCount: term.removesCount,
               });
             }
           } else {
@@ -267,7 +359,14 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               const key = `${r.p1}:${r.p2}:${kind}`;
               if (!seenAdj.has(key)) {
                 seenAdj.add(key);
-                adjEvents.push({ actorOfficer: r.p1, enemyOfficer: r.p2, kind });
+                const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, flags);
+                adjEvents.push({
+                  actorOfficer: r.p1,
+                  enemyOfficer: r.p2,
+                  kind,
+                  endsBattle: term.endsBattle,
+                  removesCount: term.removesCount,
+                });
               }
             }
           }
@@ -439,6 +538,44 @@ export function hasImminentTurnAmbush(
   return soonest;
 }
 
+/** True if triggering this duel/adjacency event ends the battle, targets the victory commander, or routs 2+ enemies. */
+export function isBattleEndingEvent(
+  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number },
+  s: BattleState,
+  victorySlot: number = ENEMY_COMMANDER,
+): boolean {
+  if (ev.endsBattle || (ev.removesCount ?? 0) >= 2) return true;
+  const cmd = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
+  return Boolean(cmd && cmd.officer === ev.enemyOfficer);
+}
+
+/**
+ * True when an active duel or adjacency event should be DEFERRED to maximize team EXP:
+ * 1) The event ends the battle / targets the enemy commander / routs multiple enemies, while other
+ *    non-boss enemies are still alive and turns remain (`farming && !inFinish`).
+ * 2) The rival is a sleeping garrison unit while active mobile enemies are still being fought (`isolateSleeping`).
+ */
+export function isEventDeferred(
+  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number },
+  s: BattleState,
+  victorySlot: number,
+  inFinish: boolean,
+  farming: boolean,
+  isolateSleeping = false,
+): boolean {
+  if (inFinish || !farming) return false;
+  const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+  if (!rival) return false;
+  const otherEnemies = s.enemies.filter((e) => e.slot !== rival.slot);
+  if (otherEnemies.length > 0 && isBattleEndingEvent(ev, s, victorySlot)) {
+    return true;
+  }
+  if (isolateSleeping && isSleepingEnemy(rival)) {
+    return true;
+  }
+  return false;
+}
+
 /** Concise Korean summary lines for the live battle log. */
 export function describeStageIntel(intel: StageIntel | null | undefined, s: BattleState): string[] {
   if (!intel) return [];
@@ -448,12 +585,21 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
     for (const u of s.bySlot.values()) if (u.officer === offId) return u.name || `장수#${offId}`;
     return `장수#${offId}`;
   };
+  const victorySlot =
+    intel.victoryOfficer !== null
+      ? (s.enemies.find((e) => e.officer === intel.victoryOfficer)?.slot ?? ENEMY_COMMANDER)
+      : ENEMY_COMMANDER;
+  const otherEnemyCount = (enemyOfficer: number) => s.enemies.filter((e) => e.officer !== enemyOfficer).length;
   for (const d of intel.duels) {
-    lines.push(`일기토 감지: ${nameOf(d.actorOfficer)} ↔ ${nameOf(d.enemyOfficer)} (접근·유도 우선)`);
+    const ends = isBattleEndingEvent(d, s, victorySlot);
+    const note = ends && otherEnemyCount(d.enemyOfficer) > 0 ? '적 소탕 후 마무리 일기토 예약' : '접근·유도 우선';
+    lines.push(`일기토 감지: ${nameOf(d.actorOfficer)} ↔ ${nameOf(d.enemyOfficer)} (${note})`);
   }
   for (const ev of intel.adjEvents ?? []) {
     const label = ev.kind === 'defect' ? '아군 전향' : ev.kind === 'remove' ? '즉시 퇴각' : ev.kind === 'halve' ? '적군 반감' : '아이템';
-    lines.push(`특수 인접 이벤트(${label}): ${nameOf(ev.actorOfficer)} ↔ ${nameOf(ev.enemyOfficer)}`);
+    const ends = isBattleEndingEvent(ev, s, victorySlot);
+    const tail = ends && otherEnemyCount(ev.enemyOfficer) > 0 ? ' [적 소탕 후 마무리]' : '';
+    lines.push(`특수 인접 이벤트(${label}): ${nameOf(ev.actorOfficer)} ↔ ${nameOf(ev.enemyOfficer)}${tail}`);
   }
   for (const tr of intel.treasures ?? []) {
     lines.push(`보물/아이템 감지: (${tr.x1},${tr.y1}) [${nameOf(tr.officer)}, 도구 ${tr.itemIds.length}개]`);
