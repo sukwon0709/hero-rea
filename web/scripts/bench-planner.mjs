@@ -14,7 +14,7 @@ try {
   await build({
     stdin: {
       contents: `
-        export { DEFAULT_BENCHMARKS, DEFAULT_SEEDS, simulateBattle } from './src/evolver.ts';
+        export { DEFAULT_BENCHMARKS, TACTICAL_BENCHMARKS, DEFAULT_SEEDS, simulateBattle } from './src/evolver.ts';
         export { EVOLVED_STRATEGY } from './src/commander.ts';
         export { planTurn } from './src/planner.ts';
       `,
@@ -29,6 +29,7 @@ try {
   });
 
   const mod = await import(pathToFileURL(outfile).href);
+  const allScenarios = [...mod.DEFAULT_BENCHMARKS, ...mod.TACTICAL_BENCHMARKS];
   const t0 = Date.now();
   let totalTurns = 0;
   let totalDepth = 0;
@@ -39,9 +40,9 @@ try {
   let pWin = 0, pTo = 0, pLd = 0, pLhp = 0, pExp = 0, pLv = 0, pSurv = 0, pOv = 0, pFit = 0;
   let total = 0;
 
-  console.log(`=== LOOKAHEAD BENCHMARK (budget=${budgetMs}ms/turn, maxDepth=${maxDepth} [up to ${maxDepth * 2} ply], ${mod.DEFAULT_BENCHMARKS.length} scenarios x ${mod.DEFAULT_SEEDS.length} seeds = ${mod.DEFAULT_BENCHMARKS.length * mod.DEFAULT_SEEDS.length} battles) ===\n`);
+  console.log(`=== LOOKAHEAD BENCHMARK (budget=${budgetMs}ms/turn, maxDepth=${maxDepth} [up to ${maxDepth * 2} ply], ${allScenarios.length} scenarios x ${mod.DEFAULT_SEEDS.length} seeds = ${allScenarios.length * mod.DEFAULT_SEEDS.length} battles) ===\n`);
 
-  for (const sc of mod.DEFAULT_BENCHMARKS) {
+  for (const sc of allScenarios) {
     let sbW = 0, sbLd = 0, sbLhp = 0, sbExp = 0, sbLv = 0, sbSurv = 0;
     let spW = 0, spLd = 0, spLhp = 0, spExp = 0, spLv = 0, spSurv = 0;
     for (const seed of mod.DEFAULT_SEEDS) {

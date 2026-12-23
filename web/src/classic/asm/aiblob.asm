@@ -44,20 +44,21 @@ ACT_OFF     equ 1 + UNITBYTES      ; offset 211 in buf
 MAX_ACT     equ 15
 ACT_REC     equ 12
 ACT_MAXB    equ 1 + MAX_ACT * ACT_REC   ; 181 bytes max
-MAX_ITEM    equ 15
+MAX_ITEM    equ 10
 ITEM_REC    equ 10
-ITEM_MAXB   equ 1 + MAX_ITEM * ITEM_REC ; 151 bytes max
-MAX_MOVE    equ 15
+ITEM_MAXB   equ 1 + MAX_ITEM * ITEM_REC ; 101 bytes max
+MAX_MOVE    equ 12
 MOVE_REC    equ 3
-MOVE_MAXB   equ 1 + MAX_MOVE * MOVE_REC ; 46 bytes max
+MOVE_MAXB   equ 1 + MAX_MOVE * MOVE_REC ; 37 bytes max
 MAX_PKT     equ 1 + UNITBYTES + ACT_MAXB + ITEM_MAXB + MOVE_MAXB
 TIMEOUT     equ 655                ; timer ticks (18.2/s -> ~36s, supports up to 30s lookahead)
 
 entry:
-    cmp byte [bp-3], 0
-    jne .ret
     test byte [0x3a3c], 1
     jz .ret
+    call init_speed
+    cmp byte [bp-3], 0
+    jne .ret
     push si
     push di
     push es
@@ -585,12 +586,106 @@ read_orders:
     pop ds
     ret
 
-seq:      db 0
-tick:     dw 0
-item_off: dw 0
-move_off: dw 0
-act_ok:   db 0
-item_ok:  db 0
-sname:    db 'AISTATE.BIN', 0
-oname:    db 'AIORDER.BIN', 0
-buf:      times MAX_PKT + 1 db 0
+; Installs INT 66h F0h/F1h speed-up wrapper once and reads 1-byte AISPEED (1..5; 1 = normal).
+; Keeps DS, SI, DI, ES; uses AX, BX, CX, DX.
+init_speed:
+    mov [cs:dgroup_seg], ds
+    cmp byte [cs:hooked], 0
+    jne .read_spd
+    mov byte [cs:hooked], 1
+    push es
+    mov ax, 0x3566                 ; DOS get INT 66h vector -> ES:BX
+    int 0x21
+    mov ax, es
+    or ax, bx
+    jz .no_hook                    ; no sound/timer driver installed
+    mov [cs:orig66_off], bx
+    mov [cs:orig66_seg], es
+    push ds
+    push cs
+    pop ds
+    mov ax, 0x2566                 ; DOS set INT 66h vector -> CS:int66_hook
+    mov dx, int66_hook
+    int 0x21
+    pop ds
+.no_hook:
+    pop es
+.read_spd:
+    push ds
+    push cs
+    pop ds
+    mov ax, 0x3d00
+    mov dx, spname
+    int 0x21
+    jc .spd_out
+    xchg bx, ax
+    mov ah, 0x3f
+    mov cx, 1
+    mov dx, speed_mul
+    int 0x21
+    mov ah, 0x3e
+    int 0x21
+    cmp byte [speed_mul], 1
+    jb .spd_clamp
+    cmp byte [speed_mul], 8
+    jbe .spd_out
+.spd_clamp:
+    mov byte [speed_mul], 1
+.spd_out:
+    pop ds
+    ret
+
+; INT 66h wrapper: divides game wait countdowns (AH=F0h/F1h, AL!=0, BX=ticks) by speed_mul
+; with a fractional remainder accumulator ONLY while AI auto-battle (DS:0x3a3c bit 0) is active.
+; BGM/SFX (all other AH) and manual play (bit 0 == 0) chain untouched at normal 1x speed.
+int66_hook:
+    cmp ah, 0xf0
+    je .is_timer
+    cmp ah, 0xf1
+    jne .chain
+.is_timer:
+    test al, al                    ; AL == 0 reads remaining countdown; AL != 0 sets BX ticks
+    jz .chain
+    test bx, bx
+    jz .chain
+    cmp byte [cs:speed_mul], 1
+    jbe .chain
+    push ds
+    mov ds, [cs:dgroup_seg]
+    test byte [0x3a3c], 1          ; active ONLY during AI 자동전투!
+    pop ds
+    jz .chain
+    push ax
+    push cx
+    push dx
+    xor dx, dx
+    xor ch, ch
+    mov cl, [cs:speed_mul]
+    mov ax, bx
+    add ax, [cs:spd_rem]
+    adc dx, 0
+    div cx                         ; AX = (BX + rem) / speed_mul, DX = new rem
+    mov [cs:spd_rem], dx
+    mov bx, ax
+    pop dx
+    pop cx
+    pop ax
+.chain:
+    jmp far [cs:orig66_off]
+
+seq:        db 0
+tick:       dw 0
+item_off:   dw 0
+move_off:   dw 0
+act_ok:     db 0
+item_ok:    db 0
+hooked:     db 0
+speed_mul:  db 1
+dgroup_seg: dw 0
+orig66_off: dw 0
+orig66_seg: dw 0
+spd_rem:    dw 0
+sname:      db 'AISTATE.BIN', 0
+oname:      db 'AIORDER.BIN', 0
+spname:     db 'AISPEED', 0
+buf:        times MAX_PKT + 1 db 0

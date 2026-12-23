@@ -41,6 +41,12 @@
       <option value="20000">20초/턴</option>
       <option value="29000" selected>30초/턴 (최강)</option>
     </select>
+    <select class="aispeed" aria-label="AI 전투 속도" title="AI 자동전투 중에만 전투 애니메이션·이동 속도를 배속합니다 (수동 조작/스토리/배경음은 정상 1배속 유지)">
+      <option value="1">AI 속도 1x</option>
+      <option value="2">AI 속도 2x</option>
+      <option value="3" selected>AI 속도 3x</option>
+      <option value="5">AI 속도 5x</option>
+    </select>
     <span>자동전투 중에 이 페이지의 지휘 AI가 아군에게 명령합니다. 아래 <b>전략</b>에 원하는 전술을 적으면 Claude가 설정으로 바꿔 줍니다. 끄면 게임의 원래 AI가 움직입니다.</span>
     <details class="aiprompts">
       <summary>전략: <span class="aistrategy"></span></summary>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { EVOLVED_STRATEGY, FARMING_STRATEGY, parseState, STATE_SIZE } from '../src/commander';
-import { DEFAULT_BENCHMARKS, simulateBattle } from '../src/evolver';
+import { buildTacticalMap, EVOLVED_STRATEGY, FARMING_STRATEGY, parseState, STATE_SIZE } from '../src/commander';
+import { DEFAULT_BENCHMARKS, simulateBattle, TACTICAL_BENCHMARKS } from '../src/evolver';
 import { DEFAULT_VERIFY_SEEDS, evaluatePlanCandidates, planTurn } from '../src/planner';
 import { CLASS_COUNT } from '../src/engine/battle/types';
 
@@ -427,5 +427,76 @@ describe('multi-turn lookahead planner', () => {
       expect(Number.isFinite(v.score)).toBe(true);
       expect(v.leaderDeathRate).toBeGreaterThanOrEqual(0);
     }
+  });
+
+  it('computes chokepoint narrowness, relative terrain advantage, MODE_HOLD reach, and mobile vs sleeping aggro accurately', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    // Slot 15: mobile charging enemy (mode 1) at (8, 5)
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15 + 3] = 8;
+    ds[r15 + 4] = 5;
+    ds[r15 + 0xb] = 1; // MODE_ATTACK (mobile)
+    // Slot 16: fixed garrison enemy (mode 2 = HOLD) at (12, 5) -> move=0, reach=1
+    const r16 = 0xe2a2 + 16 * 14;
+    ds[r16] = 3;
+    ds[r16 + 3] = 12;
+    ds[r16 + 4] = 5;
+    ds[r16 + 5] = 0xff;
+    ds[r16 + 9] = 2;
+    ds[r16 + 0xb] = 2; // MODE_HOLD (stationary!)
+    ds[r16 + 0xc] = 100;
+    const o3 = 0x7a94 + 3 * 0x2c;
+    ds[o3 + 0x18] = 70;
+    ds[o3 + 0x19] = 70;
+    ds[o3 + 0x1a] = 50;
+    ds[o3 + 0x1e] = 800 & 0xff;
+    ds[o3 + 0x1f] = 800 >> 8;
+    ds[o3 + 0x20] = 0; // infantry reach 1
+    ds[o3 + 0x21] = 12;
+    for (let i = 0; i < 8; i++) ds[o3 + 0x23 + i] = 0xff;
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(s.width * s.height);
+    // Build a fortress chokepoint at (5,5) flanked north/south by impassable cliffs (3)
+    terrain[4 * s.width + 5] = 3;
+    terrain[6 * s.width + 5] = 3;
+    terrain[5 * s.width + 5] = 13; // fortress (+30% DEF + recovery)
+    const tmap = buildTacticalMap(s, terrain);
+
+    expect(tmap.hasMobileEnemies).toBe(true);
+    expect(tmap.hasSleepingEnemies).toBe(true);
+    expect(tmap.openNeighborsAt(5, 5)).toBe(2); // narrow 2-exit chokepoint
+    expect(tmap.openNeighborsAt(2, 2)).toBe(4); // open plains
+    expect(tmap.terrainAdvantageAt(5, 5, 5 * s.width + 5)).toBeGreaterThan(
+      tmap.terrainAdvantageAt(2, 2, 2 * s.width + 2) + 45,
+    );
+    // MODE_HOLD infantry at (12,5) ONLY threatens distance 1 ((11,5)), NOT (9,5)!
+    expect(tmap.sleepingAttackersAt(11, 5)).toBe(1);
+    expect(tmap.sleepingAttackersAt(9, 5)).toBe(0);
+    // Mobile enemy at (8,5) threatens (6,5) as active attacker
+    expect(tmap.activeAttackersAt(6, 5)).toBe(1);
+    expect(tmap.sleepingAttackersAt(6, 5)).toBe(0);
+  });
+
+  it('defeats mixed_aggro_ambush piecemeal and holds bridge_chokepoint outnumbered with 유비 alive', () => {
+    const mixed = TACTICAL_BENCHMARKS.find((b) => b.id === 'mixed_aggro_ambush')!;
+    const bridge = TACTICAL_BENCHMARKS.find((b) => b.id === 'bridge_chokepoint')!;
+
+    const mMixed = simulateBattle(mixed, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
+      const p = planTurn(bs, terrain, st, { budgetMs: 140, maxDepth: 2 });
+      return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
+    });
+    expect(mMixed.won).toBe(true);
+    expect(mMixed.leaderAlive).toBe(true);
+    expect(mMixed.survivors).toBeGreaterThanOrEqual(4);
+
+    const mBridge = simulateBattle(bridge, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
+      const p = planTurn(bs, terrain, st, { budgetMs: 140, maxDepth: 2 });
+      return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
+    });
+    expect(mBridge.won).toBe(true);
+    expect(mBridge.leaderAlive).toBe(true);
+    expect(mBridge.survivors).toBeGreaterThanOrEqual(3);
   });
 });
