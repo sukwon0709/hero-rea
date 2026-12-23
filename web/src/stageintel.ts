@@ -377,10 +377,11 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
       const isVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
 
-      // 2) Turn-based (trigger 9) or defeat/area-triggered enemy reinforcements & garrison wake-ups
+      // 2) Turn-based (trigger 9, p1 = 1-based battle turn) or defeat/area-triggered enemy reinforcements & garrison wake-ups
       const enemySpawns = countEnemySpawns(cmds, ourOfficers);
+      const currentTurn1Based = s.turn + 1;
       if (enemySpawns > 0 && !isVictory && !hasGameOver) {
-        if (r.trigger === 9 && r.p1 >= s.turn) {
+        if (r.trigger === 9 && r.p1 > currentTurn1Based) {
           const key = `turn:${r.p1}`;
           if (!seenAmbushes.has(key)) {
             seenAmbushes.add(key);
@@ -521,17 +522,21 @@ export function isInAmbushZone(intel: StageIntel | null | undefined, officer: nu
   );
 }
 
-/** Returns an upcoming turn-based enemy reinforcement within `windowTurns` turns, or null. */
+/**
+ * Returns an upcoming turn-based enemy reinforcement within `windowTurns` turns, or null.
+ * `currentTurn` is 0-based (`BattleState.turn`), while `AmbushWarning.turn` (`trigger 9 p1`) is 1-based.
+ */
 export function hasImminentTurnAmbush(
   intel: StageIntel | null | undefined,
   currentTurn: number,
-  windowTurns = 3,
+  windowTurns = 5,
 ): AmbushWarning | null {
   if (!intel?.ambushes?.length) return null;
+  const cur1Based = currentTurn + 1;
   let soonest: AmbushWarning | null = null;
   for (const am of intel.ambushes) {
     if (am.kind !== 'turn') continue;
-    if (am.turn >= currentTurn && am.turn <= currentTurn + windowTurns) {
+    if (am.turn > cur1Based && am.turn <= cur1Based + windowTurns) {
       if (!soonest || am.turn < soonest.turn) soonest = am;
     }
   }
@@ -604,11 +609,12 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
   for (const tr of intel.treasures ?? []) {
     lines.push(`보물/아이템 감지: (${tr.x1},${tr.y1}) [${nameOf(tr.officer)}, 도구 ${tr.itemIds.length}개]`);
   }
+  const cur1Based = s.turn + 1;
   for (const am of intel.ambushes ?? []) {
     if (am.kind === 'area') {
       lines.push(`매복 구역 경보: (${am.x1},${am.y1})~(${am.x2},${am.y2}) 진입 시 적 증원 ~${am.spawnCount}부대`);
-    } else if (am.kind === 'turn' && am.turn <= s.turn + 3) {
-      lines.push(`적 증원 예고: ${am.turn + 1}턴 적 증원 ~${am.spawnCount}부대`);
+    } else if (am.kind === 'turn' && am.turn > cur1Based && am.turn <= cur1Based + 5) {
+      lines.push(`적 증원 예고: ${am.turn}턴 적 증원 ~${am.spawnCount}부대`);
     }
   }
   if (intel.exits.length > 0 && intel.hasCombatVictory) {

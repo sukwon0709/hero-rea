@@ -700,11 +700,21 @@ export function isSleepingEnemy(e: Pick<BattleUnit, 'mode'>): boolean {
 export interface EnemyThreatInfo {
   unit: BattleUnit;
   move: number;
+  moveType: number;
   atkReach: number;
+  atkRangeType: number;
+  atkPower: number;
   tacReach: number;
+  tacShape: number;
   elems: number[]; // castable attack elements: 0 fire, 1 water(탁류), 2 rock
+  bestElemPower: number;
+  hasDebuff: boolean;
   /** True when the enemy is stationary (MODE_HOLD) or reactive/asleep until entered (MODE_WAIT). */
   sleeping: boolean;
+  /** Exact terrain-cost attackable cell mask (computed when buildTacticalMap opts.exactReach = true). */
+  atkMask?: Uint8Array;
+  /** Exact terrain-cost tactic-reachable cell mask (computed when buildTacticalMap opts.exactReach = true). */
+  tacMask?: Uint8Array;
 }
 
 export interface TacticalMap {
@@ -718,40 +728,144 @@ export interface TacticalMap {
   activeAttackersAt(x: number, y: number): number;
   /** Number of sleeping (MODE_WAIT) or fixed (MODE_HOLD) enemies triggered/able to strike (x, y). */
   sleepingAttackersAt(x: number, y: number): number;
-  elemHazardAt(x: number, y: number, idx: number): number;
+  /** Elemental (and when `unitIntel` is given, intel-scaled + confusion) tactic hazard at `(x, y)`. */
+  elemHazardAt(x: number, y: number, idx: number, unitIntel?: number): number;
+  /** Estimated worst-case 1-turn incoming damage if `u` stands at `(x, y)` (chokepoint- & intel-aware). */
+  incomingDamageAt(u: BattleUnit, x: number, y: number, idx: number, activeOnly?: boolean): number;
   /** Number of passable orthogonal neighbors (0..4); 1..2 indicates a strong chokepoint/bridge/gate. */
   openNeighborsAt(x: number, y: number): number;
   /** Relative terrain & chokepoint value: own DEF + (own DEF - avg attacker tile DEF) + choke + recovery. */
   terrainAdvantageAt(x: number, y: number, idx: number): number;
 }
 
-export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalMap {
+export interface TacticalMapOptions {
+  /** Precompute exact terrain-cost BFS reachability masks per enemy (fast for once-per-turn planning). */
+  exactReach?: boolean;
+  items?: ItemLookup;
+}
+
+const TERRAIN_GEOM_CACHE = new WeakMap<
+  Uint8Array,
+  { w: number; h: number; openMap: Uint8Array; advMap: Int16Array }
+>();
+
+export function buildTacticalMap(
+  s: BattleState,
+  terrain: Uint8Array,
+  opts: TacticalMapOptions = {},
+): TacticalMap {
   const rain = WEATHER_TYPE[s.weather ?? 0] === RAIN;
+  const nCells = s.width * s.height;
+  const gridField = { width: s.width, height: s.height } as Field;
+  const lookup: ItemLookup = opts.items ?? (s.itemTable ? (id: number) => s.itemTable?.[id] : () => undefined);
+  const exactReach = Boolean(opts.exactReach);
+
   const threats: EnemyThreatInfo[] = s.enemies.map((e) => {
     const sleeping = isSleepingEnemy(e);
     // MODE_HOLD never moves (ai.ts: evaluateReachable(s, u, 0)); MODE_WAIT moves only once a foe enters range.
     const move = e.mode === MODE_HOLD ? 0 : (CLASS_MOVE[e.cls] ?? 4);
+    const moveType = CLASS_MOVE_TYPE[e.cls] ?? 0;
+    const atkRangeType = CLASS_RANGE[e.cls] ?? 0;
     const atkReach = classReach(e.cls);
+    const atkPower = exactReach && atkReach > 0 ? attackPower(unitToOfficer(e), e.morale, lookup) : -1;
     const elems: number[] = [];
+    let bestElemPower = 0;
     let hasDebuff = false;
     let tacRange = 0;
+    let tacShape = 0;
     if (e.mp >= 4 && (e.flags & UnitFlag.Confused) === 0) {
       const avail = castableTactics({ cls: e.cls, level: e.level } as Parameters<typeof castableTactics>[0], e.mp, s.learnTable);
-      if (!rain && avail.some((t) => t >= 0 && t <= 4)) elems.push(0); // Fire (fails in rain)
-      if (avail.some((t) => t >= 5 && t <= 9)) elems.push(1); // Water / 탁류 (+25% in rain)
-      if (avail.some((t) => t >= 10 && t <= 14)) elems.push(2); // Rock
-      if (avail.some((t) => t >= 15 && t <= 20)) hasDebuff = true; // Confusion / morale drop
+      for (const t of avail) {
+        if (t <= 14) {
+          const el = Math.trunc(t / 5);
+          if (el === 0 && rain) continue;
+          if (!elems.includes(el)) elems.push(el);
+          const pw = TACTIC_POWER[t] ?? 0;
+          if (pw > bestElemPower) bestElemPower = pw;
+          if (pw > tacShape) tacShape = pw;
+        } else if (t <= 20) {
+          hasDebuff = true;
+          const pw = TACTIC_POWER[t] ?? 0;
+          if (pw > tacShape) tacShape = pw;
+        }
+      }
       if (elems.length || hasDebuff) {
-        tacRange = e.cls === CLASS_SORCERER || avail.some((t) => t <= 20 && t % 5 >= 1) ? 3 : 2;
+        tacRange = e.cls === CLASS_SORCERER || tacShape >= 1 ? 3 : 2;
       }
       // Fallback: if learnTable wasn't populated for an enemy sorcerer with MP, still respect fire/water risk.
       if (!elems.length && !hasDebuff && e.cls === CLASS_SORCERER && s.learnTable.every((v) => v === 0xff)) {
         if (!rain) elems.push(0);
         elems.push(1);
+        bestElemPower = 1;
+        tacShape = 1;
         tacRange = 3;
       }
     }
-    return { unit: e, move, atkReach, tacReach: tacRange > 0 ? move + tacRange : 0, elems, sleeping };
+
+    let atkMask: Uint8Array | undefined;
+    let tacMask: Uint8Array | undefined;
+    if (exactReach && (e.flags & UnitFlag.Confused) === 0 && (atkReach > 0 || tacRange > 0)) {
+      const startIdx = e.y * s.width + e.x;
+      const distCost = new Int16Array(nCells).fill(999);
+      distCost[startIdx] = 0;
+      const qx: number[] = [e.x];
+      const qy: number[] = [e.y];
+      const qc: number[] = [0];
+      for (let qi = 0; qi < qx.length; qi++) {
+        const cx = qx[qi];
+        const cy = qy[qi];
+        const cc = qc[qi];
+        if (cc >= move) continue;
+        for (const [dx, dy] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= s.width || ny >= s.height) continue;
+          const nIdx = ny * s.width + nx;
+          const step = moveCost(moveType, terrain[nIdx]);
+          if (step >= 255) continue;
+          const nc = cc + step;
+          if (nc > move || nc >= distCost[nIdx]) continue;
+          distCost[nIdx] = nc;
+          qx.push(nx);
+          qy.push(ny);
+          qc.push(nc);
+        }
+      }
+      if (atkReach > 0 && atkRangeType !== 0xff) {
+        atkMask = new Uint8Array(nCells);
+        for (let i = 0; i < qx.length; i++) {
+          for (const [rx, ry] of rangeCells(gridField, qx[i], qy[i], atkRangeType, false)) {
+            atkMask[ry * s.width + rx] = 1;
+          }
+        }
+      }
+      if (tacRange > 0) {
+        tacMask = new Uint8Array(nCells);
+        const shape = (tacShape > 0 ? tacShape : e.cls === CLASS_SORCERER ? 1 : 0) | 0x80;
+        for (let i = 0; i < qx.length; i++) {
+          for (const [rx, ry] of rangeCells(gridField, qx[i], qy[i], shape, false)) {
+            tacMask[ry * s.width + rx] = 1;
+          }
+        }
+      }
+    }
+
+    return {
+      unit: e,
+      move,
+      moveType,
+      atkReach,
+      atkRangeType,
+      atkPower,
+      tacReach: tacRange > 0 ? move + tacRange : 0,
+      tacShape,
+      elems,
+      bestElemPower,
+      hasDebuff,
+      sleeping,
+      atkMask,
+      tacMask,
+    };
   });
 
   const hasMobileEnemies = threats.some((th) => !th.sleeping);
@@ -762,45 +876,61 @@ export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalM
     return d >= 255 ? -1 : d;
   };
 
-  // Precompute orthogonal passable neighbor counts & relative terrain/chokepoint advantage in O(W*H).
-  const nCells = s.width * s.height;
-  const openMap = new Uint8Array(nCells);
-  const advMap = new Int16Array(nCells);
-  for (let y = 0; y < s.height; y++) {
-    for (let x = 0; x < s.width; x++) {
-      const idx = y * s.width + x;
-      const myRaw = terrainDefence(terrain[idx]);
-      if (myRaw >= 255) continue;
-      let open = 0;
-      let adjDefSum = 0;
-      for (const [dx, dy] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) {
-        const nx = x + dx;
-        const ny = y + dy;
-        if (nx < 0 || ny < 0 || nx >= s.width || ny >= s.height) continue;
-        const nd = terrainDefence(terrain[ny * s.width + nx]);
-        if (nd >= 255) continue;
-        open++;
-        adjDefSum += nd;
+  // Static terrain geometry (open orthogonal neighbors + relative terrain/chokepoint advantage) is invariant
+  // across rollouts for a given map terrain buffer — cache it once in O(W*H) instead of recomputing 7,000x/turn!
+  let geom = TERRAIN_GEOM_CACHE.get(terrain);
+  if (!geom || geom.w !== s.width || geom.h !== s.height) {
+    const openMap = new Uint8Array(nCells);
+    const advMap = new Int16Array(nCells);
+    for (let y = 0; y < s.height; y++) {
+      for (let x = 0; x < s.width; x++) {
+        const idx = y * s.width + x;
+        const myRaw = terrainDefence(terrain[idx]);
+        if (myRaw >= 255) continue;
+        let open = 0;
+        let adjDefSum = 0;
+        for (const [dx, dy] of [[0, -1], [1, 0], [0, 1], [-1, 0]]) {
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= s.width || ny >= s.height) continue;
+          const nd = terrainDefence(terrain[ny * s.width + nx]);
+          if (nd >= 255) continue;
+          open++;
+          adjDefSum += nd;
+        }
+        openMap[idx] = open;
+        const avgAdjDef = open > 0 ? adjDefSum / open : myRaw;
+        const relAdv = myRaw - avgAdjDef;
+        const chokeBonus = open <= 1 ? 22 : open === 2 ? 12 : open === 3 ? 4 : 0;
+        const recBonus = RECOVERY.has(terrain[idx]) ? 18 : 0;
+        advMap[idx] = Math.round(myRaw * 1.1 + relAdv * 0.6 + chokeBonus + recBonus);
       }
-      openMap[idx] = open;
-      const avgAdjDef = open > 0 ? adjDefSum / open : myRaw;
-      const relAdv = myRaw - avgAdjDef;
-      const chokeBonus = open <= 1 ? 22 : open === 2 ? 12 : open === 3 ? 4 : 0;
-      const recBonus = RECOVERY.has(terrain[idx]) ? 18 : 0;
-      advMap[idx] = Math.round(myRaw * 1.1 + relAdv * 0.6 + chokeBonus + recBonus);
     }
+    geom = { w: s.width, h: s.height, openMap, advMap };
+    TERRAIN_GEOM_CACHE.set(terrain, geom);
   }
+  const { openMap, advMap } = geom;
+
+  const canPhysHit = (th: EnemyThreatInfo, x: number, y: number, idx: number): boolean => {
+    if (th.atkReach <= 0) return false;
+    if (th.atkMask) return th.atkMask[idx] === 1;
+    return Math.abs(th.unit.x - x) + Math.abs(th.unit.y - y) <= th.move + th.atkReach;
+  };
+
+  const canTacHit = (th: EnemyThreatInfo, x: number, y: number, idx: number): boolean => {
+    if (th.tacReach <= 0) return false;
+    if (th.tacMask) return th.tacMask[idx] === 1;
+    return Math.abs(th.unit.x - x) + Math.abs(th.unit.y - y) <= th.tacReach;
+  };
 
   const countThreats = (x: number, y: number, filter: 'all' | 'active' | 'sleeping') => {
+    const idx = y * s.width + x;
     let n = 0;
     for (const th of threats) {
       if (filter === 'active' && th.sleeping) continue;
       if (filter === 'sleeping' && !th.sleeping) continue;
       if ((th.unit.flags & UnitFlag.Confused) !== 0) continue;
-      const maxReach = Math.max(th.atkReach > 0 ? th.move + th.atkReach : 0, th.tacReach);
-      if (maxReach <= 0) continue;
-      const d = Math.abs(th.unit.x - x) + Math.abs(th.unit.y - y);
-      if (d <= maxReach) n++;
+      if (canPhysHit(th, x, y, idx) || canTacHit(th, x, y, idx)) n++;
     }
     return n;
   };
@@ -809,23 +939,96 @@ export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalM
   const activeAttackersAt = (x: number, y: number) => countThreats(x, y, 'active');
   const sleepingAttackersAt = (x: number, y: number) => countThreats(x, y, 'sleeping');
 
-  const elemHazardAt = (x: number, y: number, idx: number) => {
+  const elemHazardAt = (x: number, y: number, idx: number, unitIntel?: number) => {
     const t = terrain[idx];
-    if (RECOVERY.has(t)) return 0; // Village, fortress, barracks are immune to fire/water/rock.
+    const isRecovery = RECOVERY.has(t);
+    if (isRecovery && unitIntel === undefined) return 0; // Village, fortress, barracks are immune to fire/water/rock.
     let haz = 0;
     for (const th of threats) {
-      if (!th.elems.length) continue;
-      const d = Math.abs(th.unit.x - x) + Math.abs(th.unit.y - y);
-      if (d > th.tacReach) continue;
+      if ((th.unit.flags & UnitFlag.Confused) !== 0) continue;
+      if (!th.elems.length && !th.hasDebuff) continue;
+      if (!canTacHit(th, x, y, idx)) continue;
       let worst = 0;
-      for (const el of th.elems) {
-        if (!tacticTerrainOk(el, t)) continue;
-        const pts = el === 1 ? (rain ? 38 : 24) : el === 0 ? (t === TERRAIN_FOREST ? 30 : 20) : 18;
-        if (pts > worst) worst = pts;
+      if (!isRecovery && th.elems.length) {
+        for (const el of th.elems) {
+          if (!tacticTerrainOk(el, t)) continue;
+          const pts = el === 1 ? (rain ? 38 : 24) : el === 0 ? (t === TERRAIN_FOREST ? 30 : 20) : 18;
+          if (pts > worst) worst = pts;
+        }
+      }
+      if (unitIntel !== undefined) {
+        const intelDiff = th.unit.intel - unitIntel;
+        if (worst > 0) {
+          const intelMul = Math.max(0.7, Math.min(2.4, 1.0 + (intelDiff > 0 ? intelDiff * 0.022 : intelDiff * 0.008)));
+          worst = Math.round(worst * intelMul);
+        }
+        // Confusion ignores terrain immunity and scales steeply against low-intel frontliners (e.g. 장비 vs 진궁)!
+        if (th.hasDebuff && intelDiff >= 16) {
+          const confPts = Math.min(34, Math.round((intelDiff - 10) * 0.45));
+          worst = Math.max(worst, confPts) + (worst > 0 ? Math.round(confPts * 0.35) : 0);
+        }
       }
       haz += worst;
     }
-    return Math.min(haz, 140);
+    return Math.min(haz, unitIntel !== undefined ? 260 : 140);
+  };
+
+  const unitDefCache = new Map<number, number>();
+  const incomingDamageAt = (u: BattleUnit, x: number, y: number, idx: number, activeOnly = false): number => {
+    const t = terrain[idx];
+    const isRecovery = RECOVERY.has(t);
+    let uDef = unitDefCache.get(u.slot);
+    if (uDef === undefined) {
+      uDef = defencePower(unitToOfficer(u), u.morale, lookup);
+      unitDefCache.set(u.slot, uDef);
+    }
+    const resistsTac = u.cls === CLASS_SORCERER || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+    const meleeHits: number[] = [];
+    let rangedOrTacSum = 0;
+
+    for (const th of threats) {
+      if (activeOnly && th.sleeping) continue;
+      if ((th.unit.flags & UnitFlag.Confused) !== 0) continue;
+      let physDmg = 0;
+      if (canPhysHit(th, x, y, idx)) {
+        if (th.atkPower < 0) {
+          th.atkPower = th.atkReach > 0 ? attackPower(unitToOfficer(th.unit), th.unit.morale, lookup) : 0;
+        }
+        physDmg = physicalDamage({
+          attack: th.atkPower,
+          defence: uDef,
+          attackerClass: th.unit.cls,
+          defenderClass: u.cls,
+          defenderTerrain: t,
+          defenderHp: u.troops,
+          counter: false,
+        });
+      }
+      let tacDmg = 0;
+      if (!isRecovery && th.elems.length && canTacHit(th, x, y, idx)) {
+        const pc = th.unit.intel + Math.trunc((th.unit.level * th.unit.intel) / 50);
+        const pt = Math.trunc((u.level * u.intel) / 50);
+        for (const el of th.elems) {
+          if (!tacticTerrainOk(el, t)) continue;
+          let v = (((th.bestElemPower + 1) * 4 + el) * 50 + pc) * 2 - pt - u.intel;
+          if ((el === 0 && t === TERRAIN_FOREST) || (el === 1 && rain)) v += v >> 2;
+          if (resistsTac) v = Math.trunc(v / 2);
+          if (v > tacDmg) tacDmg = Math.max(40, v);
+        }
+      }
+      const best = Math.max(physDmg, tacDmg);
+      if (best <= 0) continue;
+      // Melee-only enemies compete for the tile's orthogonal neighbor slots (chokepoints limit simultaneous melee hits!).
+      const isMeleeOnly = th.atkReach === 1 && tacDmg < physDmg;
+      if (isMeleeOnly) meleeHits.push(best);
+      else rangedOrTacSum += best;
+    }
+
+    if (meleeHits.length > 1) meleeHits.sort((a, b) => b - a);
+    const meleeCap = Math.max(1, openMap[idx] || 4);
+    let meleeSum = 0;
+    for (let i = 0; i < Math.min(meleeHits.length, meleeCap); i++) meleeSum += meleeHits[i];
+    return meleeSum + rangedOrTacSum;
   };
 
   const openNeighborsAt = (x: number, y: number) => openMap[y * s.width + x] ?? 4;
@@ -841,6 +1044,7 @@ export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalM
     activeAttackersAt,
     sleepingAttackersAt,
     elemHazardAt,
+    incomingDamageAt,
     openNeighborsAt,
     terrainAdvantageAt,
   };
@@ -1000,7 +1204,7 @@ function tacticalAdvanceOrder(
   const curIdx = u.y * s.width + u.x;
   const curEnemyDist = minEnemyDist(s, u);
   const curDef = tmap.defAt(curIdx);
-  const curHaz = tmap.elemHazardAt(u.x, u.y, curIdx);
+  const curHaz = tmap.elemHazardAt(u.x, u.y, curIdx, u.intel);
   const curAtk = tmap.attackersAt(u.x, u.y);
 
   // Already in attack range: stay on a tactic-immune recovery tile (village/fortress/barracks); otherwise attack normally!
@@ -1050,7 +1254,7 @@ function tacticalAdvanceOrder(
     const t = terrain[c.idx];
     const def = Math.max(0, tmap.defAt(c.idx));
     const clsAff = classTerrainBonus(u.cls, t);
-    const haz = tmap.elemHazardAt(c.x, c.y, c.idx);
+    const haz = tmap.elemHazardAt(c.x, c.y, c.idx, u.intel);
     const atk = tmap.attackersAt(c.x, c.y);
     const ed = minEnemyDist(s, c);
     const canHit = myReach > 0 && ed <= myReach;
@@ -1309,7 +1513,7 @@ function decideFarming(
             const dPen = dist(u, c) * 2;
             if (!tmap) return -dPen;
             const def = Math.max(0, tmap.defAt(idx));
-            const haz = tmap.elemHazardAt(c.x, c.y, idx);
+            const haz = tmap.elemHazardAt(c.x, c.y, idx, u.intel);
             const atk = tmap.attackersAt(c.x, c.y);
             return def * 0.5 - haz - atk * 10 - dPen;
           };
@@ -1620,6 +1824,36 @@ export function decideActions(
     }
   }
 
+  // Emergency HP heal pass for critically wounded non-leader frontliners (<55% HP) so supports/casters
+  // cast actual HP heals (#24..#29) instead of +0 HP morale buffs (#21 격려) while frontliners are dying!
+  const criticalAllies = allies
+    .filter((a) => !protectedUnits.some((p) => p.slot === a.slot) && ratio(a) < 0.55)
+    .sort((a, b) => ratio(a) - ratio(b));
+  if (criticalAllies.length) {
+    const healedSlots = new Set<number>();
+    for (const u of s.ours) {
+      if (actions.length >= MAX_ACTIONS) break;
+      if (usedCasters.has(u.slot) || !needsExp(u) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
+      const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+      const isCaster = isSupport || u.cls === CLASS_SORCERER;
+      if (!isCaster) continue;
+      const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
+      const hpHeals = avail.filter((t) => t >= 24 && t <= 29).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+      for (const t of hpHeals) {
+        const target = unitsInShape(u, TACTIC_POWER[t] | 0x80, true)
+          .filter((a) => !healedSlots.has(a.slot) && criticalAllies.some((ca) => ca.slot === a.slot) && canHeal(a, t))
+          .sort((a, b) => ratio(a) - ratio(b))[0];
+        if (target) {
+          const exp = isSupport ? 12 : 8;
+          actions.push({ slot: u.slot, tactic: t, target: target.slot, exp, text: `${u.name}: [선봉 긴급 치유] #${t} → ${target.name} (+${exp} EXP)` });
+          usedCasters.add(u.slot);
+          healedSlots.add(target.slot);
+          break;
+        }
+      }
+    }
+  }
+
   if (inFinishPhase(s, params)) return actions;
   const inEarlyCombat = s.enemies.length > params.spareEnemies;
   if (inEarlyCombat && !params.allowEarlyFarm) return actions;
@@ -1634,8 +1868,11 @@ export function decideActions(
 
     const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
     const singleHeals = avail.filter((t) => t >= 21 && t <= 29).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+    const hpHealsOnly = singleHeals.filter((t) => t >= 24);
     const areaHeals = avail.filter((t) => t >= 30 && t <= 35).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
-    const debuffs = avail.filter((t) => t >= 15 && t <= 20).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+    const debuffs = avail
+      .filter((t) => t >= 15 && t <= 20)
+      .sort((a, b) => (!inEarlyCombat ? (a <= 17 ? 0 : 1) - (b <= 17 ? 0 : 1) : 0) || TACTIC_MP[a] - TACTIC_MP[b]);
 
     // During early combat when allowEarlyFarm is on, let melee attackers fight unless they are support/casters.
     if (inEarlyCombat && !isSupport && u.cls !== 15) continue;
@@ -1643,6 +1880,14 @@ export function decideActions(
 
     const trySupport = (): TacticAction | null => {
       const exp = isSupport ? 12 : 8;
+      if (anyAllyHurt) {
+        for (const t of hpHealsOnly) {
+          const needy = unitsInShape(u, TACTIC_POWER[t] | 0x80, true)
+            .filter((a) => ratio(a) < 0.75 && canHeal(a, t))
+            .sort((a, b) => ratio(a) - ratio(b))[0];
+          if (needy) return { slot: u.slot, tactic: t, target: needy.slot, exp, text: `${u.name}: 책략 치유 #${t} → ${needy.name} (+${exp} EXP)` };
+        }
+      }
       for (const t of singleHeals) {
         const needy = unitsInShape(u, TACTIC_POWER[t] | 0x80, true).find((a) => canHeal(a, t));
         if (needy) return { slot: u.slot, tactic: t, target: needy.slot, exp, text: `${u.name}: 책략 #${t} → ${needy.name} (+${exp} EXP)` };
@@ -1656,7 +1901,8 @@ export function decideActions(
     };
     const tryDebuff = (): TacticAction | null => {
       for (const t of debuffs) {
-        const foe = unitsInShape(u, TACTIC_POWER[t] | 0x80, false)[0];
+        const foes = unitsInShape(u, TACTIC_POWER[t] | 0x80, false);
+        const foe = !inEarlyCombat && t >= 18 ? foes.find((e) => e.morale > 45) : foes[0];
         if (foe) return { slot: u.slot, tactic: t, target: foe.slot, exp: 8, text: `${u.name}: 방해 책략 #${t} → ${foe.name} (+8 EXP)` };
       }
       return null;

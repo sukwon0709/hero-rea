@@ -977,5 +977,187 @@ describe('multi-turn lookahead planner', () => {
     expect(vipOrder.mode === 1 || vipOrder.mode === 3).toBe(false);
     expect(res.best.leaderDeathRate).toBe(0);
   });
+
+  it('scales tactic hazard by target unit intel and respects exact terrain-cost enemy cavalry reach', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 8;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 10;
+    ds[0xe198] = 1;
+    ds[0xe199] = 20;
+    ds[0x3ad5] = 0b111; // slots 0, 1, 2
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, intel: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = slot < 15 ? 7 : 1;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 90;
+      ds[o + 0x1a] = intel;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 1, 2, 5, 1, 14, 1500, 10, 68); // leader
+    putU(1, 2, 5, 5, 6, 14, 1600, 10, 38); // low-intel cavalry (장비-type)
+    putU(2, 3, 5, 6, 15, 14, 1200, 40, 88); // high-intel caster (간옹-type)
+    // Enemy high-intel sorcerer at (7, 5) with water + confusion
+    putU(15, 10, 7, 5, 15, 15, 1400, 40, 88);
+    // Enemy cavalry at (10, 2) separated from (8, 2) by a full vertical wall of mountains at x=9
+    putU(16, 11, 10, 2, 6, 15, 1500, 0, 50);
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    s.learnTable[5 * 19 + 15] = 1; // water tactic
+    s.learnTable[15 * 19 + 15] = 1; // confusion tactic
+
+    const terrain = new Uint8Array(14 * 10);
+    for (let y = 0; y < 10; y++) terrain[y * 14 + 9] = 2; // mountain wall blocking enemy cavalry at x=10!
+
+    const tmap = buildTacticalMap(s, terrain, { exactReach: true });
+    const lowIntelHaz = tmap.elemHazardAt(5, 5, 5 * 14 + 5, 38);
+    const highIntelHaz = tmap.elemHazardAt(5, 5, 5 * 14 + 5, 88);
+    expect(lowIntelHaz).toBeGreaterThan(highIntelHaz * 1.5);
+    // Exact terrain-cost reach knows enemy cavalry at (10,2) cannot cross the mountain wall at x=9 to reach (7,2)!
+    expect(tmap.attackersAt(7, 2)).toBe(1); // only sorcerer at (7,5), NOT blocked cavalry at (10,2)
+  });
+
+  it('retreats a wounded frontline cavalry hero out of a 4-enemy kill zone instead of trading its life for damage', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 9;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 12;
+    ds[0xe198] = 3;
+    ds[0xe199] = 25;
+    ds[0x3ad5] = 0b1111; // slots 0..3
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, intel: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = slot < 15 ? 7 : 1;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 90;
+      ds[o + 0x1a] = intel;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 1, 1, 4, 1, 15, 2200, 20, 68); // healthy leader in rear
+    // Wounded low-intel frontline cavalry at (7, 6) with only 480 HP facing 4 strong enemies!
+    putU(1, 2, 7, 6, 6, 15, 480, 0, 38);
+    putU(2, 3, 5, 5, 1, 15, 2200, 10, 70); // healthy infantry screen
+    putU(3, 4, 2, 6, 18, 15, 1600, 40, 80); // supply healer next to rear village (1, 6)
+    // 4 nearby enemies ready to focus-kill slot 1 if it stays forward
+    putU(15, 10, 10, 6, 7, 16, 2200, 0, 60);
+    putU(16, 11, 9, 5, 6, 15, 1800, 0, 48);
+    putU(17, 12, 9, 7, 6, 15, 1800, 0, 48);
+    putU(18, 13, 10, 5, 15, 15, 1500, 40, 86);
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    s.learnTable[5 * 19 + 15] = 1;
+    s.learnTable[24 * 19 + 18] = 1;
+
+    const terrain = new Uint8Array(16 * 12);
+    terrain[6 * 16 + 1] = 8; // safe rear village adjacent to healer (2, 6)
+    terrain[5 * 16 + 4] = 1; // forest cover for screen
+    terrain[6 * 16 + 4] = 1; // forest blocking enemy cavalry straight chase
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 2 });
+    expect(res.best.avgAllyDeaths).toBe(0);
+    const cavOrder = res.orders.find((o) => o.slot === 1)!;
+    // Wounded cavalry must pull back west (tx < 7) rather than diving east into the 4-enemy pack!
+    expect(cavOrder.tx).toBeLessThan(7);
+  });
+
+  it('safely farms EXP around 군악대 when only the lone boss remains with many turns left, then finishes decisively in inFinish', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 11;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 10;
+    ds[0xe198] = 6; // turn 6 of 26 -> 19 turns left (plenty for safe EXP farming!)
+    ds[0xe199] = 26;
+    ds[0x3ad5] = 0b1111; // slots 0..3
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 82;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    // Healthy squad in '+' cross around 군악대 (slot 1 at 4,5) with area heals learned
+    putU(0, 1, 4, 4, 1, 15, 2200, 30, 7); // leader
+    putU(1, 2, 4, 5, 12, 15, 1600, 40, 7); // 군악대
+    putU(2, 3, 3, 5, 15, 15, 1500, 45, 7); // sorcerer
+    putU(3, 4, 5, 5, 6, 15, 2100, 0, 7); // cavalry fighter
+    // Lone static boss on fortress at (10,5) with low HP (killable in 1 hit if rushed!)
+    putU(15, 10, 10, 5, 0, 15, 300, 0, 2);
+
+    const sFarm = parseState(file)!;
+    sFarm.learnTable.fill(0xff);
+    sFarm.learnTable[30 * 19 + 12] = 1; // 군악대 area heal #30
+    sFarm.learnTable[30 * 19 + 15] = 1; // sorcerer area heal #30
+
+    const terrain = new Uint8Array(14 * 10);
+    terrain[5 * 14 + 10] = 13; // fortress under boss
+
+    const resFarm = planTurn(sFarm, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2 });
+    // Should choose safe EXP farming (not ending the battle 19 turns early!) and fire area-heal farming tactics!
+    expect(resFarm.best.winRate).toBe(0);
+    expect(resFarm.actions.length).toBeGreaterThanOrEqual(2);
+    expect(resFarm.best.avgExp).toBeGreaterThanOrEqual(32);
+
+    // Now advance to turn 21 of 26 (only 4 turns left -> inFinish!) -> must decisively finish the boss!
+    ds[0xe198] = 21;
+    const sFin = parseState(file)!;
+    sFin.learnTable.fill(0xff);
+    sFin.learnTable[30 * 19 + 12] = 1;
+    sFin.learnTable[30 * 19 + 15] = 1;
+    const resFin = planTurn(sFin, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2 });
+    expect(resFin.reason).toContain('[돌파]');
+    expect(resFin.best.winRate).toBeGreaterThan(0.5);
+  });
 });
+
 
