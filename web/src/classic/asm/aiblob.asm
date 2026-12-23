@@ -6,25 +6,27 @@
 ; zero-player mode is on (DS:0x3a3c bit 0), and only when the page has turned the custom AI on:
 ;
 ;   AIORDER.BIN  written by the page:
-;                  legacy: byte 0 = seq (0xff = off), bytes 1..210 = 15 player unit records (DS:0xe2a2)
-;                  extended: byte 0 = seq, bytes 1..210 = player unit records,
-;                            byte 211 = actionCount (0..15),
-;                            bytes 212.. = actionCount * { u8 casterSlot, u8 tacticId, u8 targetSlot }
-;                            optional trailing item queue:
-;                            u8 itemCount (0..15),
-;                            itemCount * 10 bytes:
-;                              { u8 userSlot (0..14, or 0xfe = area continuation),
-;                                u8 itemIdx (0..7), u8 itemId, u8 targetSlot (0..14),
-;                                u16 hpAdd, u16 maxHp, u8 moraleAdd, u8 flags (bit 0 = cure confuse) }
+;     legacy:   byte 0 = seq (0xff = off), bytes 1..210 = 15 player unit records (DS:0xe2a2)
+;     extended: + tacticCount (0..15), tacticCount * 12 bytes (pure DGROUP, no unverified far calls):
+;                 { u8 casterSlot (0..14, or 0xfe = area continuation),
+;                   u8 mpCost, u8 expAdd, u8 targetSlot (0..44),
+;                   u16 hpAdd, u16 maxHp, u8 moraleAdd, u8 moraleSub, u8 flagSet, u8 flagClr }
+;               + optional itemCount (0..15), itemCount * 10 bytes:
+;                 { u8 userSlot (0..14, or 0xfe = area continuation),
+;                   u8 itemIdx (0..7), u8 itemId, u8 targetSlot (0..14),
+;                   u16 hpAdd, u16 maxHp, u8 moraleAdd, u8 flags (bit 0 = cure confuse) }
+;               + optional moveCount (0..15), moveCount * 3 bytes (executed BEFORE tactics & items):
+;                 { u8 slot (0..14), u8 destX, u8 destY }
 ;   AISTATE.BIN  written here: byte 0 = sequence number (1..127), then DGROUP:0000..fff0.
 ;
-; Every pass with the custom AI on: write AISTATE.BIN, then poll AIORDER.BIN once per timer tick
-; until its first byte is the new sequence number and length matches legacy, tactic-extended, or
-; tactic+item-extended packet. After copying the unit records into DGROUP:
-;   1) Any queued tactics are invoked via 1cb6:b2d6(caster, tactic) with DS:0xe51c = targetSlot.
-;   2) Any queued healing items are validated against the officer's live inventory in DGROUP
-;      (DS:0x7a94 + officer*0x2c + 0x23 + itemIdx == itemId), consumed (set to 0xff), user marked
-;      Acted (flag 0x80), and HP/morale/confusion updated directly in DGROUP clamped to maxHp/100.
+; Execution order after copying the 15 player unit records into DGROUP:
+;   1) Pre-moves: validate bounds & empty mapSeg:0x12c0[destY*W+destX] == 0xff, update unit x/y,
+;      mapSeg:unitAt, and Moved flag (0x40). Enables move-then-heal / move-then-item / exact tiles.
+;   2) Direct tactics: validate caster MP/status/flags, deduct MP, mark Acted (0x80), add EXP with
+;      level-up carry (<99), and apply ally-only heals/cures (target<15) or enemy-only debuffs
+;      (target>=15) directly in DGROUP — hardware-enforcing zero friendly-fire!
+;   3) Direct healing items: validate inventory slot == itemId, consume (0xff), mark Acted (0x80),
+;      and apply clamped HP/morale/confusion recovery directly in DGROUP.
 
 bits 16
 org 0
@@ -34,18 +36,22 @@ UNITBYTES   equ 14 * 15
 OFFICERS    equ 0x7a94
 OFF_SIZE    equ 0x2c
 OFF_CNT     equ 384
+MAP_W       equ 0xe194             ; DS:0xe194 = map width (u8)
+MAP_H       equ 0xe195             ; DS:0xe195 = map height (u8)
+MAP_SEG_VAR equ 0x677a             ; DS:0x677a = map scratch segment word
+UNITAT_OFF  equ 0x12c0             ; mapSeg:0x12c0 = unitAt[y * width + x]
 ACT_OFF     equ 1 + UNITBYTES      ; offset 211 in buf
 MAX_ACT     equ 15
-ACT_MAXB    equ 1 + MAX_ACT * 3    ; 46 bytes max for tactic action queue
+ACT_REC     equ 12
+ACT_MAXB    equ 1 + MAX_ACT * ACT_REC   ; 181 bytes max
 MAX_ITEM    equ 15
 ITEM_REC    equ 10
-ITEM_MAXB   equ 1 + MAX_ITEM * ITEM_REC ; 151 bytes max for healing-item queue
-MAX_PKT     equ 1 + UNITBYTES + ACT_MAXB + ITEM_MAXB
-TACTIC_MP   equ 0x44ec             ; DS:0x44ec = MP cost table (36 bytes)
-TACTIC_CNT  equ 36
-TARGET_VAR  equ 0xe51c             ; DS:0xe51c = AI target slot read by 1cb6:b2d6
-SEGOFF_1CB6 equ 0x313a - 0x1cb6    ; DGROUP -> segment 1cb6 (relocation-safe delta)
-TIMEOUT     equ 655                ; timer ticks (18.2 per second -> ~36s, supports up to 30s deep lookahead)
+ITEM_MAXB   equ 1 + MAX_ITEM * ITEM_REC ; 151 bytes max
+MAX_MOVE    equ 15
+MOVE_REC    equ 3
+MOVE_MAXB   equ 1 + MAX_MOVE * MOVE_REC ; 46 bytes max
+MAX_PKT     equ 1 + UNITBYTES + ACT_MAXB + ITEM_MAXB + MOVE_MAXB
+TIMEOUT     equ 655                ; timer ticks (18.2/s -> ~36s, supports up to 30s lookahead)
 
 entry:
     cmp byte [bp-3], 0
@@ -99,19 +105,20 @@ entry:
     ; accept legacy length (1 + UNITBYTES)
     cmp cx, 1 + UNITBYTES
     je .copy_legacy
-    ; or extended length (1 + UNITBYTES + 1 + actionCount * 3 [+ 1 + itemCount * 10])
+    ; extended: 1 + UNITBYTES + (1 + act*12) [+ (1 + item*10) [+ (1 + move*3)]]
     cmp cx, 1 + UNITBYTES + 1
     jb .next
     xor ax, ax
     mov al, [cs:buf + ACT_OFF]
     cmp al, MAX_ACT
     ja .next
-    mov dl, 3
-    mul dl                         ; AX = actionCount * 3
+    mov dl, ACT_REC
+    mul dl                         ; AX = actCount * 12
     add ax, 1 + UNITBYTES + 1      ; AX = end of tactic queue
     cmp cx, ax
     je .copy_tactics_only
-    mov bx, ax                     ; BX = offset of itemCount byte inside buf
+    ; parse item queue
+    mov bx, ax                     ; BX = item_off
     inc ax
     cmp cx, ax
     jb .next
@@ -124,15 +131,35 @@ entry:
     mov ah, ITEM_REC
     mul ah                         ; AX = itemCount * 10
     pop dx                         ; DX = BX + 1
+    add ax, dx                     ; AX = end of item queue
+    mov [cs:item_off], bx
+    cmp cx, ax
+    je .copy_no_moves
+    ; parse optional pre-move queue
+    mov bx, ax                     ; BX = move_off
+    inc ax
+    cmp cx, ax
+    jb .next
+    xor dx, dx
+    mov dl, [cs:buf + bx]          ; DL = moveCount
+    cmp dl, MAX_MOVE
+    ja .next
+    push ax                        ; save BX + 1
+    mov al, dl
+    mov ah, MOVE_REC
+    mul ah                         ; AX = moveCount * 3
+    pop dx                         ; DX = BX + 1
     add ax, dx                     ; AX = expected total length
     cmp cx, ax
     jne .next
-    mov [cs:item_off], bx
+    mov [cs:move_off], bx
     jmp short .copy_ext
 .copy_legacy:
     mov byte [cs:buf + ACT_OFF], 0
 .copy_tactics_only:
     mov word [cs:item_off], 0
+.copy_no_moves:
+    mov word [cs:move_off], 0
 .copy_ext:
     pop es                         ; ES = DGROUP
     push es
@@ -143,62 +170,249 @@ entry:
     mov cx, UNITBYTES
     cld
     rep movsb
-    ; execute optional direct tactic actions
+
+    ; 1) Execute optional pre-moves (pure DGROUP + mapSeg:unitAt, BEFORE tactics & items!)
+    mov bx, [cs:move_off]
+    or bx, bx
+    jz .exec_tactics
     xor cx, cx
-    mov cl, [cs:buf + ACT_OFF]
+    mov cl, [cs:buf + bx]          ; moveCount
+    or cx, cx
+    jz .exec_tactics
+    lea si, [buf + bx + 1]
+    push es
+    pop ds                         ; DS = DGROUP
+.move_loop:
+    push cx
+    push si
+    xor ax, ax
+    mov al, [cs:si]                ; slot
+    cmp al, 15
+    jae .skip_move
+    mov dl, [cs:si + 1]            ; destX
+    cmp dl, [MAP_W]
+    jae .skip_move
+    mov dh, [cs:si + 2]            ; destY
+    cmp dh, [MAP_H]
+    jae .skip_move
+    ; locate units[slot]
+    push ax                        ; save slot
+    mov cl, 14
+    mul cl
+    add ax, UNITS
+    mov di, ax                     ; DI = &units[slot]
+    pop ax                         ; AL = slot
+    cmp byte [di + 9], 2           ; status == Field
+    jne .skip_move
+    test byte [di + 0x0a], 0x82    ; neither Confused nor Acted
+    jnz .skip_move
+    ; skip if already on destination
+    cmp byte [di + 3], dl
+    jne .do_move
+    cmp byte [di + 4], dh
+    je .skip_move
+.do_move:
+    ; verify mapSeg != 0 and destination cell is empty (0xff)
+    mov bx, [MAP_SEG_VAR]
+    or bx, bx
+    jz .skip_move
+    push es
+    mov es, bx                     ; ES = mapSeg
+    push ax                        ; save AL = slot
+    mov al, dh                     ; destY
+    mul byte [MAP_W]               ; AX = destY * width
+    xor bh, bh
+    mov bl, dl                     ; destX
+    add bx, ax                     ; BX = destIdx
+    cmp byte [es:bx + UNITAT_OFF], 0xff
+    jne .move_abort
+    ; clear old cell if it holds our slot
+    mov al, [di + 4]               ; oldY
+    mul byte [MAP_W]
+    xor ch, ch
+    mov cl, [di + 3]               ; oldX
+    add ax, cx                     ; AX = oldIdx
+    push bx                        ; save destIdx
+    mov bx, ax
+    pop cx                         ; CX = destIdx
+    pop ax                         ; AL = slot
+    cmp byte [es:bx + UNITAT_OFF], al
+    jne .old_ok
+    mov byte [es:bx + UNITAT_OFF], 0xff
+.old_ok:
+    mov bx, cx                     ; BX = destIdx
+    mov [es:bx + UNITAT_OFF], al
+    mov [di + 3], dl               ; units[slot].x = destX
+    mov [di + 4], dh               ; units[slot].y = destY
+    or byte [di + 0x0a], 0x40      ; set Moved flag
+    pop es                         ; restore ES = DGROUP
+    jmp short .skip_move
+.move_abort:
+    pop ax
+    pop es
+.skip_move:
+    pop si
+    pop cx
+    add si, MOVE_REC
+    dec cx
+    jnz .move_loop
+
+    ; 2) Execute direct tactic effects purely in DGROUP (NO unverified MAIN.EXE far calls!)
+.exec_tactics:
+    xor cx, cx
+    mov cl, [cs:buf + ACT_OFF]     ; tacticCount
     or cx, cx
     jz .exec_items
-    mov ax, es
-    sub ax, SEGOFF_1CB6
-    mov [cs:b2d6_seg], ax
     mov si, buf + ACT_OFF + 1
+    mov byte [cs:act_ok], 0
+    push es
+    pop ds                         ; DS = DGROUP
 .act_loop:
     push cx
     push si
     xor ax, ax
-    mov al, [cs:si]                ; casterSlot
+    mov al, [cs:si]                ; casterSlot (0..14) or 0xfe (area continuation)
+    cmp al, 0xfe
+    je .act_cont
+    mov byte [cs:act_ok], 0
     cmp al, 15
     jae .skip_act
-    xor bx, bx
-    mov bl, [cs:si + 1]            ; tacticId
-    cmp bl, TACTIC_CNT
-    jae .skip_act
+    ; verify targetSlot < 45 and target status == Field before spending MP
     xor dx, dx
-    mov dl, [cs:si + 2]            ; targetSlot
-    push es
-    pop ds                         ; DS = DGROUP
-    ; check unit status == Field (2) and neither Confused (0x02) nor Acted (0x80)
-    push ax
+    mov dl, [cs:si + 3]            ; targetSlot
+    cmp dl, 45
+    jae .skip_act
+    push ax                        ; save casterSlot
+    mov ax, dx
     mov cl, 14
     mul cl
     add ax, UNITS
-    mov di, ax                     ; DI = &units[caster]
-    pop ax
+    mov bx, ax                     ; BX = &units[targetSlot]
+    pop ax                         ; restore casterSlot
+    cmp byte [bx + 9], 2
+    jne .skip_act
+    ; verify caster status == Field, not Confused/Acted, and MP >= mpCost
+    mov cl, 14
+    mul cl
+    add ax, UNITS
+    mov di, ax                     ; DI = &units[casterSlot]
     cmp byte [di + 9], 2
     jne .skip_act
     test byte [di + 0x0a], 0x82
     jnz .skip_act
-    ; check unit MP >= DS:0x44ec[tacticId]
-    mov cl, [bx + TACTIC_MP]
-    cmp byte [di + 0x0d], cl
+    mov bl, [cs:si + 1]            ; mpCost
+    cmp byte [di + 0x0d], bl
     jb .skip_act
-    ; set target slot and call 1cb6:b2d6(caster, tactic)
-    mov [TARGET_VAR], dl
-    push bp
-    push es
-    push ds
-    push ax                        ; arg1: caster (pushed first, pascal)
-    push bx                        ; arg2: tactic (pushed second, pascal)
-    call far [cs:b2d6_ptr]
-    pop ds
-    pop es
-    pop bp
+    ; deduct MP and mark caster Acted (0x80)
+    sub byte [di + 0x0d], bl
+    or byte [di + 0x0a], 0x80
+    mov byte [cs:act_ok], 1
+    ; add expAdd with level-up carry (<99) to officers[caster]
+    mov dl, [cs:si + 2]            ; expAdd
+    or dl, dl
+    jz .apply_act
+    mov ax, [di]                   ; u16 caster officer id
+    cmp ax, OFF_CNT
+    jae .apply_act
+    push dx
+    mov cx, OFF_SIZE
+    mul cx
+    pop dx
+    add ax, OFFICERS
+    mov bx, ax                     ; BX = &officers[caster]
+    cmp byte [bx + 0x21], 99       ; level >= 99 -> no EXP
+    jae .apply_act
+    mov al, [bx + 0x22]            ; curExp
+    add al, dl
+    cmp al, 100
+    jb .store_exp
+    sub al, 100
+    inc byte [bx + 0x21]           ; level++
+.store_exp:
+    mov [bx + 0x22], al
+    jmp short .apply_act
+.act_cont:
+    cmp byte [cs:act_ok], 1
+    jne .skip_act
+.apply_act:
+    xor ax, ax
+    mov al, [cs:si + 3]            ; targetSlot
+    cmp al, 45
+    jae .skip_act
+    push ax                        ; save targetSlot for side check
+    mov cl, 14
+    mul cl
+    add ax, UNITS
+    mov di, ax                     ; DI = &units[targetSlot]
+    pop dx                         ; DL = targetSlot
+    cmp byte [di + 9], 2
+    jne .skip_act
+    cmp dl, 15
+    jae .act_enemy_only
+    ; --- Ally target (slot < 15): ONLY positive heals/cures allowed (zero friendly-fire!) ---
+    mov ax, [di]                   ; u16 target officer id
+    cmp ax, OFF_CNT
+    jae .act_ally_morale
+    mov cx, OFF_SIZE
+    mul cx
+    add ax, OFFICERS
+    mov bx, ax                     ; BX = &officers[target]
+    mov dx, [cs:si + 4]            ; hpAdd
+    or dx, dx
+    jz .act_ally_morale
+    mov cx, [cs:si + 6]            ; maxHp
+    mov ax, [bx + 0x1e]
+    add ax, dx
+    jc .act_hp_cap
+    cmp ax, cx
+    jbe .act_hp_store
+.act_hp_cap:
+    mov ax, cx
+.act_hp_store:
+    mov [bx + 0x1e], ax
+.act_ally_morale:
+    mov al, [cs:si + 8]            ; moraleAdd
+    or al, al
+    jz .act_ally_clr
+    add al, [di + 0x0c]
+    jc .act_m_cap
+    cmp al, 100
+    jbe .act_m_store
+.act_m_cap:
+    mov al, 100
+.act_m_store:
+    mov [di + 0x0c], al
+.act_ally_clr:
+    mov al, [cs:si + 11]           ; flagClr (e.g. 0x02 = cure Confused)
+    or al, al
+    jz .skip_act
+    not al
+    and [di + 0x0a], al
+    jmp short .skip_act
+.act_enemy_only:
+    ; --- Enemy target (slot 15..44): ONLY debuffs (moraleSub, flagSet) allowed ---
+    mov al, [cs:si + 9]            ; moraleSub
+    or al, al
+    jz .act_enemy_flag
+    mov bl, [di + 0x0c]
+    sub bl, al
+    jnc .act_em_store
+    xor bl, bl
+.act_em_store:
+    mov [di + 0x0c], bl
+.act_enemy_flag:
+    mov al, [cs:si + 10]           ; flagSet (e.g. 0x02 = Confused)
+    or al, al
+    jz .skip_act
+    or [di + 0x0a], al
 .skip_act:
     pop si
     pop cx
-    add si, 3
+    add si, ACT_REC
     dec cx
     jnz .act_loop
+
+    ; 3) Execute direct healing items purely in DGROUP
 .exec_items:
     mov bx, [cs:item_off]
     or bx, bx
@@ -374,9 +588,9 @@ read_orders:
 seq:      db 0
 tick:     dw 0
 item_off: dw 0
+move_off: dw 0
+act_ok:   db 0
 item_ok:  db 0
-b2d6_ptr: dw 0xb2d6
-b2d6_seg: dw 0
 sname:    db 'AISTATE.BIN', 0
 oname:    db 'AIORDER.BIN', 0
 buf:      times MAX_PKT + 1 db 0

@@ -28,6 +28,7 @@ import {
   type FocusRule,
   type ItemAction,
   type LeaderRole,
+  type PreMove,
   type MidCombatMode,
   type Order,
   type Strategy,
@@ -627,7 +628,11 @@ export function simulateBattle(
   scenario: BattleScenario,
   strategy: Strategy,
   seed = 7,
-  decider?: (bs: BattleState, terrain: Uint8Array, st: Strategy) => { orders: Order[]; actions: TacticAction[]; itemActions?: ItemAction[] },
+  decider?: (
+    bs: BattleState,
+    terrain: Uint8Array,
+    st: Strategy,
+  ) => { orders: Order[]; actions: TacticAction[]; itemActions?: ItemAction[]; preMoves?: PreMove[] },
 ): SimMetrics {
   const rng = new Rng(seed);
   const units: Unit[] = Array.from({ length: UNIT_SLOTS }, (_, i) => newUnit(i));
@@ -757,6 +762,23 @@ export function simulateBattle(
       u.tx = o.tx;
       u.ty = o.ty;
       u.mode = o.mode;
+    }
+
+    const preMoves = picked?.preMoves ?? [];
+    for (const pm of preMoves) {
+      const u = units[pm.slot];
+      if (!u || pm.slot < 0 || pm.slot >= PLAYER_SLOTS) continue;
+      if (u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) continue;
+      if (pm.x < 0 || pm.y < 0 || pm.x >= state.width || pm.y >= state.height) continue;
+      if (u.x === pm.x && u.y === pm.y) continue;
+      const destIdx = pm.y * state.width + pm.x;
+      if (state.unitAt[destIdx] !== NONE) continue;
+      const oldIdx = u.y * state.width + u.x;
+      if (state.unitAt[oldIdx] === u.slot) state.unitAt[oldIdx] = NONE;
+      u.x = pm.x;
+      u.y = pm.y;
+      state.unitAt[destIdx] = u.slot;
+      u.flags |= UnitFlag.Moved;
     }
 
     const actions = picked ? picked.actions : decideActions(bs, strategy, orders);

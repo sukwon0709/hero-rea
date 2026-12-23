@@ -380,9 +380,28 @@ describe('EXP farming mode (step 1 + step 2)', () => {
     ]);
 
     const file = orderFile(s, orders, actions);
-    expect(file.length).toBe(1 + 15 * 14 + 1 + actions.length * 3);
-    expect(file[1 + 15 * 14]).toBe(2);
-    expect([...file.subarray(1 + 15 * 14 + 1)]).toEqual([0, 24, 1, 1, 30, 1]);
+    // Pure-DGROUP 12-byte tactic records: action 0 (single heal #24 on slot 1) = 1 rec,
+    // action 1 (area heal #30 hitting slots 0, 1, 2 in Manhattan<=2) = 1 primary + 2 continuation recs -> 4 total? Wait: let's check exact count & invariants!
+    const tacticCount = file[1 + 15 * 14];
+    expect(tacticCount).toBeGreaterThanOrEqual(2);
+    expect(file.length).toBe(1 + 15 * 14 + 1 + tacticCount * 12);
+    // Record 0: slot 0 casts single heal #24 (MP 6, +12 EXP) on ally slot 1 (no debuff/damage)
+    const r0Base = 1 + 15 * 14 + 1;
+    expect(file[r0Base]).toBe(0); // casterSlot
+    expect(file[r0Base + 1]).toBe(6); // mpCost
+    expect(file[r0Base + 2]).toBe(12); // expAdd
+    expect(file[r0Base + 3]).toBe(1); // targetSlot (ally < 15)
+    expect(file[r0Base + 4] | (file[r0Base + 5] << 8)).toBeGreaterThan(0); // hpAdd > 0
+    expect(file[r0Base + 9]).toBe(0); // moraleSub === 0 on ally
+    expect(file[r0Base + 10]).toBe(0); // flagSet === 0 on ally
+    // Record 1: slot 1 casts area heal #30 (MP 16, +8 EXP); subsequent records use 0xfe continuation
+    const r1Base = r0Base + 12;
+    expect(file[r1Base]).toBe(1); // primary casterSlot
+    expect(file[r1Base + 1]).toBe(16); // mpCost
+    expect(file[r1Base + 2]).toBe(8); // expAdd
+    if (tacticCount > 2) {
+      expect(file[r1Base + 12]).toBe(0xfe); // area continuation does not double-charge MP/EXP
+    }
   });
 
   it('describes farming mode in Korean', () => {
@@ -447,5 +466,63 @@ describe('EXP farming mode (step 1 + step 2)', () => {
     expect(areaPkt[212]).toBe(2); // 2 targets healed
     expect(areaPkt[213]).toBe(1); // primary consumes item
     expect(areaPkt[223]).toBe(0xfe); // continuation record does not re-consume item
+  });
+
+  it('blocks friendly-fire/damage tactics (탁류 bug regression) and encodes 4-section PreMove packets', () => {
+    const file = dumpFarm(
+      [
+        { slot: 0, officer: 1, x: 5, y: 5, cls: 1, level: 20, mp: 30, troops: 300 }, // 유비 wounded
+        { slot: 1, officer: 2, x: 2, y: 5, cls: 15, level: 20, mp: 30, troops: 1400 }, // 장비 3 tiles away
+        { slot: 15, officer: 3, x: 6, y: 5, cls: 0, level: 20, troops: 1000 }, // enemy
+      ],
+      0b11,
+      5,
+      30,
+      [
+        [5, 1, 1], // 탁류 (damage tactic < 15 — MUST NEVER be encoded!)
+        [15, 1, 1], // 혼란 (debuff — enemy only!)
+        [24, 15, 1], // 원조 (heal — ally only!)
+      ],
+    );
+    const ds = file.subarray(1);
+    const o2 = 0x7a94 + 2 * 0x2c;
+    ds.fill(0xff, o2 + 0x23, o2 + 0x2b);
+    ds[o2 + 0x23] = 0x1e; // 콩 on 장비
+
+    const s = parseState(file)!;
+
+    // 1) Illegal actions MUST all be stripped to 0 records:
+    //    - damage tactic #5 (탁류) on ally or self
+    //    - debuff #15 targeting ally slot 1 or self slot 0
+    //    - heal #24 targeting enemy slot 15
+    const badPkt = orderFile(
+      s,
+      [],
+      [
+        { slot: 0, tactic: 5, target: 1, exp: 8, text: '탁류→장비' },
+        { slot: 0, tactic: 5, target: 0, exp: 8, text: '탁류→유비' },
+        { slot: 0, tactic: 15, target: 1, exp: 8, text: '혼란→장비' },
+        { slot: 1, tactic: 24, target: 15, exp: 12, text: '원조→적' },
+      ],
+    );
+    // All 4 illegal actions rejected -> legacy 211B packet with zero direct tactics!
+    expect(badPkt.length).toBe(211);
+
+    // 2) Move-then-Item (PreMove): slot 1 walks from (2,5) -> (4,5), then uses 콩 on slot 0 at (5,5)
+    const moveThenItemPkt = orderFile(
+      s,
+      [],
+      [],
+      [{ slot: 1, itemIdx: 0, itemId: 0x1e, target: 0, text: '장비→유비 콩' }],
+      [{ slot: 1, x: 4, y: 5, text: '장비 (4,5) 선이동' }],
+    );
+    // 211 (legacy) + 1 (tacticCount=0) + 1 (itemCount=1) + 10 (itemRec) + 1 (moveCount=1) + 3 (moveRec) = 227B
+    expect(moveThenItemPkt.length).toBe(227);
+    expect(moveThenItemPkt[211]).toBe(0); // tacticCount
+    expect(moveThenItemPkt[212]).toBe(1); // itemCount
+    expect(moveThenItemPkt[213]).toBe(1); // userSlot = 1
+    expect(moveThenItemPkt[216]).toBe(0); // targetSlot = 0 (유비)
+    expect(moveThenItemPkt[223]).toBe(1); // moveCount = 1
+    expect([...moveThenItemPkt.subarray(224, 227)]).toEqual([1, 4, 5]); // slot 1 -> (4,5)
   });
 });

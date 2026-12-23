@@ -1,11 +1,18 @@
-// Dedicated Web Worker for non-blocking multi-turn lookahead planning (up to 5s/turn).
-// Keeps DOSBox rendering and audio smooth while planner.ts runs 2..6 ply rollouts.
+// Dedicated Web Worker for non-blocking multi-turn lookahead planning (up to 30s/turn).
+// Supports both full portfolio search ('plan') and parallel multi-seed verification ('eval').
 
 import type { BattleState, Strategy } from './commander';
-import { planTurn, type PlanResult } from './planner';
+import {
+  evaluatePlanCandidates,
+  planTurn,
+  type CandidatePlan,
+  type PlanResult,
+  type RolloutSummary,
+} from './planner';
 import type { StageIntel } from './stageintel';
 
-export interface PlannerWorkerRequest {
+export interface PlannerWorkerPlanRequest {
+  kind?: 'plan';
   id: number;
   state: BattleState;
   terrain: Uint8Array | null;
@@ -14,23 +21,60 @@ export interface PlannerWorkerRequest {
   maxDepth?: number;
   itemTable?: { value: number; type: number; name?: string }[] | null;
   stageIntel?: StageIntel | null;
+  portfolioVariant?: number;
 }
+
+export interface PlannerWorkerEvalRequest {
+  kind: 'eval';
+  id: number;
+  state: BattleState;
+  terrain: Uint8Array | null;
+  strategy: Strategy;
+  candidates: CandidatePlan[];
+  depth: number;
+  seeds: number[];
+  itemTable?: { value: number; type: number; name?: string }[] | null;
+  stageIntel?: StageIntel | null;
+}
+
+export type PlannerWorkerRequest = PlannerWorkerPlanRequest | PlannerWorkerEvalRequest;
 
 export interface PlannerWorkerResponse {
   id: number;
   result?: PlanResult;
+  summaries?: RolloutSummary[];
   error?: string;
 }
 
 self.onmessage = (ev: MessageEvent<PlannerWorkerRequest>) => {
-  const { id, state, terrain, strategy, budgetMs, maxDepth, itemTable, stageIntel } = ev.data;
+  const req = ev.data;
   try {
-    const items = itemTable ? (itemId: number) => itemTable[itemId] : undefined;
-    const result = planTurn(state, terrain, strategy, { budgetMs, maxDepth, items, stageIntel });
-    const msg: PlannerWorkerResponse = { id, result };
+    const items = req.itemTable ? (itemId: number) => req.itemTable![itemId] : undefined;
+    if (req.kind === 'eval') {
+      const summaries = evaluatePlanCandidates(
+        req.state,
+        req.terrain,
+        req.strategy,
+        req.candidates,
+        req.depth,
+        req.seeds,
+        { items, stageIntel: req.stageIntel },
+      );
+      const msg: PlannerWorkerResponse = { id: req.id, summaries };
+      self.postMessage(msg);
+      return;
+    }
+    const result = planTurn(req.state, req.terrain, req.strategy, {
+      budgetMs: req.budgetMs,
+      maxDepth: req.maxDepth,
+      items,
+      stageIntel: req.stageIntel,
+      portfolioVariant: req.portfolioVariant,
+    });
+    const msg: PlannerWorkerResponse = { id: req.id, result };
     self.postMessage(msg);
   } catch (e) {
-    const msg: PlannerWorkerResponse = { id, error: e instanceof Error ? e.message : String(e) };
+    const msg: PlannerWorkerResponse = { id: req.id, error: e instanceof Error ? e.message : String(e) };
     self.postMessage(msg);
   }
 };

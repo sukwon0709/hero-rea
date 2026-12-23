@@ -23,6 +23,7 @@ import {
   type BattleState,
   type ItemAction,
   type Order,
+  type PreMove,
   type Strategy,
   type TacticAction,
 } from './commander';
@@ -38,7 +39,13 @@ import { loadBattleMaps, type BattleMap } from './engine/battle/map';
 import type { Stage } from './formats/scenario';
 import { parseBakData } from './formats/tables';
 import type { GameFiles } from './gamefiles';
-import { planTurn, type PlanResult } from './planner';
+import {
+  DEFAULT_VERIFY_SEEDS,
+  planTurn,
+  type CandidatePlan,
+  type PlanResult,
+  type RolloutSummary,
+} from './planner';
 import type { PlannerWorkerRequest, PlannerWorkerResponse } from './planner.worker';
 import { analyzeStageIntel, describeStageIntel, parseChapterStages, type StageIntel } from './stageintel';
 
@@ -128,7 +135,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   let maps: BattleMap[] | null = null;
   let fallbackItems: { value: number; type: number; name?: string }[] | null | undefined;
   const chapterCache = new Map<number, Stage[] | null>();
-  let worker: Worker | null = null;
+  const workers: Worker[] = [];
   let workerReqId = 0;
   let lastSeq = -1;
   let busy = false;
@@ -200,35 +207,42 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     return analyzeStageIntel(s, stage);
   };
 
-  const ensureWorker = (): Worker | null => {
-    if (worker) return worker;
-    if (typeof Worker === 'undefined') return null;
+  const desiredWorkers = () => {
+    if (typeof Worker === 'undefined') return 0;
+    const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 2;
+    return Math.max(1, Math.min(6, hw - 1));
+  };
+
+  const ensureWorkerPool = (count: number): Worker[] => {
+    if (typeof Worker === 'undefined' || count <= 0) return [];
+    while (workers.length < count) {
+      try {
+        workers.push(new Worker(new URL('./planner.worker.ts', import.meta.url), { type: 'module' }));
+      } catch {
+        break;
+      }
+    }
+    return workers.slice(0, count);
+  };
+
+  const resetWorker = (w: Worker) => {
+    const idx = workers.indexOf(w);
+    if (idx >= 0) workers.splice(idx, 1);
     try {
-      worker = new Worker(new URL('./planner.worker.ts', import.meta.url), { type: 'module' });
-      return worker;
+      w.terminate();
     } catch {
-      return null;
+      // ignore
     }
   };
 
-  const runLookahead = (
-    s: BattleState,
-    mapTerrain: Uint8Array | null,
-    st: Strategy,
-    stageIntel: StageIntel | null,
-  ): Promise<PlanResult | null> => {
-    const safeBudget = Math.min(budgetMs, 29000);
-    const maxDepth = safeBudget >= 8000 ? 4 : 3;
-    const items = s.itemTable ?? getFallbackItems();
-    const w = ensureWorker();
-    if (!w) {
-      const lookup = items ? (id: number) => items[id] : undefined;
-      return Promise.resolve(planTurn(s, mapTerrain, st, { budgetMs: safeBudget, maxDepth, items: lookup, stageIntel }));
-    }
-    const id = ++workerReqId;
-    return new Promise<PlanResult | null>((resolve) => {
+  const callWorker = (
+    w: Worker,
+    req: PlannerWorkerRequest,
+    timeoutMs: number,
+  ): Promise<PlannerWorkerResponse | null> =>
+    new Promise<PlannerWorkerResponse | null>((resolve) => {
       let settled = false;
-      const done = (res: PlanResult | null) => {
+      const done = (res: PlannerWorkerResponse | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -237,33 +251,172 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         resolve(res);
       };
       const onMsg = (ev: MessageEvent<PlannerWorkerResponse>) => {
-        if (ev.data?.id !== id) return;
-        done(ev.data.result ?? null);
+        if (ev.data?.id !== req.id) return;
+        done(ev.data);
       };
       const onErr = () => {
-        worker?.terminate();
-        worker = null;
+        resetWorker(w);
         done(null);
       };
       const timer = setTimeout(() => {
-        worker?.terminate();
-        worker = null;
+        resetWorker(w);
         done(null);
-      }, safeBudget + 4000);
+      }, timeoutMs);
       w.addEventListener('message', onMsg);
       w.addEventListener('error', onErr);
-      const req: PlannerWorkerRequest = {
-        id,
-        state: s,
-        terrain: mapTerrain,
-        strategy: st,
-        budgetMs: safeBudget,
-        maxDepth,
-        itemTable: items,
-        stageIntel,
-      };
       w.postMessage(req);
     });
+
+  const candidateKey = (c: CandidatePlan) =>
+    c.orders.map((o) => `${o.slot}:${o.mode}:${o.target}:${o.tx},${o.ty}`).join(';') +
+    '|' +
+    c.actions.map((a) => `${a.slot}#${a.tactic}>${a.target}`).join(',') +
+    '|' +
+    c.itemActions.map((ia) => `${ia.slot}@${ia.itemIdx}:${ia.itemId}>${ia.target}`).join(',') +
+    '|' +
+    c.preMoves.map((m) => `${m.slot}>${m.x},${m.y}`).join(',');
+
+  const runLookahead = async (
+    s: BattleState,
+    mapTerrain: Uint8Array | null,
+    st: Strategy,
+    stageIntel: StageIntel | null,
+  ): Promise<PlanResult | null> => {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const safeBudget = Math.min(budgetMs, 29000);
+    const maxDepth = safeBudget >= 8000 ? 4 : 3;
+    const items = s.itemTable ?? getFallbackItems();
+    const wantWorkers = safeBudget >= 3000 ? desiredWorkers() : Math.min(1, desiredWorkers());
+    const pool = ensureWorkerPool(wantWorkers);
+
+    if (pool.length === 0) {
+      const lookup = items ? (id: number) => items[id] : undefined;
+      return planTurn(s, mapTerrain, st, { budgetMs: safeBudget, maxDepth, items: lookup, stageIntel });
+    }
+
+    // Single worker path (fast budgets < 3s or 1-core hosts)
+    if (pool.length === 1) {
+      const id = ++workerReqId;
+      const resp = await callWorker(
+        pool[0],
+        { kind: 'plan', id, state: s, terrain: mapTerrain, strategy: st, budgetMs: safeBudget, maxDepth, itemTable: items, stageIntel },
+        safeBudget + 4000,
+      );
+      return resp?.result ?? null;
+    }
+
+    // Multi-core Portfolio Parallel Search: run K diversified workers simultaneously, then 17-seed shootout!
+    const searchBudget = Math.max(1200, Math.floor(safeBudget * 0.84));
+    const responses = await Promise.all(
+      pool.map((w, idx) =>
+        callWorker(
+          w,
+          {
+            kind: 'plan',
+            id: ++workerReqId,
+            state: s,
+            terrain: mapTerrain,
+            strategy: st,
+            budgetMs: searchBudget,
+            maxDepth,
+            itemTable: items,
+            stageIntel,
+            portfolioVariant: idx,
+          },
+          searchBudget + 3500,
+        ),
+      ),
+    );
+    const valid = responses.map((r) => r?.result).filter((r): r is PlanResult => Boolean(r));
+    if (!valid.length) return null;
+
+    const totalEvaluated = valid.reduce((acc, r) => acc + r.evaluated, 0);
+    const maxDepthReached = Math.max(...valid.map((r) => r.depthReached));
+
+    // Deduplicate top candidates across all portfolio workers
+    const uniqCandidates: CandidatePlan[] = [];
+    const seen = new Set<string>();
+    for (const r of valid) {
+      const list = r.topCandidates?.length
+        ? r.topCandidates
+        : [{ label: 'worker', orders: r.orders, actions: r.actions, itemActions: r.itemActions, preMoves: r.preMoves }];
+      for (const c of list) {
+        const k = candidateKey(c);
+        if (!seen.has(k)) {
+          seen.add(k);
+          uniqCandidates.push(c);
+        }
+      }
+    }
+
+    // Pick initial best across workers; if >= 2 unique candidates and time remains, run parallel 17-seed shootout!
+    let winner = valid.reduce((a, b) => (b.best.score > a.best.score ? b : a));
+    let bestOrders = winner.orders;
+    let bestActions = winner.actions;
+    let bestItems = winner.itemActions;
+    let bestPreMoves = winner.preMoves;
+    let bestEval: RolloutSummary = winner.best;
+    let verifiedTag = '';
+
+    const elapsedSoFar = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    const remMs = safeBudget - elapsedSoFar;
+    const livePool = ensureWorkerPool(pool.length);
+    if (uniqCandidates.length >= 2 && remMs >= 250 && livePool.length >= 1) {
+      const topShoot = uniqCandidates.slice(0, Math.min(8, uniqCandidates.length));
+      const chunks: CandidatePlan[][] = Array.from({ length: Math.min(livePool.length, topShoot.length) }, () => []);
+      topShoot.forEach((c, i) => chunks[i % chunks.length].push(c));
+      const evalResps = await Promise.all(
+        chunks.map((chunk, i) =>
+          callWorker(
+            livePool[i],
+            {
+              kind: 'eval',
+              id: ++workerReqId,
+              state: s,
+              terrain: mapTerrain,
+              strategy: st,
+              candidates: chunk,
+              depth: maxDepthReached,
+              seeds: DEFAULT_VERIFY_SEEDS,
+              itemTable: items,
+              stageIntel,
+            },
+            Math.max(800, remMs + 1500),
+          ),
+        ),
+      );
+      const scoredShoot: { cand: CandidatePlan; ev: RolloutSummary }[] = [];
+      evalResps.forEach((resp, i) => {
+        if (!resp?.summaries) return;
+        resp.summaries.forEach((ev, j) => {
+          if (chunks[i][j]) scoredShoot.push({ cand: chunks[i][j], ev });
+        });
+      });
+      if (scoredShoot.length >= 2) {
+        scoredShoot.sort((a, b) => b.ev.score - a.ev.score);
+        bestOrders = scoredShoot[0].cand.orders;
+        bestActions = scoredShoot[0].cand.actions;
+        bestItems = scoredShoot[0].cand.itemActions;
+        bestPreMoves = scoredShoot[0].cand.preMoves;
+        bestEval = scoredShoot[0].ev;
+        verifiedTag = ' · 17시드 교차검증';
+      }
+    }
+
+    const totalMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    const coreReason = `${pool.length}코어 병렬 · 수읽기 ${maxDepthReached}턴(${maxDepthReached * 2}수) · ${totalMs}ms · ${totalEvaluated}개안${verifiedTag} · 유비 최소HP ${Math.round(bestEval.worstLeaderMinHpRatio * 100)}% · 피해 -${bestEval.avgAllyDmg}/적 -${bestEval.avgEnemyDmg} · +${bestEval.avgExp} EXP`;
+    return {
+      orders: bestOrders,
+      actions: bestActions,
+      itemActions: bestItems,
+      preMoves: bestPreMoves,
+      depthReached: maxDepthReached,
+      evaluated: totalEvaluated,
+      elapsedMs: totalMs,
+      best: bestEval,
+      baseline: winner.baseline,
+      reason: coreReason,
+    };
   };
 
   box.onchange = async () => {
@@ -444,6 +597,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       let orders: Order[];
       let actions: TacticAction[];
       let itemActions: ItemAction[];
+      let preMoves: PreMove[] = [];
       let planNote: string | null = null;
       if (lookaheadOn) {
         if (statusEl) statusEl.textContent = `${s.turn + 1}턴 정밀 수읽기 중... (최대 ${(Math.min(budgetMs, 29000) / 1000).toFixed(1)}초)`;
@@ -453,6 +607,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
           orders = planned.orders;
           actions = planned.actions;
           itemActions = planned.itemActions;
+          preMoves = planned.preMoves;
           planNote = planned.reason;
           if (statusEl) statusEl.textContent = planned.reason;
         } else {
@@ -466,7 +621,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         actions = decideActions(s, strategy, orders);
         itemActions = decideItemActions(s, orders, actions);
       }
-      await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions, itemActions));
+      await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions, itemActions, preMoves));
       lastSeq = s.seq;
       const { active } = resolveStrategy(s, strategy);
       const expSum = actions.reduce((acc, a) => acc + a.exp, 0);
@@ -474,6 +629,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const intelLines = describeStageIntel(stageIntel, s).map((l) => `  [전장] ${l}`);
       const turnInfo = s.turnLimit > 0 ? `${s.turn + 1}/${s.turnLimit}턴` : `${s.turn + 1}턴`;
       const badges: string[] = [];
+      if (preMoves.length) badges.push(`이동행동 ${preMoves.length}건`);
       if (actions.length) badges.push(`책략 ${actions.length}건, 예상 +${expSum} EXP`);
       if (itemActions.length) badges.push(`회복도구 ${itemActions.length}건`);
       write(
@@ -483,6 +639,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         ...adapted.notes.map((n) => `  [학습] ${n}`),
         ...mpWarnings,
         ...active.map((r) => `  [규칙] ${r.note || describeChanges(r)}`),
+        ...preMoves.map((m) => `  ${m.text}`),
         ...actions.map((a) => `  ${a.text}`),
         ...itemActions.map((ia) => `  ${ia.text}`),
         ...orders.map((o) => `  ${o.text}`),
