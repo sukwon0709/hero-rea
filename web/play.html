@@ -33,6 +33,13 @@
   </aside>
   <aside id="customai" class="customai" hidden>
     <label><input type="checkbox" /> <b>커스텀 AI</b></label>
+    <label title="실제 전투 엔진으로 1~3턴(2~6수) 앞을 미리 시뮬레이션해 유비 생존·지형·사정거리·경험치를 최적화합니다"><input type="checkbox" class="ailookahead" checked /> <b>선견 수읽기</b></label>
+    <select class="aibudget" aria-label="턴당 수읽기 시간">
+      <option value="500">0.5초/턴</option>
+      <option value="1500">1.5초/턴</option>
+      <option value="3000">3초/턴</option>
+      <option value="4600" selected>5초/턴</option>
+    </select>
     <span>자동전투 중에 이 페이지의 지휘 AI가 아군에게 명령합니다. 아래 <b>전략</b>에 원하는 전술을 적으면 Claude가 설정으로 바꿔 줍니다. 끄면 게임의 원래 AI가 움직입니다.</span>
     <details class="aiprompts">
       <summary>전략: <span class="aistrategy"></span></summary>

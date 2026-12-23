@@ -19,7 +19,10 @@ import {
   sanitizeStrategy,
   STATE_FILE,
   STATE_SIZE,
+  type BattleState,
+  type Order,
   type Strategy,
+  type TacticAction,
 } from './commander';
 import {
   adaptFromTurn,
@@ -30,7 +33,10 @@ import {
   type LearningMemory,
 } from './evolver';
 import { loadBattleMaps, type BattleMap } from './engine/battle/map';
+import { parseBakData } from './formats/tables';
 import type { GameFiles } from './gamefiles';
+import { planTurn, type PlanResult } from './planner';
+import type { PlannerWorkerRequest, PlannerWorkerResponse } from './planner.worker';
 
 export interface BridgeCI {
   fsReadFile(file: string): Promise<Uint8Array>;
@@ -38,12 +44,15 @@ export interface BridgeCI {
 }
 
 const STORE_KEY = 'hero-custom-ai';
+const LOOKAHEAD_KEY = 'hero-custom-ai-lookahead';
+const BUDGET_KEY = 'hero-custom-ai-budget';
 const STRATEGY_KEY = 'hero-custom-ai-strategy';
 const MEMORY_KEY = 'hero-custom-ai-memory';
 const PROMPT_KEY = 'hero-custom-ai-prompt';
 const API_KEY = 'hero-anthropic-api-key';
 const POLL_MS = 200;
 const LOG_LINES = 40;
+const DEFAULT_BUDGET_MS = 4600;
 
 function load(key: string): string | null {
   try {
@@ -64,6 +73,13 @@ function save(key: string, value: string | null) {
 
 const loadOn = () => load(STORE_KEY) === '1';
 const saveOn = (on: boolean) => save(STORE_KEY, on ? '1' : '0');
+const loadLookahead = () => load(LOOKAHEAD_KEY) !== '0';
+const saveLookahead = (on: boolean) => save(LOOKAHEAD_KEY, on ? '1' : '0');
+const loadBudget = () => {
+  const v = Number(load(BUDGET_KEY));
+  return Number.isFinite(v) && v >= 200 && v <= 5000 ? v : DEFAULT_BUDGET_MS;
+};
+const saveBudget = (ms: number) => save(BUDGET_KEY, String(ms));
 
 function loadStrategy(): Strategy {
   const raw = load(STRATEGY_KEY);
@@ -98,15 +114,39 @@ export function bridgeFiles(): { path: string; contents: Uint8Array }[] {
 /** Wires the 커스텀 AI checkbox and log, and answers the game's AISTATE.BIN while it is on. */
 export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => BridgeCI | null) {
   const box = panel.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  const lookaheadBox = panel.querySelector<HTMLInputElement>('.ailookahead');
+  const budgetSelect = panel.querySelector<HTMLSelectElement>('.aibudget');
   const log = panel.querySelector<HTMLElement>('.ailog')!;
+  const statusEl = panel.querySelector<HTMLElement>('.aistatus');
   let on = loadOn();
+  let lookaheadOn = loadLookahead();
+  let budgetMs = loadBudget();
   let maps: BattleMap[] | null = null;
+  let fallbackItems: { value: number; type: number }[] | null | undefined;
+  let worker: Worker | null = null;
+  let workerReqId = 0;
   let lastSeq = -1;
   let busy = false;
   let strategy = loadStrategy();
   let memory = loadMemory();
   let lastUnits: string[] = [];
   box.checked = on;
+  if (lookaheadBox) {
+    lookaheadBox.checked = lookaheadOn;
+    lookaheadBox.onchange = () => {
+      lookaheadOn = lookaheadBox.checked;
+      saveLookahead(lookaheadOn);
+      write(lookaheadOn ? `선견 수읽기 켜짐 (최대 ${(budgetMs / 1000).toFixed(1)}초/턴)` : '선견 수읽기 꺼짐 (즉시 휴리스틱 명령)');
+    };
+  }
+  if (budgetSelect) {
+    budgetSelect.value = String(budgetMs);
+    budgetSelect.onchange = () => {
+      const v = Number(budgetSelect.value);
+      budgetMs = Number.isFinite(v) && v >= 200 && v <= 5000 ? v : DEFAULT_BUDGET_MS;
+      saveBudget(budgetMs);
+    };
+  }
   panel.hidden = false;
   setupPrompt();
 
@@ -125,6 +165,76 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     } catch {
       return null;
     }
+  };
+
+  const getFallbackItems = (): { value: number; type: number }[] | null => {
+    if (fallbackItems !== undefined) return fallbackItems;
+    try {
+      const bak = files.get('BAKDATA.R3');
+      fallbackItems = bak ? parseBakData(bak).items.map((it) => ({ value: it.power, type: it.type })) : null;
+    } catch {
+      fallbackItems = null;
+    }
+    return fallbackItems;
+  };
+
+  const ensureWorker = (): Worker | null => {
+    if (worker) return worker;
+    if (typeof Worker === 'undefined') return null;
+    try {
+      worker = new Worker(new URL('./planner.worker.ts', import.meta.url), { type: 'module' });
+      return worker;
+    } catch {
+      return null;
+    }
+  };
+
+  const runLookahead = (s: BattleState, mapTerrain: Uint8Array | null, st: Strategy): Promise<PlanResult | null> => {
+    const safeBudget = Math.min(budgetMs, 4600);
+    const items = s.itemTable ?? getFallbackItems();
+    const w = ensureWorker();
+    if (!w) {
+      const lookup = items ? (id: number) => items[id] : undefined;
+      return Promise.resolve(planTurn(s, mapTerrain, st, { budgetMs: safeBudget, maxDepth: 3, items: lookup }));
+    }
+    const id = ++workerReqId;
+    return new Promise<PlanResult | null>((resolve) => {
+      let settled = false;
+      const done = (res: PlanResult | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        w.removeEventListener('message', onMsg);
+        w.removeEventListener('error', onErr);
+        resolve(res);
+      };
+      const onMsg = (ev: MessageEvent<PlannerWorkerResponse>) => {
+        if (ev.data?.id !== id) return;
+        done(ev.data.result ?? null);
+      };
+      const onErr = () => {
+        worker?.terminate();
+        worker = null;
+        done(null);
+      };
+      const timer = setTimeout(() => {
+        worker?.terminate();
+        worker = null;
+        done(null);
+      }, safeBudget + 2000);
+      w.addEventListener('message', onMsg);
+      w.addEventListener('error', onErr);
+      const req: PlannerWorkerRequest = {
+        id,
+        state: s,
+        terrain: mapTerrain,
+        strategy: st,
+        budgetMs: safeBudget,
+        maxDepth: 3,
+        itemTable: items,
+      };
+      w.postMessage(req);
+    });
   };
 
   box.onchange = async () => {
@@ -300,8 +410,28 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       memory = adapted.memory;
       save(MEMORY_KEY, JSON.stringify(memory));
       if (adapted.notes.length) save(STRATEGY_KEY, JSON.stringify(strategy));
-      const orders = decide(s, terrain(s.map), strategy);
-      const actions = decideActions(s, strategy, orders);
+      const mapTerrain = terrain(s.map);
+      let orders: Order[];
+      let actions: TacticAction[];
+      let planNote: string | null = null;
+      if (lookaheadOn) {
+        if (statusEl) statusEl.textContent = `${s.turn + 1}턴 수읽기 중... (최대 ${(Math.min(budgetMs, 4600) / 1000).toFixed(1)}초)`;
+        const planned = await runLookahead(s, mapTerrain, strategy);
+        if (!on) return;
+        if (planned) {
+          orders = planned.orders;
+          actions = planned.actions;
+          planNote = planned.reason;
+          if (statusEl) statusEl.textContent = planned.reason;
+        } else {
+          orders = decide(s, mapTerrain, strategy);
+          actions = decideActions(s, strategy, orders);
+          if (statusEl) statusEl.textContent = '수읽기 시간 초과 → 즉시 휴리스틱 전략 적용';
+        }
+      } else {
+        orders = decide(s, mapTerrain, strategy);
+        actions = decideActions(s, strategy, orders);
+      }
       await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions));
       lastSeq = s.seq;
       const { active } = resolveStrategy(s, strategy);
@@ -310,6 +440,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const turnInfo = s.turnLimit > 0 ? `${s.turn + 1}/${s.turnLimit}턴` : `${s.turn + 1}턴`;
       write(
         actions.length ? `${turnInfo} (책략 ${actions.length}건, 예상 +${expSum} EXP)` : turnInfo,
+        ...(planNote ? [`  [수읽기] ${planNote}`] : []),
         ...adapted.notes.map((n) => `  [학습] ${n}`),
         ...mpWarnings,
         ...active.map((r) => `  [규칙] ${r.note || describeChanges(r)}`),

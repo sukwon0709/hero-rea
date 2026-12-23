@@ -27,7 +27,9 @@ import {
   type FocusRule,
   type LeaderRole,
   type MidCombatMode,
+  type Order,
   type Strategy,
+  type TacticAction,
   type TacticOrder,
   type TerrainSense,
 } from './commander';
@@ -537,9 +539,12 @@ function toBattleState(
       cls: o.cls,
       level: o.level,
       exp: o.exp,
+      lead: o.lead,
+      force: o.force,
       intel: o.intel,
       mp: u.mp,
       flags: u.flags,
+      items: [...o.items],
     };
     bySlot.set(u.slot, bu);
     if (u.slot < PLAYER_SLOTS) ours.push(bu);
@@ -578,7 +583,12 @@ function calcFitness(m: Omit<SimMetrics, 'fitness'>): number {
 }
 
 /** Runs one full deterministic battle using the real hero-rea battle rules and AI. */
-export function simulateBattle(scenario: BattleScenario, strategy: Strategy, seed = 7): SimMetrics {
+export function simulateBattle(
+  scenario: BattleScenario,
+  strategy: Strategy,
+  seed = 7,
+  decider?: (bs: BattleState, terrain: Uint8Array, st: Strategy) => { orders: Order[]; actions: TacticAction[] },
+): SimMetrics {
   const rng = new Rng(seed);
   const units: Unit[] = Array.from({ length: UNIT_SLOTS }, (_, i) => newUnit(i));
   const officers: Officer[] = [];
@@ -698,7 +708,8 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
     // Player pass
     runRegen(true);
     const bs = toBattleState(units, officers, names, scenario, turn, state.weather);
-    const orders = decide(bs, state.terrain, strategy);
+    const picked = decider ? decider(bs, state.terrain, strategy) : null;
+    const orders = picked ? picked.orders : decide(bs, state.terrain, strategy);
     for (const o of orders) {
       const u = units[o.slot];
       if (u.status !== Status.Field) continue;
@@ -708,7 +719,7 @@ export function simulateBattle(scenario: BattleScenario, strategy: Strategy, see
       u.mode = o.mode;
     }
 
-    const actions = decideActions(bs, strategy, orders);
+    const actions = picked ? picked.actions : decideActions(bs, strategy, orders);
     for (const a of actions) {
       const u = units[a.slot];
       if (u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) continue;

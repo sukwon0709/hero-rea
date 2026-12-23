@@ -64,13 +64,16 @@ const BATTLE = 0xe196;
 const MASK = 0x3ad5; // player units that were player-controlled when 자동전투 started (autobattle.ts)
 const ON_FIELD = 2;
 
-const MODE_MOVE = 0;
-const MODE_ATTACK = 1;
-const MODE_HOLD = 2;
-const MODE_WAIT = 3; // stay, attack only what is in reach
-const MODE_MOVE_ONLY = 4;
+export const MODE_MOVE = 0;
+export const MODE_ATTACK = 1;
+export const MODE_HOLD = 2;
+export const MODE_WAIT = 3; // stay, attack only what is in reach
+export const MODE_MOVE_ONLY = 4;
 
-const RECOVERY = new Set([TERRAIN_VILLAGE, TERRAIN_FORTRESS, TERRAIN_BARRACKS]);
+export const RECOVERY = new Set([TERRAIN_VILLAGE, TERRAIN_FORTRESS, TERRAIN_BARRACKS]);
+const ITEMS_DGROUP = 0xd09a; // 64 x 17-byte live item table in DGROUP (types.ts: ItemInfo)
+const ITEM_RECORD_SIZE = 17;
+const ITEM_SLOTS = 64;
 /** Cells within which a unit chases the focus target instead of its nearest enemy. */
 const CHASE_RANGE = 8;
 /** Cells within which the enemy commander becomes the focus. */
@@ -96,9 +99,12 @@ export interface BattleUnit {
   cls: number;
   level: number;
   exp: number;
+  lead?: number;
+  force?: number;
   intel: number;
   mp: number;
   flags: number;
+  items?: number[];
 }
 
 export interface BattleState {
@@ -121,6 +127,10 @@ export interface BattleState {
   learnTable: Uint8Array;
   /** DS:0xe196 + 4 battle weather (0..5, see WEATHER_TYPE). */
   weather?: number;
+  /** DS:0x7a84 & 0xf0 close-up battle scenes flag. */
+  closeup?: boolean;
+  /** DS:0xd09a live item table (64 entries: value at +0xf, type at +0x10). */
+  itemTable?: { value: number; type: number }[];
 }
 
 /** Direct tactic cast sent in extended AIORDER.BIN (executed by aiblob.asm via 1cb6:b2d6). */
@@ -152,6 +162,8 @@ export function parseState(file: Uint8Array): BattleState | null {
     if (o + OFFICER_SIZE > ds.length) continue;
     const cls = ds[o + 0x20];
     const level = ds[o + 0x21];
+    const rawItems = Array.from(ds.subarray(o + 0x23, o + 0x2b));
+    const items = rawItems.every((b) => b === 0) ? new Array(8).fill(NONE) : rawItems;
     const u: BattleUnit = {
       slot,
       officer,
@@ -168,13 +180,25 @@ export function parseState(file: Uint8Array): BattleState | null {
       cls,
       level,
       exp: ds[o + 0x22],
+      lead: ds[o + 0x18],
+      force: ds[o + 0x19],
       intel: ds[o + 0x1a],
       mp: ds[r + 0xd],
       flags: ds[r + 0xa],
+      items,
     };
     bySlot.set(slot, u);
     if (slot >= PLAYER_SLOTS) enemies.push(u);
     else if (mask & (1 << slot)) ours.push(u);
+  }
+  const itemTable: { value: number; type: number }[] = [];
+  let hasItems = false;
+  for (let i = 0; i < ITEM_SLOTS; i++) {
+    const base = ITEMS_DGROUP + i * ITEM_RECORD_SIZE;
+    const value = ds[base + 0xf];
+    const type = ds[base + 0x10];
+    if (value !== 0 || type !== 0) hasItems = true;
+    itemTable.push({ value, type });
   }
   return {
     seq: file[0],
@@ -190,6 +214,8 @@ export function parseState(file: Uint8Array): BattleState | null {
     leader: ds[0] < PLAYER_SLOTS ? ds[0] : NONE,
     learnTable: ds.slice(LEARN_TABLE_OFFSET, LEARN_TABLE_OFFSET + TACTIC_COUNT * CLASS_COUNT),
     weather: ds[BATTLE + 4] < WEATHER_TYPE.length ? ds[BATTLE + 4] : 0,
+    closeup: (ds[0x7a84] & 0xf0) !== 0,
+    itemTable: hasItems ? itemTable : undefined,
   };
 }
 
@@ -554,20 +580,20 @@ function inFinishPhase(s: BattleState, params: Required<FarmingParams>): boolean
   return remaining <= params.finishTurns || !s.ours.some(needsExp);
 }
 
-function minEnemyDist(s: BattleState, cell: { x: number; y: number }): number {
+export function minEnemyDist(s: BattleState, cell: { x: number; y: number }): number {
   let d = Infinity;
   for (const e of s.enemies) d = Math.min(d, dist(e, cell));
   return d;
 }
 
 /** Max Manhattan attack distance matching hex.ts rangeCells for CLASS_RANGE 0..4. */
-function classReach(cls: number): number {
+export function classReach(cls: number): number {
   const r = CLASS_RANGE[cls] ?? 0;
   if (r === 0xff) return 0;
   return [1, 2, 2, 3, 4][r] ?? 1;
 }
 
-interface EnemyThreatInfo {
+export interface EnemyThreatInfo {
   unit: BattleUnit;
   move: number;
   atkReach: number;
@@ -575,7 +601,7 @@ interface EnemyThreatInfo {
   elems: number[]; // castable attack elements: 0 fire, 1 water(탁류), 2 rock
 }
 
-interface TacticalMap {
+export interface TacticalMap {
   rain: boolean;
   threats: EnemyThreatInfo[];
   defAt(idx: number): number;
@@ -583,7 +609,7 @@ interface TacticalMap {
   elemHazardAt(x: number, y: number, idx: number): number;
 }
 
-function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalMap {
+export function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalMap {
   const rain = WEATHER_TYPE[s.weather ?? 0] === RAIN;
   const threats: EnemyThreatInfo[] = s.enemies.map((e) => {
     const move = CLASS_MOVE[e.cls] ?? 4;
@@ -642,7 +668,7 @@ function buildTacticalMap(s: BattleState, terrain: Uint8Array): TacticalMap {
 }
 
 /** BFS reachable tiles for `u` respecting moveCost, CLASS_MOVE, and occupied cells. */
-function reachableCells(
+export function reachableCells(
   u: BattleUnit,
   s: BattleState,
   terrain: Uint8Array,
