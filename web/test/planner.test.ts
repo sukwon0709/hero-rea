@@ -499,4 +499,127 @@ describe('multi-turn lookahead planner', () => {
     expect(mBridge.leaderAlive).toBe(true);
     expect(mBridge.survivors).toBeGreaterThanOrEqual(3);
   });
+
+  it('converges a 9-unit army onto a distant boss in finish phase without camping on forests or chasing treasures (Xiapi regression)', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 9;
+    const ds = file.subarray(1);
+    ds[0xe194] = 24;
+    ds[0xe195] = 14;
+    ds[0xe196] = 2;
+    ds[0xe198] = 24; // turn 25/30 (5 turns left)
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0xff; // slots 0..7
+    ds[0x3ad6] = 0x01; // slot 8 -> 9 controlled units!
+
+    const startCoords = [
+      [17, 7],
+      [18, 6],
+      [16, 8],
+      [18, 8],
+      [19, 7],
+      [17, 5],
+      [19, 5],
+      [20, 6],
+      [18, 4],
+    ];
+    for (let i = 0; i < 9; i++) {
+      const r = 0xe2a2 + i * 14;
+      ds[r] = i + 1;
+      ds[r + 3] = startCoords[i][0];
+      ds[r + 4] = startCoords[i][1];
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = 7;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 20;
+      const o = 0x7a94 + (i + 1) * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 82;
+      ds[o + 0x1a] = 65;
+      ds[o + 0x1e] = 1000 & 0xff;
+      ds[o + 0x1f] = 1000 >> 8;
+      ds[o + 0x20] = i === 1 || i === 2 ? 6 : 1; // infantry/cavalry
+      ds[o + 0x21] = 15;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    }
+
+    // Distant enemy commander at (5, 5)
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15] = 20;
+    ds[r15 + 3] = 5;
+    ds[r15 + 4] = 5;
+    ds[r15 + 5] = 0xff;
+    ds[r15 + 9] = 2;
+    ds[r15 + 0xb] = 2; // HOLD
+    ds[r15 + 0xc] = 100;
+    const o20 = 0x7a94 + 20 * 0x2c;
+    ds[o20 + 0x18] = 75;
+    ds[o20 + 0x19] = 75;
+    ds[o20 + 0x1a] = 55;
+    ds[o20 + 0x1e] = 900 & 0xff;
+    ds[o20 + 0x1f] = 900 >> 8;
+    ds[o20 + 0x20] = 1;
+    ds[o20 + 0x21] = 16;
+    for (let k = 0; k < 8; k++) ds[o20 + 0x23 + k] = 0xff;
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    const terrain = new Uint8Array(24 * 14);
+    // Tempting +20% forests right under all 9 units!
+    for (const [x, y] of startCoords) terrain[y * 24 + x] = 1;
+
+    const stageIntel = {
+      duels: [],
+      victoryOfficer: 20,
+      defeatOfficer: 1,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [{ officer: 1, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 0 }],
+      preferredVictory: 'combat-team-exp' as const,
+      treasures: [{ officer: 0x400, x1: 22, y1: 2, x2: 22, y2: 2, itemIds: [0x20] }],
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 2, stageIntel });
+    expect(res.reason).toContain('[돌파]');
+    // ZERO units may chase the treasure at (22, 2) during finish push!
+    expect(res.orders.some((o) => o.text.includes('보물'))).toBe(false);
+    // At least 7 of 9 units must actively move/charge toward the boss (not HOLD/WAIT on forests!)
+    const advancing = res.orders.filter((o) => o.target === 15 || (o.mode !== 2 && o.mode !== 3 && o.tx < 17));
+    expect(advancing.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('uses dual-victory emergency escape on the final turn instead of losing by timeout when the boss is unreachable', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    ds[0xe198] = 29; // final turn 30/30!
+    ds[0xe199] = 30;
+    // 유비 at (4, 0) — 2 tiles from escape exit (2, 0), while boss is unreachable at (13, 10)
+    const r0 = 0xe2a2;
+    ds[r0 + 3] = 4;
+    ds[r0 + 4] = 0;
+    const r15 = 0xe2a2 + 15 * 14;
+    ds[r15 + 3] = 13;
+    ds[r15 + 4] = 10;
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    const terrain = new Uint8Array(s.width * s.height);
+    const stageIntel = {
+      duels: [],
+      victoryOfficer: 2,
+      defeatOfficer: 1,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [{ officer: 1, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 0 }],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 250, maxDepth: 2, stageIntel });
+    expect(res.best.winRate).toBe(1);
+    expect(res.best.timeoutRate).toBe(0);
+    const o0 = res.orders.find((o) => o.slot === 0)!;
+    expect(o0.tx).toBe(2);
+    expect(o0.ty).toBe(0);
+  });
 });

@@ -212,9 +212,17 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     return fallbackItems;
   };
 
+  let activeBattleKey = '';
+  const visitedTreasures = new Set<string>();
+
   const getStageIntel = (s: BattleState): StageIntel | null => {
     const ctx = s.scriptContext;
     if (!ctx) return null;
+    const bKey = `${ctx.chapter}:${ctx.stage}:${ctx.block}:${s.map}`;
+    if (bKey !== activeBattleKey || s.turn === 0) {
+      activeBattleKey = bKey;
+      visitedTreasures.clear();
+    }
     let stages = chapterCache.get(ctx.chapter);
     if (stages === undefined) {
       try {
@@ -226,7 +234,28 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       chapterCache.set(ctx.chapter, stages);
     }
     const stage = stages?.[ctx.stage] ?? null;
-    return analyzeStageIntel(s, stage);
+    const intel = analyzeStageIntel(s, stage);
+    if (!intel || !intel.treasures?.length) return intel;
+
+    // Mark any treasure zone already occupied by an eligible ally as collected so one-shot events
+    // without IF-flag guards never magnetize units back to an empty square for the rest of the battle!
+    for (const tr of intel.treasures) {
+      const k = `${tr.officer}:${tr.x1},${tr.y1},${tr.x2},${tr.y2}`;
+      if (visitedTreasures.has(k)) continue;
+      const stepped = s.ours.some(
+        (u) =>
+          (tr.officer === 0x400 || u.officer === tr.officer) &&
+          u.x >= tr.x1 &&
+          u.x <= tr.x2 &&
+          u.y >= tr.y1 &&
+          u.y <= tr.y2,
+      );
+      if (stepped) visitedTreasures.add(k);
+    }
+    const remainingTreasures = intel.treasures.filter(
+      (tr) => !visitedTreasures.has(`${tr.officer}:${tr.x1},${tr.y1},${tr.x2},${tr.y2}`),
+    );
+    return remainingTreasures.length === intel.treasures.length ? intel : { ...intel, treasures: remainingTreasures };
   };
 
   const desiredWorkers = () => {
@@ -426,7 +455,9 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     }
 
     const totalMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-    const coreReason = `${pool.length}코어 병렬 · 수읽기 ${maxDepthReached}턴(${maxDepthReached * 2}수) · ${totalMs}ms · ${totalEvaluated}개안${verifiedTag} · 유비 최소HP ${Math.round(bestEval.worstLeaderMinHpRatio * 100)}% · 피해 -${bestEval.avgAllyDmg}/적 -${bestEval.avgEnemyDmg} · +${bestEval.avgExp} EXP`;
+    const tagMatch = /^((?:\[[^\]]+\])+)\s/.exec(winner.reason);
+    const modeTag = tagMatch ? `${tagMatch[1]} ` : '';
+    const coreReason = `${modeTag}${pool.length}코어 병렬 · 수읽기 ${maxDepthReached}턴(${maxDepthReached * 2}수) · ${totalMs}ms · ${totalEvaluated}개안${verifiedTag} · 유비 최소HP ${Math.round(bestEval.worstLeaderMinHpRatio * 100)}% · 피해 -${bestEval.avgAllyDmg}/적 -${bestEval.avgEnemyDmg} · +${bestEval.avgExp} EXP`;
     return {
       orders: bestOrders,
       actions: bestActions,

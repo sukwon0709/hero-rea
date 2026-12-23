@@ -653,11 +653,13 @@ function getFarmingParams(st: Strategy): Required<FarmingParams> {
 export function estimateFinishTurns(s: BattleState, baseFinishTurns: number): number {
   const cmd = s.enemies.find((e) => e.slot === ENEMY_COMMANDER) ?? s.enemies[0];
   if (!cmd || !s.ours.length) return baseFinishTurns;
-  const minDistToCmd = Math.min(...s.ours.map((u) => dist(u, cmd)));
-  // Account for march time (~3 tiles/turn) plus ~2 turns to breach guards and kill the boss.
-  const travelNeeded = Math.ceil(minDistToCmd / 3) + 2;
-  const cap = s.turnLimit > 0 ? Math.max(baseFinishTurns, Math.floor(s.turnLimit * 0.55)) : baseFinishTurns;
-  return Math.max(baseFinishTurns, Math.min(cap, travelNeeded));
+  const dists = s.ours.map((u) => dist(u, cmd));
+  const minDistToCmd = Math.min(...dists);
+  const avgDistToCmd = dists.reduce((a, b) => a + b, 0) / dists.length;
+  // Account for terrain-slowed squad march (~2.3 tiles/turn avg) plus ~3 turns to breach guards and kill the boss.
+  const travelNeeded = Math.max(Math.ceil(avgDistToCmd / 2.3) + 3, Math.ceil(minDistToCmd / 2.6) + 2);
+  const cap = s.turnLimit > 0 ? Math.max(baseFinishTurns, Math.floor(s.turnLimit * 0.6)) : baseFinishTurns;
+  return Math.max(baseFinishTurns, Math.min(16, cap, travelNeeded));
 }
 
 function inFinishPhase(s: BattleState, params: Required<FarmingParams>): boolean {
