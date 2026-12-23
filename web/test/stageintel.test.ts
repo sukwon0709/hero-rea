@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseState, STATE_SIZE } from '../src/commander';
 import type { Command, EventRecord, Stage } from '../src/formats/scenario';
-import { analyzeStageIntel, describeStageIntel, isInAmbushZone, isInExitZone, isInTreasureZone } from '../src/stageintel';
+import { analyzeStageIntel, describeStageIntel, hasImminentTurnAmbush, isInAmbushZone, isInExitZone, isInTreasureZone } from '../src/stageintel';
 
 function makeDumpWithContext(opts?: {
   chapter?: number;
@@ -369,5 +369,39 @@ describe('stageintel live script analyzer', () => {
       { actorOfficer: 1, enemyOfficer: 6, givesItem: false, defeatsEnemy: true, endsBattle: true, removesCount: 2 },
     ]);
     expect(describeStageIntel(intel, s).join('\n')).toContain('적 소탕 후 마무리 일기토 예약');
+  });
+
+  it('detects 1-based Turn 6 reinforcements right on Turn 1 (s.turn=0) and drops them once Turn 6 (s.turn=5) starts', () => {
+    const stage = makeStage(
+      [{ index: 0, trigger: 9, group: 0, resident: false, p1: 6, p2: 0, p3: 0, code: 100 }],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x1a, name: 'REINFORCE', size: 3, officer: 20 } as unknown as Command,
+            { op: 0x1a, name: 'REINFORCE', size: 3, officer: 21 } as unknown as Command,
+            { op: 0x1a, name: 'REINFORCE', size: 3, officer: 22 } as unknown as Command,
+            { op: 0xff, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const bufT1 = makeDumpWithContext();
+    bufT1[1 + 0xe198] = 0; // Turn 1 (0-based 0)
+    const sT1 = parseState(bufT1)!;
+    const intelT1 = analyzeStageIntel(sT1, stage)!;
+    expect(intelT1.ambushes).toHaveLength(1);
+    expect(hasImminentTurnAmbush(intelT1, sT1.turn, 5)).not.toBeNull();
+    const descT1 = describeStageIntel(intelT1, sT1).join('\n');
+    expect(descT1).toContain('6턴 적 증원 ~3부대');
+    expect(descT1).not.toContain('7턴');
+
+    const bufT6 = makeDumpWithContext();
+    bufT6[1 + 0xe198] = 5; // Turn 6 (0-based 5) — reinforcement already arrived at start of Turn 6!
+    const sT6 = parseState(bufT6)!;
+    const intelT6 = analyzeStageIntel(sT6, stage)!;
+    expect(intelT6.ambushes).toHaveLength(0);
+    expect(hasImminentTurnAmbush(intelT6, sT6.turn, 5)).toBeNull();
   });
 });

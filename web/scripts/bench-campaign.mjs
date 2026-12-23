@@ -275,7 +275,7 @@ try {
         exits: [{ officer: 1, x1: 1, y1: 0, x2: 2, y2: 0, teamBonusExp: 20 }],
         preferredVictory: 'combat-team-exp',
         treasures: [{ officer: 0x400, x1: 14, y1: 2, x2: 14, y2: 2, itemIds: [0x3d] }],
-        ambushes: [{ kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 4, spawnCount: 4 }],
+        ambushes: [{ kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 5, spawnCount: 4 }],
       },
     },
     {
@@ -720,8 +720,8 @@ try {
         exits: [],
         preferredVictory: 'combat-team-exp',
         ambushes: [
-          { kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 3, spawnCount: 2 },
-          { kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 7, spawnCount: 2 },
+          { kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 4, spawnCount: 2 },
+          { kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 8, spawnCount: 2 },
         ],
       },
     },
@@ -878,7 +878,7 @@ try {
         exits: [{ officer: 1, x1: 0, y1: 0, x2: 1, y2: 0, teamBonusExp: 20 }],
         preferredVictory: 'combat-team-exp',
         treasures: [{ officer: 0x400, x1: 15, y1: 2, x2: 15, y2: 2, itemIds: [0x3d] }],
-        ambushes: [{ kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 4, spawnCount: 3 }],
+        ambushes: [{ kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 5, spawnCount: 3 }],
       },
     },
     {
@@ -1065,9 +1065,79 @@ try {
         preferredVictory: 'combat-team-exp',
         treasures: [{ officer: 0x400, x1: 13, y1: 1, x2: 13, y2: 1, itemIds: [0x3c] }],
         ambushes: [
-          { kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 4, spawnCount: 2 },
+          { kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 5, spawnCount: 2 },
           { kind: 'area', officer: 0x400, x1: 6, y1: 4, x2: 8, y2: 7, turn: 0, spawnCount: 2 },
         ],
+      },
+    },
+    {
+      id: 'multi_front_pincer_9v15',
+      desc: '9대15 양면 협공 스트레스: 6턴 중장 증원(책사·일기토) + 남쪽 대기군 + 저지력 기병 + 산지·숲',
+      width: 22,
+      height: 18,
+      turnLimit: 30,
+      weather: 0,
+      leaderSlot: 0,
+      terrain: makeGrid(22, 18, [
+        ...rect(14, 2, 16, 7, TERRAIN_MOUNTAIN),
+        [12, 4, TERRAIN_FOREST],
+        [13, 4, TERRAIN_FOREST],
+        [12, 5, TERRAIN_FOREST],
+        [13, 5, TERRAIN_FOREST],
+        [11, 6, TERRAIN_VILLAGE],
+        [13, 6, TERRAIN_VILLAGE],
+        [18, 2, TERRAIN_VILLAGE], // treasure
+        [11, 15, TERRAIN_FORTRESS], // southern boss fort
+        [10, 14, TERRAIN_BARRACKS],
+        [12, 14, TERRAIN_BARRACKS],
+      ]),
+      units: [
+        // 9-unit player army (mixed classes, including low-intel high-move cavalry!)
+        { slot: 0, officer: 1, name: '주군', x: 11, y: 6, cls: 1, level: 15, lead: 91, force: 76, intel: 68, items: BEAN_ITEMS },
+        { slot: 1, officer: 2, name: '기병장1', x: 10, y: 5, cls: 6, level: 16, lead: 95, force: 98, intel: 78, items: BEAN_ITEMS },
+        { slot: 2, officer: 3, name: '저지력기병', x: 10, y: 7, cls: 6, level: 16, lead: 86, force: 98, intel: 38, items: BEAN_ITEMS },
+        { slot: 3, officer: 4, name: '산적장', x: 13, y: 5, cls: 10, level: 14, lead: 76, force: 84, intel: 48, items: BEAN_ITEMS },
+        { slot: 4, officer: 5, name: '궁병장', x: 12, y: 5, cls: 4, level: 14, lead: 74, force: 76, intel: 76, items: BEAN_ITEMS },
+        { slot: 5, officer: 6, name: '주술사1', x: 12, y: 6, cls: 15, level: 14, lead: 68, force: 44, intel: 86, items: BEAN_ITEMS },
+        { slot: 6, officer: 7, name: '보병장', x: 11, y: 5, cls: 1, level: 14, lead: 80, force: 82, intel: 62, items: BEAN_ITEMS },
+        { slot: 7, officer: 8, name: '군악대', x: 12, y: 7, cls: 12, level: 14, lead: 65, force: 40, intel: 80, items: BEAN_ITEMS },
+        { slot: 8, officer: 9, name: '수송대', x: 13, y: 6, cls: 18, level: 14, lead: 68, force: 42, intel: 78, items: BEAN_ITEMS },
+        // Initial northern mobile vanguard (4 units)
+        { slot: 16, officer: 271, name: '북선봉1', x: 7, y: 3, cls: 1, level: 14, lead: 72, force: 74, intel: 48 },
+        { slot: 17, officer: 272, name: '북선봉2', x: 8, y: 2, cls: 6, level: 14, lead: 74, force: 78, intel: 46 },
+        { slot: 18, officer: 273, name: '북궁병', x: 6, y: 4, cls: 4, level: 13, lead: 66, force: 70, intel: 48 },
+        { slot: 19, officer: 274, name: '북무도가', x: 9, y: 2, cls: 14, level: 14, lead: 76, force: 82, intel: 54 },
+        // Sleeping southern garrison (6 units, MODE_WAIT = 3 — must NOT be woken before Turn 6 wave is cleared!)
+        { slot: 15, officer: 270, name: '남부총대장', x: 11, y: 15, cls: 7, level: 17, lead: 86, force: 88, intel: 62, mode: 3 },
+        { slot: 20, officer: 275, name: '남부기병1', x: 10, y: 13, cls: 6, level: 15, lead: 76, force: 80, intel: 46, mode: 3 },
+        { slot: 21, officer: 276, name: '남부기병2', x: 12, y: 13, cls: 6, level: 15, lead: 76, force: 80, intel: 46, mode: 3 },
+        { slot: 22, officer: 277, name: '남부보병1', x: 10, y: 14, cls: 1, level: 14, lead: 72, force: 74, intel: 45, mode: 3 },
+        { slot: 23, officer: 278, name: '남부보병2', x: 12, y: 14, cls: 1, level: 14, lead: 72, force: 74, intel: 45, mode: 3 },
+        { slot: 24, officer: 279, name: '남부궁병', x: 11, y: 13, cls: 4, level: 14, lead: 68, force: 72, intel: 48, mode: 3 },
+      ],
+      turnSpawns: [
+        {
+          // Fires at start of Turn 6 (0-based turn 5) — 5 strong enemies including high-intel sorcerer & duel rival!
+          turn: 5,
+          units: [
+            { slot: 25, officer: 280, name: '원군맹장', x: 6, y: 2, cls: 7, level: 17, lead: 90, force: 92, intel: 68 },
+            { slot: 26, officer: 281, name: '원군책사', x: 5, y: 1, cls: 15, level: 16, lead: 76, force: 48, intel: 88 },
+            { slot: 27, officer: 282, name: '원군기병1', x: 5, y: 3, cls: 7, level: 15, lead: 80, force: 84, intel: 50 },
+            { slot: 28, officer: 283, name: '원군기병2', x: 7, y: 1, cls: 7, level: 15, lead: 80, force: 84, intel: 50 },
+            { slot: 29, officer: 284, name: '원군무도가', x: 8, y: 1, cls: 14, level: 15, lead: 78, force: 84, intel: 55 },
+          ],
+        },
+      ],
+      intel: {
+        duels: [{ actorOfficer: 2, enemyOfficer: 280, givesItem: false, defeatsEnemy: true, endsBattle: false, removesCount: 1 }],
+        victoryOfficer: 270,
+        defeatOfficer: 1,
+        combatVictoryBonusExp: 50,
+        hasCombatVictory: true,
+        exits: [{ officer: 1, x1: 1, y1: 0, x2: 2, y2: 0, teamBonusExp: 20 }],
+        preferredVictory: 'combat-team-exp',
+        treasures: [{ officer: 0x400, x1: 18, y1: 2, x2: 18, y2: 2, itemIds: [0x3d] }],
+        ambushes: [{ kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 6, spawnCount: 5 }],
       },
     },
   ];
@@ -1386,7 +1456,7 @@ try {
         adjEvents: (sc.intel.adjEvents ?? []).filter((ev, i) => !triggeredAdj.has(i) && aliveEnemyOffs.has(ev.enemyOfficer)),
         treasures: (sc.intel.treasures ?? []).filter((_, i) => !collectedTreasures.has(i)),
         ambushes: (sc.intel.ambushes ?? []).filter((am) => {
-          if (am.kind === 'turn') return am.turn >= turn;
+          if (am.kind === 'turn') return am.turn > turn + 1;
           if (am.kind === 'area') return firedAreaSpawns.size === 0;
           return true;
         }),
