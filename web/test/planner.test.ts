@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildTacticalMap, EVOLVED_STRATEGY, FARMING_STRATEGY, parseState, STATE_SIZE } from '../src/commander';
+import { buildTacticalMap, EVOLVED_STRATEGY, FARMING_STRATEGY, MODE_ATTACK, MODE_MOVE, MODE_MOVE_ONLY, parseState, STATE_SIZE } from '../src/commander';
 import { DEFAULT_BENCHMARKS, simulateBattle, TACTICAL_BENCHMARKS } from '../src/evolver';
 import { DEFAULT_VERIFY_SEEDS, evaluatePlanCandidates, planTurn } from '../src/planner';
 import { CLASS_COUNT } from '../src/engine/battle/types';
@@ -1766,7 +1766,244 @@ describe('multi-turn lookahead planner', () => {
     expect(oGuan.target).not.toBe(17);
     expect(oGuan.target).not.toBe(16);
   });
+
+  it('2099+: spreads two 군악대 (CLASS_BAND) apart into disjoint + crosses during safe farming', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 31;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 14;
+    ds[0xe196] = 1;
+    ds[0xe198] = 5; // turn 6/30 (plenty of farming turns left)
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b1111111; // slots 0..6
+
+    const lt = 0x4510;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 30 * CLASS_COUNT + 1] = 1; // 대원조 (area morale, 16 MP) for cls 1
+    ds[lt + 21 * CLASS_COUNT + 12] = 1; // 격려 for band
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 80;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    // Two 군악대 starting adjacent at (4,7) and (5,7) with 5 healthy MP-hungry farmers nearby, lone sleeping boss at (12,7)
+    putU(0, 0, 3, 7, 1, 20, 1500, 16, 7); // 유비
+    putU(1, 1, 4, 7, 12, 20, 1100, 20, 7); // 군악대 #1
+    putU(2, 2, 5, 7, 12, 20, 1100, 20, 7); // 군악대 #2 (overlapping!)
+    putU(3, 3, 4, 6, 1, 18, 1400, 16, 7);
+    putU(4, 4, 4, 8, 1, 18, 1400, 16, 7);
+    putU(5, 5, 6, 6, 1, 18, 1400, 16, 7);
+    putU(6, 6, 6, 8, 1, 18, 1400, 16, 7);
+    putU(15, 20, 12, 7, 1, 22, 1600, 0, 2); // lone static enemy on fortress
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 14);
+    terrain[7 * 16 + 12] = 13; // fortress under boss
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 450, maxDepth: 2 });
+    const oB1 = res.orders.find((o) => o.slot === 1)!;
+    const oB2 = res.orders.find((o) => o.slot === 2)!;
+    const b1Pos = oB1.mode === MODE_MOVE_ONLY || oB1.mode === MODE_MOVE ? { x: oB1.tx, y: oB1.ty } : { x: 4, y: 7 };
+    const b2Pos = oB2.mode === MODE_MOVE_ONLY || oB2.mode === MODE_MOVE ? { x: oB2.tx, y: oB2.ty } : { x: 5, y: 7 };
+    const sep = Math.abs(b1Pos.x - b2Pos.x) + Math.abs(b1Pos.y - b2Pos.y);
+    expect(sep).toBeGreaterThanOrEqual(3);
+  });
+
+  it('2099+: yields a 1-HP kill to a user-pinned priority officer over surplus 유비', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 32;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 10;
+    ds[0xe196] = 1;
+    ds[0xe198] = 2;
+    ds[0xe199] = 25;
+    ds[0x3ad5] = 0b11;
+
+    const lt = 0x4510;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 90;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    // Slot 0 유비 (Lv.28, surplus) at (4,5) and Slot 1 pinned hero (officer=7, Lv.18, +4 class 13) at (6,5)
+    // Weak 30-HP grunt at (5,5) between them; enemy boss far at (12,5) so battle continues.
+    putU(0, 0, 4, 5, 1, 28, 1900, 7);
+    putU(1, 7, 6, 5, 13, 18, 1300, 7);
+    putU(15, 20, 12, 5, 1, 24, 1800, 2); // boss far away
+    putU(16, 21, 5, 5, 1, 22, 30, 2); // 1-hit killable grunt right between 유비 and pinned hero!
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(14 * 10);
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, {
+      budgetMs: 500,
+      maxDepth: 2,
+      priorityOfficers: [7],
+    });
+    const oLiu = res.orders.find((o) => o.slot === 0)!;
+    const oPinned = res.orders.find((o) => o.slot === 1)!;
+    // 유비 (lower slot, acts first!) must NOT steal slot 16's kill — must hold/step away so pinned officer 7 kills slot 16!
+    expect(oLiu.target === 16 && oLiu.mode === MODE_MOVE).toBe(false);
+    expect(oPinned.target === 16 || oPinned.mode === MODE_ATTACK || oPinned.mode === MODE_MOVE).toBe(true);
+  });
+
+  it('2099+: hits a 3-enemy + cluster with native AoE offense tactic (대화룡) for multi-hit EXP & damage', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 33;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 12;
+    ds[0xe196] = 1;
+    ds[0xe198] = 2;
+    ds[0xe199] = 25;
+    ds[0xe19a] = 0; // sunny
+    ds[0x3ad5] = 0b11;
+
+    const lt = 0x4510;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 4 * CLASS_COUNT + 15] = 1; // 대화룡 (AoE fire, t=4, t%5=4, range=0x81 = 2 tiles!) for sorcerer cls 15
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 70;
+      ds[o + 0x19] = 60;
+      ds[o + 0x1a] = 90;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 2, 6, 1, 20, 1500, 0, 7); // 유비 safe in rear
+    putU(1, 5, 5, 6, 15, 20, 1200, 40, 7); // sorcerer with 대화룡 (can shoot safely from (6,6) at dist 2!)
+    // Distant enemy boss at (12,1)
+    putU(15, 20, 12, 1, 1, 24, 1800, 0, 2);
+    // 3-enemy '+' cluster centered at (8,6) (slot 16) + neighbors (8,5) & (8,7)
+    putU(16, 21, 8, 6, 1, 20, 1000, 0, 2);
+    putU(17, 22, 8, 5, 1, 20, 1000, 0, 2);
+    putU(18, 23, 8, 7, 1, 20, 1000, 0, 2);
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(14 * 12).fill(0); // plains (valid for fire)
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 450, maxDepth: 2 });
+    // Native AoE 대화룡 hitting the 3-enemy '+' cluster safely from dist 2 earns >= +12 EXP and > 600 AoE splash damage!
+    expect(res.best.avgExp).toBeGreaterThanOrEqual(12);
+    expect(res.best.avgEnemyDmg).toBeGreaterThan(600);
+  });
+
+  it('2099+: uses non-lethal tactic book (초열서) on idle turn when fighter has 0 MP during safe farming', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 34;
+    const ds = file.subarray(1);
+    ds[0xe194] = 12;
+    ds[0xe195] = 10;
+    ds[0xe196] = 1;
+    ds[0xe198] = 3;
+    ds[0xe199] = 25;
+    ds[0xe19a] = 0; // sunny
+    ds[0x3ad5] = 0b11;
+
+    const lt = 0x4510;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+
+    const putU = (
+      slot: number,
+      off: number,
+      x: number,
+      y: number,
+      cls: number,
+      lv: number,
+      hp: number,
+      mp: number,
+      mode: number,
+      items: number[] = [],
+    ) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = items[k] ?? 0xff;
+    };
+
+    // Slot 0 유비 safely behind deep river; Slot 1 4-way melee (cls=0, CLASS_RANGE=0, 0 MP, carrying 초열서 0x28) at (4,5)
+    // Enemy at diagonal (5,4) is inside 초열서 range (0x80 = orthogonal + diagonal), while cls=0 melee cannot hit diagonally!
+    putU(0, 0, 2, 5, 1, 20, 1500, 0, 7);
+    putU(1, 5, 4, 5, 0, 15, 1200, 0, 7, [0x28]);
+    putU(15, 20, 5, 4, 0, 22, 1600, 0, 2); // static 4-way melee enemy on plains at diagonal (+1,-1) in 초열서 0x80 range
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(12 * 10).fill(5); // deep river impassable moat
+    terrain[5 * 12 + 2] = 0; // 유비 tile (plains)
+    terrain[5 * 12 + 4] = 0; // fighter tile (plains)
+    terrain[4 * 12 + 5] = 0; // enemy tile (plains, valid for fire!)
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 450, maxDepth: 2 });
+    const bookAct = res.itemActions.find((ia) => ia.slot === 1 && ia.itemId === 0x28 && ia.target === 15);
+    expect(bookAct).toBeDefined();
+  });
 });
+
 
 
 

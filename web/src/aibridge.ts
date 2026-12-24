@@ -47,6 +47,7 @@ import {
   type RolloutSummary,
 } from './planner';
 import type { PlannerWorkerRequest, PlannerWorkerResponse } from './planner.worker';
+import { analyzeCampaignCoach, CAMPAIGN_2099_BRANCHES, tacticBookSpec } from './level99';
 import { analyzeStageIntel, describeStageIntel, parseChapterStages, type StageIntel } from './stageintel';
 
 export interface BridgeCI {
@@ -61,6 +62,7 @@ const SPEED_KEY = 'hero-custom-ai-speed';
 const SPEED_FILE = 'AISPEED';
 const STRATEGY_KEY = 'hero-custom-ai-strategy';
 const MEMORY_KEY = 'hero-custom-ai-memory';
+const PRIORITY_KEY = 'hero-rea-priority-officers';
 const PROMPT_KEY = 'hero-custom-ai-prompt';
 const API_KEY = 'hero-anthropic-api-key';
 const POLL_MS = 50;
@@ -99,6 +101,22 @@ const loadSpeed = () => {
   return Number.isInteger(v) && v >= 1 && v <= 10 ? v : DEFAULT_SPEED_MUL;
 };
 const saveSpeed = (mul: number) => save(SPEED_KEY, String(mul));
+
+function loadPriorityOfficers(): Set<number> {
+  const raw = load(PRIORITY_KEY);
+  if (!raw) return new Set();
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return new Set();
+    return new Set(arr.filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function savePriorityOfficers(set: ReadonlySet<number>) {
+  save(PRIORITY_KEY, set.size ? JSON.stringify([...set]) : null);
+}
 
 function loadStrategy(): Strategy {
   const raw = load(STRATEGY_KEY);
@@ -143,6 +161,13 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   const logClearBtn = panel.querySelector<HTMLButtonElement>('.ailog-clear');
   const statusEl = panel.querySelector<HTMLElement>('.aistatus');
   const liveEl = panel.querySelector<HTMLElement>('.ailive');
+  const coachPillEl = panel.querySelector<HTMLElement>('.aicoach-pill');
+  const coachMetaEl = panel.querySelector<HTMLElement>('.coach-meta');
+  const coachMetricsEl = panel.querySelector<HTMLElement>('.coach-metrics');
+  const coachRosterEl = panel.querySelector<HTMLElement>('.coach-roster');
+  const coachTipsEl = panel.querySelector<HTMLElement>('.coach-tips');
+  const coachBranchesEl = panel.querySelector<HTMLElement>('.coach-branches');
+  const coachClearPinsBtn = panel.querySelector<HTMLButtonElement>('.coach-clear-pins');
   let on = loadOn();
   let lookaheadOn = loadLookahead();
   let budgetMs = loadBudget();
@@ -156,6 +181,8 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   let busy = false;
   let strategy = loadStrategy();
   let memory = loadMemory();
+  const priorityOfficers = loadPriorityOfficers();
+  let lastState: BattleState | null = null;
   let lastUnits: string[] = [];
 
   const syncAiState = () => {
@@ -167,6 +194,136 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     logCountEl.textContent = String(n);
     logCountEl.hidden = n === 0;
   };
+
+  const renderBranches = (branches: typeof CAMPAIGN_2099_BRANCHES) => {
+    if (!coachBranchesEl) return;
+    coachBranchesEl.replaceChildren();
+    for (const b of branches) {
+      const card = document.createElement('div');
+      card.className = 'coach-branch';
+      const head = document.createElement('b');
+      head.textContent = `[${b.chapter}장] ${b.title} → ${b.choice}`;
+      const body = document.createElement('div');
+      body.textContent = b.reason;
+      card.append(head, body);
+      coachBranchesEl.append(card);
+    }
+  };
+
+  const renderCoach = (s: BattleState | null) => {
+    if (coachClearPinsBtn) coachClearPinsBtn.hidden = priorityOfficers.size === 0;
+    if (!s) {
+      if (coachPillEl) {
+        coachPillEl.hidden = priorityOfficers.size === 0;
+        if (priorityOfficers.size > 0) coachPillEl.textContent = `★${priorityOfficers.size}`;
+      }
+      if (coachMetaEl) coachMetaEl.textContent = '전투 시작 대기 중';
+      if (coachMetricsEl) coachMetricsEl.replaceChildren();
+      if (coachRosterEl) {
+        coachRosterEl.replaceChildren();
+        const empty = document.createElement('div');
+        empty.className = 'coach-empty';
+        empty.textContent = '전투 중 자동전투를 켜면 출진 장수별 Lv.99 진행도와 ★ 최우선 육성 핀이 여기에 표시됩니다.';
+        coachRosterEl.append(empty);
+      }
+      if (coachTipsEl) coachTipsEl.replaceChildren();
+      renderBranches(CAMPAIGN_2099_BRANCHES.slice(0, 6));
+      return;
+    }
+
+    const report = analyzeCampaignCoach(s, priorityOfficers);
+    if (coachPillEl) {
+      coachPillEl.hidden = false;
+      coachPillEl.textContent =
+        priorityOfficers.size > 0
+          ? `${report.lv99Count}/${report.totalDeployed} · ★${priorityOfficers.size}`
+          : `${report.lv99Count}/${report.totalDeployed}`;
+    }
+    if (coachMetaEl) {
+      const turnText = report.turnLimit > 0 ? `${report.turn}/${report.turnLimit}턴 (잔여 ${report.remainingTurns}턴)` : `${report.turn}턴`;
+      coachMetaEl.textContent = `${report.chapter}장 · ${turnText}`;
+    }
+    if (coachMetricsEl) {
+      coachMetricsEl.replaceChildren();
+      const addMetric = (label: string, value: string) => {
+        const span = document.createElement('span');
+        span.className = 'coach-metric';
+        const b = document.createElement('b');
+        b.textContent = value;
+        span.append(`${label} `, b);
+        coachMetricsEl.append(span);
+      };
+      addMetric('Lv.99', `${report.lv99Count}/${report.totalDeployed}명`);
+      addMetric('군악대', `${report.bandCount}기`);
+      if (report.estimatedDrainExp > 0) addMetric('잔여 착즙 예상', `+${report.estimatedDrainExp.toLocaleString()} EXP`);
+      if (report.recommendedBossFinisher) addMetric('보스 막타 추천', report.recommendedBossFinisher.name);
+      if (report.yieldNames.length) addMetric('막타 양보', report.yieldNames.join('·'));
+    }
+    if (coachRosterEl) {
+      coachRosterEl.replaceChildren();
+      for (const u of report.units) {
+        const row = document.createElement('div');
+        row.className = 'coach-row';
+        if (u.isPinned) row.classList.add('is-pinned');
+        if (u.isYielding) row.classList.add('is-yielding');
+
+        const pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = u.isPinned ? 'coach-pin is-pinned' : 'coach-pin';
+        pinBtn.textContent = u.isPinned ? '★' : '☆';
+        pinBtn.title = u.isPinned ? `${u.name} 최우선 육성 해제` : `${u.name} 최우선 육성 지정 (막타·경험치 집중)`;
+        pinBtn.onclick = () => {
+          if (priorityOfficers.has(u.officer)) priorityOfficers.delete(u.officer);
+          else priorityOfficers.add(u.officer);
+          savePriorityOfficers(priorityOfficers);
+          renderCoach(lastState);
+        };
+
+        const main = document.createElement('div');
+        main.className = 'coach-row-main';
+        const top = document.createElement('div');
+        top.className = 'coach-row-top';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'coach-name';
+        nameEl.textContent = u.bookCount > 0 ? `${u.name} (병법서 ${u.bookCount})` : u.name;
+        const lvEl = document.createElement('span');
+        lvEl.className = 'coach-lv';
+        lvEl.textContent = `Lv.${u.level}.${String(u.exp).padStart(2, '0')}`;
+        top.append(nameEl, lvEl);
+
+        const sub = document.createElement('div');
+        sub.className = 'coach-row-sub';
+        const tagEl = document.createElement('span');
+        tagEl.className = 'coach-tag';
+        tagEl.textContent = u.tag;
+        const remEl = document.createElement('span');
+        remEl.textContent = u.remainingExp > 0 ? `잔여 ${u.remainingExp.toLocaleString()}` : '완료';
+        sub.append(tagEl, remEl);
+
+        main.append(top, sub);
+        row.append(pinBtn, main);
+        coachRosterEl.append(row);
+      }
+    }
+    if (coachTipsEl) {
+      coachTipsEl.replaceChildren();
+      for (const tip of report.actionTips) {
+        const div = document.createElement('div');
+        div.className = 'coach-tip';
+        div.textContent = tip;
+        coachTipsEl.append(div);
+      }
+    }
+    renderBranches(report.branchTips.length ? report.branchTips : CAMPAIGN_2099_BRANCHES);
+  };
+
+  if (coachClearPinsBtn) {
+    coachClearPinsBtn.onclick = () => {
+      priorityOfficers.clear();
+      savePriorityOfficers(priorityOfficers);
+      renderCoach(lastState);
+    };
+  }
 
   // Wire single-open collapsible drawers in the AI toolbar.
   const drawerTabs = [...panel.querySelectorAll<HTMLButtonElement>('[data-drawer]')];
@@ -217,6 +374,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
 
   box.checked = on;
   syncAiState();
+  renderCoach(null);
   if (lookaheadBox) {
     lookaheadBox.checked = lookaheadOn;
     lookaheadBox.onchange = () => {
@@ -463,9 +621,17 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const wantWorkers = safeBudget >= 3000 ? desiredWorkers() : Math.min(1, desiredWorkers());
     const pool = ensureWorkerPool(wantWorkers);
 
+    const priorityList = priorityOfficers.size ? [...priorityOfficers] : undefined;
+
     if (pool.length === 0) {
       const lookup = items ? (id: number) => items[id] : undefined;
-      return planTurn(s, mapTerrain, st, { budgetMs: safeBudget, maxDepth, items: lookup, stageIntel });
+      return planTurn(s, mapTerrain, st, {
+        budgetMs: safeBudget,
+        maxDepth,
+        items: lookup,
+        stageIntel,
+        priorityOfficers: priorityList,
+      });
     }
 
     // Single worker path (fast budgets < 3s or 1-core hosts)
@@ -473,7 +639,18 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const id = ++workerReqId;
       const resp = await callWorker(
         pool[0],
-        { kind: 'plan', id, state: s, terrain: mapTerrain, strategy: st, budgetMs: safeBudget, maxDepth, itemTable: items, stageIntel },
+        {
+          kind: 'plan',
+          id,
+          state: s,
+          terrain: mapTerrain,
+          strategy: st,
+          budgetMs: safeBudget,
+          maxDepth,
+          itemTable: items,
+          stageIntel,
+          priorityOfficers: priorityList,
+        },
         safeBudget + 4000,
       );
       return resp?.result ?? null;
@@ -499,6 +676,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
             stageIntel,
             portfolioVariant: idx,
             skipFinalShootout: true,
+            priorityOfficers: priorityList,
           },
           searchBudget + 3500,
         ),
@@ -564,6 +742,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
               seeds: DEFAULT_VERIFY_SEEDS,
               itemTable: items,
               stageIntel,
+              priorityOfficers: priorityList,
             },
             Math.max(800, remMs + 1500),
           ),
@@ -788,7 +967,9 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       if (!data || data.length !== STATE_SIZE || data[0] === lastSeq || !on) return;
       const s = parseState(data);
       if (!s) return;
+      lastState = s;
       lastUnits = s.ours.map((u) => u.name);
+      renderCoach(s);
       const adapted = adaptFromTurn(s, strategy, memory);
       strategy = adapted.strategy;
       memory = adapted.memory;
@@ -838,7 +1019,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         actions = decideActions(s, strategy, orders, vipSlot);
         itemActions = decideItemActions(s, orders, actions, vipSlot);
       }
-      await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions, itemActions, preMoves));
+      await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions, itemActions, preMoves, mapTerrain));
       lastSeq = s.seq;
       const { active } = resolveStrategy(s, strategy);
       const expSum = actions.reduce((acc, a) => acc + a.exp, 0);
@@ -848,7 +1029,10 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const badges: string[] = [];
       if (preMoves.length) badges.push(`이동행동 ${preMoves.length}건`);
       if (actions.length) badges.push(`책략 ${actions.length}건, 예상 +${expSum} EXP`);
-      if (itemActions.length) badges.push(`회복도구 ${itemActions.length}건`);
+      const bookCount = itemActions.filter((ia) => tacticBookSpec(ia.itemId) !== null).length;
+      const healCount = itemActions.length - bookCount;
+      if (healCount) badges.push(`회복도구 ${healCount}건`);
+      if (bookCount) badges.push(`병법서 ${bookCount}건`);
       write(
         badges.length ? `${turnInfo} (${badges.join(' · ')})` : turnInfo,
         ...(planNote ? [`  [수읽기] ${planNote}`] : []),

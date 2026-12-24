@@ -26,18 +26,22 @@ import { rangeCells, type Field } from './engine/battle/hex';
 import {
   attackPower,
   castableTactics,
+  combatExp,
   defencePower,
   healAmounts,
   healKind,
   type ItemLookup,
   maxHp,
   moraleDrop,
+  moraleLoss,
   physicalDamage,
   Rng,
+  tacticDamage,
   tacticSucceeds,
   tacticTerrainOk,
   tryCure,
 } from './engine/battle/rules';
+import { tacticBookSpec } from './level99';
 import {
   CLASS_BAND,
   CLASS_COUNT,
@@ -1939,7 +1943,7 @@ export function decideActions(
 export function itemDisplayName(s: BattleState, itemId: number): string {
   const live = s.itemTable?.[itemId]?.name?.trim();
   if (live) return live;
-  return healingItemSpec(itemId)?.defaultName ?? `도구#${itemId}`;
+  return healingItemSpec(itemId)?.defaultName ?? tacticBookSpec(itemId)?.defaultName ?? `도구#${itemId}`;
 }
 
 /**
@@ -2353,6 +2357,7 @@ function encodeItemActions(
   s: BattleState,
   itemActions: ItemAction[],
   preMoves: PreMove[] = [],
+  terrain?: Uint8Array | null,
 ): EncodedItemRecord[] {
   const records: EncodedItemRecord[] = [];
   const gridField = { width: s.width, height: s.height } as Field;
@@ -2365,7 +2370,65 @@ function encodeItemActions(
     const user = s.bySlot.get(act.slot);
     if (!user || act.slot >= PLAYER_SLOTS || act.itemIdx < 0 || act.itemIdx >= 8) continue;
     const spec = healingItemSpec(act.itemId);
-    if (!spec) continue;
+    if (!spec) {
+      // Non-lethal offensive tactic book chip (0x22..0x2a, flags bit 1 = 2, hardware-clamped HP & morale >= 1 in aiblob.asm)
+      const bSpec = tacticBookSpec(act.itemId);
+      if (!bSpec) continue;
+      if (user.items && user.items[act.itemIdx] !== act.itemId) continue;
+      if (bSpec.element === 0 && WEATHER_TYPE[s.weather ?? 0] === RAIN) continue;
+      const target = s.bySlot.get(act.target);
+      if (!target || target.slot < PLAYER_SLOTS || target.troops <= 1) continue;
+      const uPos = posOf.get(user.slot) ?? { x: user.x, y: user.y };
+      const tPos = posOf.get(target.slot) ?? { x: target.x, y: target.y };
+      const cells = rangeCells(gridField, uPos.x, uPos.y, bSpec.rangeShape, false);
+      if (!cells.some(([x, y]) => x === tPos.x && y === tPos.y)) continue;
+      const tTerr = terrain ? (terrain[tPos.y * s.width + tPos.x] ?? 0) : 0;
+      if (terrain && !tacticTerrainOk(bSpec.element, tTerr)) continue;
+      const oc = {
+        lead: user.lead ?? 65,
+        force: user.force ?? 65,
+        intel: user.intel,
+        hp: user.troops,
+        cls: user.cls,
+        level: Math.max(1, user.level),
+        exp: user.exp,
+        items: user.items ?? [],
+      };
+      const ot = {
+        lead: target.lead ?? 65,
+        force: target.force ?? 65,
+        intel: target.intel,
+        hp: target.troops,
+        cls: target.cls,
+        level: Math.max(1, target.level),
+        exp: target.exp,
+        items: target.items ?? [],
+      };
+      const dmgRaw = tacticDamage(rng, {
+        kind: 3,
+        element: bSpec.element,
+        power: bSpec.power,
+        caster: oc,
+        target: ot,
+        targetTerrain: tTerr,
+        weather: s.weather ?? 0,
+        targetHp: target.troops,
+      });
+      const hpSub = Math.max(1, Math.min(dmgRaw, target.troops - 1));
+      const mSub = Math.min(moraleLoss(3, hpSub, target.troops, ot.level, target.morale), Math.max(0, target.morale - 1));
+      const expAdd = combatExp(true, oc.level, ot.level, false, target.slot);
+      records.push({
+        userSlot: act.slot,
+        itemIdx: act.itemIdx,
+        itemId: act.itemId,
+        targetSlot: target.slot,
+        hpAdd: hpSub,
+        maxHp: expAdd,
+        moraleAdd: mSub,
+        flags: 2,
+      });
+      continue;
+    }
     if (user.items && user.items[act.itemIdx] !== act.itemId) continue;
 
     const uPos = posOf.get(user.slot) ?? { x: user.x, y: user.y };
@@ -2433,12 +2496,13 @@ export function orderFile(
   actions: TacticAction[] = [],
   itemActions: ItemAction[] = [],
   _preMoves: PreMove[] = [],
+  terrain?: Uint8Array | null,
 ): Uint8Array {
   // Never emit silent RAM-teleport PreMove records: MAIN.EXE caches unit sprites across 4 tile layers
   // and only erases/redraws them via native movement (1cb6:c3f4). Standing tactics & items stay 100% pure DGROUP.
   const encodedTactics = actions.length > 0 ? encodeTacticActions(s, actions, []) : [];
   const tacticCount = encodedTactics.length;
-  const encodedItems = itemActions.length > 0 ? encodeItemActions(s, itemActions, []) : [];
+  const encodedItems = itemActions.length > 0 ? encodeItemActions(s, itemActions, [], terrain) : [];
   const itemCount = encodedItems.length;
 
   const hasExtended = tacticCount > 0 || itemCount > 0;

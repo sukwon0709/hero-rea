@@ -88,6 +88,10 @@
           <span>전략</span>
           <span class="aistrategy-pill">진화 챔피언</span>
         </button>
+        <button type="button" class="ui-tab" data-drawer="coach" aria-expanded="false">
+          <span>2099+ 육성</span>
+          <span class="aicoach-pill" hidden>0/0</span>
+        </button>
         <button type="button" class="ui-tab" data-drawer="log" aria-expanded="false">
           <span>명령 기록</span>
           <span class="ailog-count" hidden>0</span>
@@ -141,6 +145,25 @@
       </details>
     </div>
 
+    <div class="ai-drawer ai-coach-drawer" data-panel="coach" hidden>
+      <div class="drawer-section">
+        <div class="drawer-head">
+          <span class="drawer-title">극한 Lv.99 육성 코치 (목표 19~23명 99 · 2099+)</span>
+          <div class="drawer-actions">
+            <span class="coach-meta drawer-summary">전투 시작 대기 중</span>
+            <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost coach-clear-pins" hidden>핀 초기화</button>
+          </div>
+        </div>
+        <div class="coach-metrics"></div>
+        <div class="coach-roster"></div>
+      </div>
+      <div class="coach-tips"></div>
+      <details class="aidetails coach-branches-wrap">
+        <summary>최다 전투(48~51전) 분기 가이드</summary>
+        <div class="coach-branches"></div>
+      </details>
+    </div>
+
     <div class="ai-drawer" data-panel="log" hidden>
       <div class="drawer-head">
         <span class="drawer-title">턴별 수읽기 &amp; 명령 기록 (최신순)</span>
@@ -157,6 +180,7 @@
         <li><b>자동전투 시작</b>: 전투 중 게임 메뉴 맨 아래 <b>자동전투</b>를 고르면 커스텀 AI가 아군을 지휘합니다. (커스텀 AI를 끄면 게임 원래 AI로 동작)</li>
         <li><b>수동 조작 복귀</b>: 컴퓨터가 움직이는 동안 아무 키나 누르면 다음 턴부터 직접 조작할 수 있습니다. 전투 종료 시 자동 해제됩니다.</li>
         <li><b>AI 전투 속도</b>: 2x~10x 배속은 AI 자동전투 중에만 적용됩니다 (2x: 5속, 3x: 전투 화면 생략, 5x/10x: 적 이동 생략 + 수직귀선 가속). 수동 조작·스토리·배경음은 원래 설정과 정상 1배속을 자동 유지합니다.</li>
+        <li><b>2099+ 극한 육성</b>: <b>2099+ 육성</b> 탭에서 장수의 <b>★</b> 버튼을 누르면 해당 장수에게 보스 막타·경험치 가중치가 집중되고, 유비·고레벨은 자동으로 막타를 양보합니다. 군악대 2~3기 십자(+) 진형과 초열서·소용돌이서 비살상 파밍도 자동 지원합니다.</li>
       </ul>
     </div>
   </aside>

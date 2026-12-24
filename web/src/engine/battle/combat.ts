@@ -394,3 +394,64 @@ export function useHealingItem(s: CombatState, userSlot: number, itemIdx: number
   res.ok = true;
   return res;
 }
+
+/**
+ * Executes a battle offensive tactic book (docs/BATTLE.md 1cb6:ab86, 0x22..0x2a: 낙석서/소용돌이서/초열서 등).
+ * When `nonLethalOnly` is true (used for DGROUP-safe chip farming via aiblob.asm), clamps enemy HP & morale to >= 1
+ * so the item never kills/routs in DGROUP and always grants guaranteed non-kill combatExp (+4..+16).
+ */
+export function useTacticBookItem(
+  s: CombatState,
+  userSlot: number,
+  itemIdx: number,
+  targetSlot: number,
+  nonLethalOnly = true,
+): CastResult {
+  const res: CastResult = { ok: false, hits: [], confused: [], healed: [], left: [] };
+  const u = s.units[userSlot];
+  if (!u || u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) return res;
+  const o = officerOf(s, userSlot);
+  if (itemIdx < 0 || itemIdx >= o.items.length) return res;
+  const id = o.items[itemIdx];
+  if (id < 0x22 || id > 0x2a) return res;
+  const element = 2 - Math.trunc((id - 0x22) / 3);
+  const power = (id - 0x22) % 3;
+  if (element === 0 && WEATHER_TYPE[s.weather] === RAIN) return res;
+  if (targetSlot < 0 || targetSlot >= UNIT_SLOTS) return res;
+  const tu = s.units[targetSlot];
+  if (!tu || tu.status !== Status.Field || sideOf(targetSlot) === sideOf(userSlot)) return res;
+  const inRange = unitsInRange(s, u, power | 0x80, u.x, u.y, false);
+  if (!inRange.includes(targetSlot)) return res;
+  const terr = terrainAt(s, tu.x, tu.y);
+  if (!tacticTerrainOk(element, terr)) return res;
+
+  const ot = officerOf(s, targetSlot);
+  const hpBefore = ot.hp;
+  const dmgRaw = tacticDamage(s.rng, {
+    kind: 3,
+    element,
+    power,
+    caster: o,
+    target: ot,
+    targetTerrain: terr,
+    weather: s.weather,
+    targetHp: hpBefore,
+  });
+  const dmg = nonLethalOnly ? Math.min(dmgRaw, Math.max(0, hpBefore - 1)) : dmgRaw;
+  if (nonLethalOnly && hpBefore <= 1) return res;
+  const mLossRaw = moraleLoss(3, dmg, hpBefore, ot.level, tu.morale);
+  const mLoss = nonLethalOnly ? Math.min(mLossRaw, Math.max(0, tu.morale - 1)) : mLossRaw;
+  const killed = !nonLethalOnly && dmg === hpBefore;
+  const gained = combatExp(sideOf(userSlot), o.level, ot.level, killed, targetSlot);
+
+  ot.hp = Math.max(nonLethalOnly ? 1 : 0, hpBefore - dmg);
+  if (mLoss > 0) tu.morale = Math.max(nonLethalOnly ? 1 : 0, tu.morale - mLoss);
+  exp(s, userSlot, gained);
+  o.items[itemIdx] = NONE;
+  u.flags |= UnitFlag.Acted;
+  res.hits.push({ attacker: userSlot, defender: targetSlot, damage: dmg, moraleLoss: mLoss, exp: gained, counter: null, left: [] });
+  if (!nonLethalOnly && mustLeave(ot, tu)) res.left.push(targetSlot);
+  res.ok = true;
+  return res;
+}
+
