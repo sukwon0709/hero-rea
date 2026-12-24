@@ -133,12 +133,16 @@ export function bridgeFiles(): { path: string; contents: Uint8Array }[] {
 
 /** Wires the 커스텀 AI checkbox and log, and answers the game's AISTATE.BIN while it is on. */
 export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => BridgeCI | null) {
-  const box = panel.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  const box = panel.querySelector<HTMLInputElement>('.aimain') ?? panel.querySelector<HTMLInputElement>('input[type=checkbox]')!;
   const lookaheadBox = panel.querySelector<HTMLInputElement>('.ailookahead');
   const budgetSelect = panel.querySelector<HTMLSelectElement>('.aibudget');
   const speedSelect = panel.querySelector<HTMLSelectElement>('.aispeed');
   const log = panel.querySelector<HTMLElement>('.ailog')!;
+  const logCountEl = panel.querySelector<HTMLElement>('.ailog-count');
+  const logCopyBtn = panel.querySelector<HTMLButtonElement>('.ailog-copy');
+  const logClearBtn = panel.querySelector<HTMLButtonElement>('.ailog-clear');
   const statusEl = panel.querySelector<HTMLElement>('.aistatus');
+  const liveEl = panel.querySelector<HTMLElement>('.ailive');
   let on = loadOn();
   let lookaheadOn = loadLookahead();
   let budgetMs = loadBudget();
@@ -153,7 +157,66 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   let strategy = loadStrategy();
   let memory = loadMemory();
   let lastUnits: string[] = [];
+
+  const syncAiState = () => {
+    panel.dataset.aiOff = on ? '0' : '1';
+  };
+  const syncLogCount = () => {
+    if (!logCountEl) return;
+    const n = log.childElementCount;
+    logCountEl.textContent = String(n);
+    logCountEl.hidden = n === 0;
+  };
+
+  // Wire single-open collapsible drawers in the AI toolbar.
+  const drawerTabs = [...panel.querySelectorAll<HTMLButtonElement>('[data-drawer]')];
+  const drawerPanels = [...panel.querySelectorAll<HTMLElement>('[data-panel]')];
+  const setDrawer = (name: string | null) => {
+    for (const tab of drawerTabs) {
+      const active = tab.dataset.drawer === name;
+      tab.classList.toggle('is-active', active);
+      tab.setAttribute('aria-expanded', String(active));
+    }
+    for (const dp of drawerPanels) {
+      dp.hidden = dp.dataset.panel !== name;
+    }
+  };
+  for (const tab of drawerTabs) {
+    tab.onclick = () => {
+      const target = tab.dataset.drawer ?? null;
+      const isAlreadyOpen = tab.classList.contains('is-active');
+      setDrawer(isAlreadyOpen ? null : target);
+    };
+  }
+  panel.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') setDrawer(null);
+  });
+
+  if (logCopyBtn) {
+    logCopyBtn.onclick = async () => {
+      const text = [...log.children].map((el) => el.textContent ?? '').join('\n');
+      if (!text.trim()) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        const orig = logCopyBtn.textContent;
+        logCopyBtn.textContent = '복사됨 ✓';
+        setTimeout(() => {
+          logCopyBtn.textContent = orig;
+        }, 1400);
+      } catch {
+        // Clipboard permission unavailable; ignore silently.
+      }
+    };
+  }
+  if (logClearBtn) {
+    logClearBtn.onclick = () => {
+      log.replaceChildren();
+      syncLogCount();
+    };
+  }
+
   box.checked = on;
+  syncAiState();
   if (lookaheadBox) {
     lookaheadBox.checked = lookaheadOn;
     lookaheadBox.onchange = () => {
@@ -190,6 +253,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     div.textContent = lines.join('\n');
     log.prepend(div);
     while (log.childElementCount > LOG_LINES) log.lastElementChild!.remove();
+    syncLogCount();
   };
 
   const terrain = (map: number): Uint8Array | null => {
@@ -485,6 +549,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   box.onchange = async () => {
     on = box.checked;
     saveOn(on);
+    syncAiState();
     const ci = getCi();
     // The game reads the first byte before each of its passes: 0xff means "do not wait".
     if (ci) await ci.fsWriteFile(ORDER_FILE, Uint8Array.of(on ? 0 : ORDERS_OFF));
@@ -504,11 +569,26 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const reset = panel.querySelector<HTMLButtonElement>('.aireset')!;
     const status = panel.querySelector<HTMLElement>('.aistatus')!;
     const shown = panel.querySelector<HTMLElement>('.aistrategy')!;
+    const pill = panel.querySelector<HTMLElement>('.aistrategy-pill');
     const settings = panel.querySelector<HTMLElement>('.aisettings')!;
     const json = panel.querySelector<HTMLElement>('.aijson')!;
     let evolveAbort: AbortController | null = null;
+    const shortLabel = (s: Strategy): string => {
+      if (s.summary === EVOLVED_STRATEGY.summary || s.summary.startsWith('진화 전략')) return '진화 챔피언';
+      if (s.summary === FARMING_STRATEGY.summary || s.summary.includes('Lv.99')) return 'Lv.99 파밍';
+      if (s.summary === DEFAULT_STRATEGY.summary) return '기본 전략';
+      return '커스텀';
+    };
     const show = () => {
       shown.textContent = strategy.summary;
+      const label = shortLabel(strategy);
+      if (pill) {
+        pill.textContent = label;
+        pill.title = strategy.summary;
+      }
+      champ?.classList.toggle('is-active', label === '진화 챔피언');
+      farm?.classList.toggle('is-active', label === 'Lv.99 파밍');
+      reset.classList.toggle('is-active', label === '기본 전략');
       settings.textContent = describeStrategy(strategy).join('\n');
       json.textContent = JSON.stringify(strategy, null, 2);
     };
@@ -669,8 +749,16 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       let planNote: string | null = null;
       if (lookaheadOn) {
         if (statusEl) statusEl.textContent = `${s.turn + 1}턴 정밀 수읽기 중... (최대 ${(Math.min(budgetMs, 29000) / 1000).toFixed(1)}초)`;
+        if (liveEl) {
+          liveEl.textContent = `${s.turn + 1}턴 수읽기 중…`;
+          liveEl.classList.add('is-busy');
+        }
         const planned = await runLookahead(s, mapTerrain, strategy, stageIntel);
-        if (!on) return;
+        if (liveEl) liveEl.classList.remove('is-busy');
+        if (!on) {
+          if (liveEl) liveEl.textContent = '';
+          return;
+        }
         if (planned) {
           orders = planned.orders;
           actions = planned.actions;
@@ -678,11 +766,13 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
           preMoves = planned.preMoves;
           planNote = planned.reason;
           if (statusEl) statusEl.textContent = planned.reason;
+          if (liveEl) liveEl.textContent = `${s.turn + 1}턴 완료 · ${(planned.elapsedMs / 1000).toFixed(1)}초`;
         } else {
           orders = decide(s, mapTerrain, strategy);
           actions = decideActions(s, strategy, orders, vipSlot);
           itemActions = decideItemActions(s, orders, actions, vipSlot);
           if (statusEl) statusEl.textContent = '수읽기 시간 초과 → 즉시 휴리스틱 전략 적용';
+          if (liveEl) liveEl.textContent = `${s.turn + 1}턴 즉시 적용`;
         }
       } else {
         orders = decide(s, mapTerrain, strategy);
