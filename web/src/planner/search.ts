@@ -24,21 +24,28 @@ import {
 import { Rng } from '../engine/battle/rules';
 import { CLASS_BAND, CLASS_SUPPLY, NONE } from '../engine/battle/types';
 import { isEventDeferred } from '../stageintel';
+import { sequentialBeamSearch } from './beam';
 import { buildMacroPlans, unitItemChoices, unitOrderChoices, unitTacticChoices } from './candidates';
 import { evaluateCandidate } from './rollout';
 import {
+  BATTLE_PHASE_LABEL,
   buildSnapshot,
+  classifyBattlePhase,
   clonePlan,
+  compareRollout,
+  compareRolloutTiers,
   computeDynamicFinishTurns,
   DEFAULT_DEEP_SEEDS,
   DEFAULT_FAST_SEEDS,
   DEFAULT_ULTRA_SEEDS,
   DEFAULT_VERIFY_SEEDS,
+  isBetterRollout,
   needsExp,
   nowMs,
   planSignature,
   ratio,
   safeOrders,
+  type BattlePhase,
   type CandidatePlan,
   type PlannerOptions,
   type PlanResult,
@@ -48,8 +55,9 @@ import {
 /**
  * Real-time multi-turn lookahead planner.
  * Runs iterative deepening (1 -> 2 -> 3 -> 4 full turns = 2 -> 4 -> 6 -> 8 ply) within `budgetMs`
- * using the exact battle engine, Move-then-Action pre-moves, 2-unit joint pair coordination,
- * Anytime multi-unit Large Neighborhood Search (LNS), and up to 17-seed risk-averse verification.
+ * (or deterministic `maxEvaluations`) using the exact battle engine, 5-tier lexicographic evaluation,
+ * sequential actionOrder beam search, 2-unit joint pair coordination, Anytime multi-unit LNS, and
+ * up to 17-seed risk-averse verification.
  */
 export function planTurn(
   s: BattleState,
@@ -58,8 +66,12 @@ export function planTurn(
   opts: PlannerOptions = {},
 ): PlanResult {
   const t0 = nowMs();
+  const maxEvals =
+    opts.maxEvaluations !== undefined && Number.isFinite(opts.maxEvaluations) && opts.maxEvaluations > 0
+      ? Math.max(10, Math.floor(opts.maxEvaluations))
+      : undefined;
   const budgetMs = Math.max(20, Math.min(opts.budgetMs ?? 4500, 30000));
-  const deadline = t0 + budgetMs;
+  const deadline = maxEvals !== undefined ? Infinity : t0 + budgetMs;
   const maxDepth = Math.max(1, Math.min(4, opts.maxDepth ?? (budgetMs >= 8000 ? 4 : 3)));
   const fastSeeds = opts.fastSeeds ?? DEFAULT_FAST_SEEDS;
   const deepSeeds = opts.deepSeeds ?? DEFAULT_DEEP_SEEDS;
@@ -78,6 +90,9 @@ export function planTurn(
       avgScore: 0,
       worstScore: 0,
       winRate: 0,
+      desiredWinRate: 0,
+      prematureEndRate: 0,
+      recklessAmbushRate: 0,
       timeoutRate: 0,
       leaderDeathRate: 0,
       worstLeaderMinHpRatio: 1,
@@ -101,6 +116,7 @@ export function planTurn(
       best: empty,
       baseline: empty,
       reason: '전투 종료 또는 대상 없음',
+      phase: 'FINISH',
     };
   }
 
@@ -127,10 +143,23 @@ export function planTurn(
     snap.bossDuelDist,
   );
   const inFinish = !st.farming || remaining <= dynFinish || !s.ours.some(needsExp);
+  const safeFarmWindow =
+    Boolean(st.farming) &&
+    !inFinish &&
+    hasFarmResPlan &&
+    !snap.hasAreaAmbush &&
+    !snap.imminentReinforcement &&
+    snap.initEnemyCount <= fp.spareEnemies &&
+    snap.staticDefenders;
+  const phase: BattlePhase = classifyBattlePhase(snap, st, inFinish, safeFarmWindow);
 
   const cacheByKey = new Map<number, Map<string, RolloutSummary>>();
   const lethalByKey = new Map<number, Set<string>>();
   let evaluated = 0;
+
+  const stageCap = (frac: number) => (maxEvals !== undefined ? Math.max(1, Math.floor(maxEvals * frac)) : Infinity);
+  const overBudget = (untilMs: number, evalCap = maxEvals ?? Infinity): boolean =>
+    maxEvals !== undefined ? evaluated >= Math.min(maxEvals, evalCap) : nowMs() >= untilMs;
 
   const evalMemo = (
     plan: CandidatePlan,
@@ -153,6 +182,9 @@ export function planTurn(
         avgScore: -1_500_000,
         worstScore: -1_500_000,
         winRate: 0,
+        desiredWinRate: 0,
+        prematureEndRate: 0,
+        recklessAmbushRate: 0,
         timeoutRate: 0,
         leaderDeathRate: 1,
         worstLeaderMinHpRatio: 0,
@@ -218,6 +250,7 @@ export function planTurn(
   record(basePlan, baseEval1);
 
   const stageADeadline = t0 + Math.max(45, budgetMs * 0.55);
+  const stageAEvalCap = stageCap(0.35);
   const seenMacroSig = new Set<string>([
     planSignature(basePlan.orders, basePlan.actions, basePlan.itemActions, basePlan.preMoves),
   ]);
@@ -227,12 +260,12 @@ export function planTurn(
     const mSig = planSignature(p.orders, p.actions, p.itemActions, p.preMoves);
     if (seenMacroSig.has(mSig)) continue;
     seenMacroSig.add(mSig);
-    if (nowMs() >= deadline || (evaluatedMacros >= 8 && nowMs() >= stageADeadline)) break;
+    if (overBudget(deadline) || (evaluatedMacros >= 8 && overBudget(stageADeadline, stageAEvalCap))) break;
     const ev = evalMemo(p, 1, fastSeeds);
     record(p, ev);
     evaluatedMacros++;
   }
-  scored.sort((a, b) => b.eval.score - a.eval.score);
+  scored.sort((a, b) => compareRollout(b.eval, a.eval));
 
   // Prioritize units by impact: 유비/VIP first, lethally-exposed/wounded frontliners, active duelists/persuaders, then closest fighters.
   const duelistOfficers = new Set([
@@ -310,6 +343,48 @@ export function planTurn(
     return list;
   };
 
+  // Stage A2: Sequential actionOrder Beam Search (synthesizes coordinated multi-unit tile handoffs & kill chains
+  // in exact MAIN.EXE 1cb6:3e12 execution order before Stage B coordinate ascent)
+  const stageA2Allowed =
+    s.ours.length >= 2 &&
+    (maxEvals !== undefined || (budgetMs >= 210 && nowMs() < t0 + budgetMs * 0.45)) &&
+    !overBudget(deadline - 30, stageCap(0.45));
+  if (stageA2Allowed) {
+    const seqWidth = maxEvals !== undefined ? 3 : budgetMs >= 4000 ? 6 : budgetMs >= 1000 ? 4 : 2;
+    const seqBranch = maxEvals !== undefined ? 3 : budgetMs >= 4000 ? 4 : 3;
+    const seqSliceMs = budgetMs >= 4000 ? 45 : budgetMs >= 1000 ? 22 : 10;
+    const seqUntilMs = maxEvals !== undefined ? Infinity : Math.min(deadline - 30, nowMs() + seqSliceMs);
+    const seqSeed = fastSeeds[variant % fastSeeds.length] ?? 11;
+    const beamPlans = sequentialBeamSearch(
+      s,
+      snap,
+      tmap,
+      st,
+      phase,
+      basePlan.orders,
+      getOrderChoices,
+      (u, standOrder) => unitTacticChoices(s, u, standOrder, st, snap.terrain, snap.items, snap.vipSlot, inFinish),
+      getItemChoices,
+      {
+        beamWidth: seqWidth,
+        maxBranchPerUnit: seqBranch,
+        seed: seqSeed,
+        untilMs: seqUntilMs,
+        variant,
+      },
+    );
+    const maxEvalBeam = Math.min(beamPlans.length, maxEvals !== undefined ? 3 : budgetMs >= 4000 ? 5 : 2);
+    for (let bi = 0; bi < maxEvalBeam; bi++) {
+      if (overBudget(deadline - 20, stageCap(0.48))) break;
+      const bp = beamPlans[bi];
+      const bSig = planSignature(bp.orders, bp.actions, bp.itemActions, bp.preMoves);
+      if (seenSig.has(bSig)) continue;
+      const ev = evalMemo(bp, 1, fastSeeds);
+      record(bp, ev);
+    }
+    scored.sort((a, b) => compareRollout(b.eval, a.eval));
+  }
+
   // Guaranteed-diversity promotion for Depth 2/3/4: keeps top-score candidates AND reserves 1 slot for the
   // safest zero-death leader/VIP plan whenever the top plan shows any leader/VIP risk, so Depth-1 myopic
   // plans never crowd out safe retreats before Depth 2/3 can spot multi-turn lethal traps!
@@ -368,6 +443,7 @@ export function planTurn(
     units: BattleUnit[],
     untilMs: number,
     maxSweeps: number,
+    evalCap = maxEvals ?? Infinity,
   ): { plan: CandidatePlan; eval: RolloutSummary } => {
     let curPlan = clonePlan(start.plan);
     let curEval = start.eval;
@@ -375,13 +451,13 @@ export function planTurn(
     for (let sweep = 0; sweep < maxSweeps; sweep++) {
       let improved = false;
       for (const u of units) {
-        if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
+        if (overBudget(untilMs, evalCap)) return { plan: curPlan, eval: curEval };
         const idx = curPlan.orders.findIndex((o) => o.slot === u.slot);
         if (idx < 0) continue;
 
         const choices = getOrderChoices(u, curPlan.orders[idx]);
         for (const ch of choices) {
-          if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
+          if (overBudget(untilMs, evalCap)) return { plan: curPlan, eval: curEval };
           const trial = clonePlan(curPlan);
           trial.orders[idx] = ch;
           if (ch.mode === MODE_MOVE_ONLY) {
@@ -397,8 +473,9 @@ export function planTurn(
             u.cls !== CLASS_BAND &&
             u.cls !== CLASS_SUPPLY &&
             ratio(u) >= 0.45 &&
+            compareRolloutTiers(ev, curEval) === 0 &&
             ev.score >= curEval.score;
-          if (ev.score > curEval.score + 5 || passiveToActiveTie) {
+          if (isBetterRollout(ev, curEval, 5) || passiveToActiveTie) {
             curPlan = trial;
             curEval = ev;
             improved = true;
@@ -413,7 +490,7 @@ export function planTurn(
         const tacChoices = unitTacticChoices(s, u, standOrder, st, snap.terrain, snap.items, snap.vipSlot, inFinish);
         if (tacChoices.length > 1) {
           for (const tac of tacChoices) {
-            if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
+            if (overBudget(untilMs, evalCap)) return { plan: curPlan, eval: curEval };
             const trial = clonePlan(curPlan);
             trial.actions = trial.actions.filter((a) => a.slot !== u.slot);
             trial.preMoves = trial.preMoves.filter((m) => m.slot !== u.slot);
@@ -423,7 +500,7 @@ export function planTurn(
               trial.itemActions = trial.itemActions.filter((ia) => ia.slot !== u.slot);
             }
             const ev = evalMemo(trial, depth, seeds, curEval.leaderDeathRate === 0);
-            if (ev.score > curEval.score + 5) {
+            if (isBetterRollout(ev, curEval, 5)) {
               curPlan = trial;
               curEval = ev;
               improved = true;
@@ -435,7 +512,7 @@ export function planTurn(
         const itemChoices = getItemChoices(u);
         if (itemChoices.length > 1) {
           for (const ia of itemChoices) {
-            if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
+            if (overBudget(untilMs, evalCap)) return { plan: curPlan, eval: curEval };
             const trial = clonePlan(curPlan);
             trial.itemActions = trial.itemActions.filter((x) => x.slot !== u.slot);
             trial.preMoves = [];
@@ -444,7 +521,7 @@ export function planTurn(
               trial.actions = trial.actions.filter((a) => a.slot !== u.slot);
             }
             const ev = evalMemo(trial, depth, seeds, curEval.leaderDeathRate === 0);
-            if (ev.score > curEval.score + 5) {
+            if (isBetterRollout(ev, curEval, 5)) {
               curPlan = trial;
               curEval = ev;
               improved = true;
@@ -505,6 +582,7 @@ export function planTurn(
     verifySeeds: number[],
     units: BattleUnit[],
     untilMs: number,
+    evalCap = maxEvals ?? Infinity,
   ): { plan: CandidatePlan; eval: RolloutSummary } => {
     let curPlan = clonePlan(start.plan);
     let curEval = start.eval;
@@ -513,32 +591,32 @@ export function planTurn(
     const moveCap = picked.length >= 4 ? 4 : 5;
     for (let i = 0; i < picked.length; i++) {
       for (let j = i + 1; j < picked.length; j++) {
-        if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
+        if (overBudget(untilMs, evalCap)) return { plan: curPlan, eval: curEval };
         const u1 = picked[i];
         const u2 = picked[j];
         const m1s = topUnitMoves(curPlan, u1, moveCap);
         const m2s = topUnitMoves(curPlan, u2, moveCap);
-        const baseScreen = evalMemo(curPlan, depth, screenSeeds).score;
+        const baseScreen = evalMemo(curPlan, depth, screenSeeds);
         let bestPairPlan: CandidatePlan | null = null;
         let bestPairScreen = baseScreen;
 
         for (let a = 1; a < m1s.length; a++) {
           for (let b = 1; b < m2s.length; b++) {
-            if (nowMs() >= untilMs) break;
+            if (overBudget(untilMs, evalCap)) break;
             const trial = clonePlan(curPlan);
             if (!applyUnitMove(trial, u1, m1s[a])) continue;
             if (!applyUnitMove(trial, u2, m2s[b])) continue;
-            const sc = evalMemo(trial, depth, screenSeeds, curEval.leaderDeathRate === 0).score;
-            if (sc > bestPairScreen + 20) {
+            const sc = evalMemo(trial, depth, screenSeeds, curEval.leaderDeathRate === 0);
+            if (isBetterRollout(sc, bestPairScreen, 20)) {
               bestPairScreen = sc;
               bestPairPlan = trial;
             }
           }
         }
 
-        if (bestPairPlan && nowMs() < untilMs) {
+        if (bestPairPlan && !overBudget(untilMs, evalCap)) {
           const verified = evalMemo(bestPairPlan, depth, verifySeeds, curEval.leaderDeathRate === 0);
-          if (verified.score > curEval.score + 5) {
+          if (isBetterRollout(verified, curEval, 5)) {
             curPlan = bestPairPlan;
             curEval = verified;
           }
@@ -555,6 +633,7 @@ export function planTurn(
     verifySeeds: number[],
     untilMs: number,
     seedBase: number,
+    evalCap = maxEvals ?? Infinity,
   ): { plan: CandidatePlan; eval: RolloutSummary } => {
     let curPlan = clonePlan(start.plan);
     let curEval = start.eval;
@@ -571,12 +650,12 @@ export function planTurn(
     rebuildPool(curPlan);
 
     const screenDepth = Math.min(2, depth);
-    let curScreen = evalMemo(curPlan, screenDepth, fastSeeds).score;
+    let curScreen = evalMemo(curPlan, screenDepth, fastSeeds);
     const maxIters = 180;
     const maxStaleIters = 45;
     let staleIters = 0;
 
-    for (let iter = 0; iter < maxIters && staleIters < maxStaleIters && nowMs() < untilMs; iter++) {
+    for (let iter = 0; iter < maxIters && staleIters < maxStaleIters && !overBudget(untilMs, evalCap); iter++) {
       staleIters++;
       // Pick 2..3 (or 4 on larger teams) distinct units to jointly perturb
       const k = Math.min(unitPriority.length, 2 + (iter % 3 === 2 && unitPriority.length >= 4 ? 2 : iter % 2));
@@ -605,14 +684,15 @@ export function planTurn(
       }
       if (!ok) continue;
 
-      const sc = evalMemo(trial, screenDepth, fastSeeds, curEval.leaderDeathRate === 0).score;
-      // Only promote to full-depth verification if it beats or closely challenges current screen score
-      if (sc > curScreen - 1500 && nowMs() < untilMs) {
+      const sc = evalMemo(trial, screenDepth, fastSeeds, curEval.leaderDeathRate === 0);
+      const tierCmp = compareRolloutTiers(sc, curScreen);
+      // Only promote to full-depth verification if it beats Tiers 1-3 or challenges current screen score within margin
+      if ((tierCmp > 0 || (tierCmp === 0 && sc.score > curScreen.score - 1500)) && !overBudget(untilMs, evalCap)) {
         const verified = evalMemo(trial, depth, verifySeeds, curEval.leaderDeathRate === 0);
-        if (verified.score > curEval.score + 5) {
+        if (isBetterRollout(verified, curEval, 5)) {
           curPlan = trial;
           curEval = verified;
-          curScreen = Math.max(curScreen, sc);
+          if (compareRollout(sc, curScreen) > 0) curScreen = sc;
           staleIters = 0;
           rebuildPool(curPlan);
         }
@@ -624,16 +704,26 @@ export function planTurn(
   // Stage B: Cooperative per-unit coordinate ascent on diversified top-beam plans
   const stageBShare = maxDepth >= 4 ? 0.25 : 0.42;
   const stageBDeadline = t0 + budgetMs * stageBShare;
-  // Diversify initial beam ordering across portfolio workers (0 = best score, 1 = EXP/event bias, 2 = safety bias, 3+ = rotated)
+  const stageBEvalCap = stageCap(maxDepth >= 4 ? 0.55 : 0.65);
+  // Diversify initial beam ordering across portfolio workers (0 = best tier/score, 1 = EXP/event bias, 2 = safety bias, 3+ = rotated)
   const orderedForBeam = scored.slice();
   if (variant === 1) {
-    orderedForBeam.sort((a, b) => (b.eval.avgExp * 120 + b.eval.score) - (a.eval.avgExp * 120 + a.eval.score));
+    orderedForBeam.sort((a, b) => {
+      const t = compareRolloutTiers(b.eval, a.eval);
+      if (t !== 0) return t;
+      return b.eval.avgExp * 120 + b.eval.score - (a.eval.avgExp * 120 + a.eval.score);
+    });
   } else if (variant === 2) {
-    orderedForBeam.sort(
-      (a, b) =>
-        (b.eval.worstLeaderMinHpRatio * 40_000 - b.eval.avgAllyDeaths * 60_000 + b.eval.score) -
-        (a.eval.worstLeaderMinHpRatio * 40_000 - a.eval.avgAllyDeaths * 60_000 + a.eval.score),
-    );
+    orderedForBeam.sort((a, b) => {
+      const t = compareRolloutTiers(b.eval, a.eval);
+      if (t !== 0) return t;
+      return (
+        b.eval.worstLeaderMinHpRatio * 40_000 -
+        b.eval.avgAllyDeaths * 60_000 +
+        b.eval.score -
+        (a.eval.worstLeaderMinHpRatio * 40_000 - a.eval.avgAllyDeaths * 60_000 + a.eval.score)
+      );
+    });
   } else if (variant >= 3 && orderedForBeam.length > 2) {
     const shift = variant % Math.min(orderedForBeam.length, 6);
     const rotated = orderedForBeam.splice(0, shift);
@@ -641,11 +731,11 @@ export function planTurn(
   }
   const beam = orderedForBeam.slice(0, beamWidth);
   for (const entry of beam) {
-    if (nowMs() >= stageBDeadline) break;
-    const refined = refinePlan(entry, 1, fastSeeds, unitPriority, stageBDeadline, 2);
+    if (overBudget(stageBDeadline, stageBEvalCap)) break;
+    const refined = refinePlan(entry, 1, fastSeeds, unitPriority, stageBDeadline, 2, stageBEvalCap);
     record(refined.plan, refined.eval);
   }
-  scored.sort((a, b) => b.eval.score - a.eval.score);
+  scored.sort((a, b) => compareRollout(b.eval, a.eval));
 
   let depthReached = 1;
   let bestPlan = scored[0].plan;
@@ -664,7 +754,7 @@ export function planTurn(
   };
 
   // Stage C: Iterative Deepening -> Depth 2 (4 ply = 2 full turns)
-  if (maxDepth >= 2 && nowMs() < deadline - 25) {
+  if (maxDepth >= 2 && !overBudget(deadline - 25)) {
     const topK = selectDiverseTopK(scored, budgetMs >= 8000 ? 8 : 6);
     const baseSig = planSignature(basePlan.orders, basePlan.actions, basePlan.itemActions, basePlan.preMoves);
     if (!topK.some((e) => e.sig === baseSig)) {
@@ -672,12 +762,12 @@ export function planTurn(
     }
     const d2Results: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
     for (const item of topK) {
-      if (nowMs() >= deadline) break;
+      if (overBudget(deadline)) break;
       const ev2 = evalMemo(item.plan, 2, deepSeeds);
       d2Results.push({ plan: item.plan, eval: ev2 });
     }
     if (d2Results.length > 0) {
-      d2Results.sort((a, b) => b.eval.score - a.eval.score);
+      d2Results.sort((a, b) => compareRollout(b.eval, a.eval));
       depthReached = 2;
       bestPlan = d2Results[0].plan;
       bestEval = d2Results[0].eval;
@@ -687,7 +777,8 @@ export function planTurn(
 
       const stageD2Share = maxDepth >= 4 ? 0.48 : 0.72;
       const stageD2Deadline = t0 + budgetMs * stageD2Share;
-      if (nowMs() < stageD2Deadline) {
+      const stageD2EvalCap = stageCap(maxDepth >= 4 ? 0.75 : 0.85);
+      if (!overBudget(stageD2Deadline, stageD2EvalCap)) {
         const refined2 = refinePlan(
           { plan: bestPlan, eval: bestEval },
           2,
@@ -695,10 +786,12 @@ export function planTurn(
           unitPriority.slice(0, Math.min(budgetMs >= 8000 ? 6 : 5, unitPriority.length)),
           budgetMs >= 5000 ? t0 + budgetMs * (stageD2Share - 0.08) : stageD2Deadline,
           1,
+          stageD2EvalCap,
         );
+        const cmp2 = compareRollout(refined2.eval, bestEval);
         if (
-          refined2.eval.score > bestEval.score ||
-          (refined2.eval.score === bestEval.score &&
+          cmp2 > 0 ||
+          (cmp2 === 0 &&
             planSignature(refined2.plan.orders, refined2.plan.actions, refined2.plan.itemActions, refined2.plan.preMoves) !==
               planSignature(bestPlan.orders, bestPlan.actions, bestPlan.itemActions, bestPlan.preMoves))
         ) {
@@ -708,7 +801,7 @@ export function planTurn(
           pushFinalist(refined2.plan, refined2.eval);
         }
       }
-      if (budgetMs >= 5000 && unitPriority.length >= 2 && nowMs() < stageD2Deadline) {
+      if (budgetMs >= 5000 && unitPriority.length >= 2 && !overBudget(stageD2Deadline, stageD2EvalCap)) {
         const paired2 = refinePairs(
           { plan: bestPlan, eval: bestEval },
           2,
@@ -716,8 +809,9 @@ export function planTurn(
           deepSeeds,
           unitPriority,
           stageD2Deadline,
+          stageD2EvalCap,
         );
-        if (paired2.eval.score > bestEval.score) {
+        if (compareRollout(paired2.eval, bestEval) > 0) {
           bestPlan = paired2.plan;
           bestEval = paired2.eval;
           d2Results.unshift(paired2);
@@ -726,23 +820,24 @@ export function planTurn(
       }
 
       // Stage D: Iterative Deepening -> Depth 3 (6 ply = 3 full turns)
-      if (maxDepth >= 3 && nowMs() < deadline - 40) {
+      if (maxDepth >= 3 && !overBudget(deadline - 40)) {
         const topD3 = selectDiverseTopK(d2Results, budgetMs >= 8000 ? 5 : 4);
         const d3Results: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
         for (const item of topD3) {
-          if (nowMs() >= deadline) break;
+          if (overBudget(deadline)) break;
           const ev3 = evalMemo(item.plan, 3, deepSeeds);
           d3Results.push({ plan: item.plan, eval: ev3 });
         }
         if (d3Results.length === topD3.length && d3Results.length > 0) {
-          d3Results.sort((a, b) => b.eval.score - a.eval.score);
+          d3Results.sort((a, b) => compareRollout(b.eval, a.eval));
           depthReached = 3;
           bestPlan = d3Results[0].plan;
           bestEval = d3Results[0].eval;
           finalists.length = 0;
           for (const r of selectDiverseTopK(d3Results, 4)) pushFinalist(r.plan, r.eval);
           const stageD3Deadline = maxDepth >= 4 ? t0 + budgetMs * 0.68 : deadline - 35;
-          if (nowMs() < stageD3Deadline) {
+          const stageD3EvalCap = stageCap(maxDepth >= 4 ? 0.88 : 0.96);
+          if (!overBudget(stageD3Deadline, stageD3EvalCap)) {
             const refined3 = refinePlan(
               { plan: bestPlan, eval: bestEval },
               3,
@@ -750,29 +845,30 @@ export function planTurn(
               budgetMs >= 8000 ? unitPriority : unitPriority.slice(0, Math.min(4, unitPriority.length)),
               stageD3Deadline,
               budgetMs >= 8000 ? 2 : 1,
+              stageD3EvalCap,
             );
-            if (refined3.eval.score > bestEval.score) {
+            if (compareRollout(refined3.eval, bestEval) > 0) {
               bestPlan = refined3.plan;
               bestEval = refined3.eval;
               d3Results.unshift(refined3);
               pushFinalist(refined3.plan, refined3.eval);
             }
           }
-          if (nowMs() < deadline - 20) {
+          if (!overBudget(deadline - 20)) {
             baselineEval = evalMemo(basePlan, 3, deepSeeds);
           }
 
           // Stage E: Iterative Deepening -> Depth 4 (8 ply = 4 full turns, up to 7-seed ultra verification)
-          if (maxDepth >= 4 && nowMs() < deadline - 80) {
+          if (maxDepth >= 4 && !overBudget(deadline - 80)) {
             const topD4 = selectDiverseTopK(d3Results, budgetMs >= 12000 ? 5 : 4);
             const d4Results: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
             for (const item of topD4) {
-              if (nowMs() >= deadline - 25) break;
+              if (overBudget(deadline - 25)) break;
               const ev4 = evalMemo(item.plan, 4, ultraSeeds);
               d4Results.push({ plan: item.plan, eval: ev4 });
             }
             if (d4Results.length === topD4.length && d4Results.length > 0) {
-              d4Results.sort((a, b) => b.eval.score - a.eval.score);
+              d4Results.sort((a, b) => compareRollout(b.eval, a.eval));
               depthReached = 4;
               bestPlan = d4Results[0].plan;
               bestEval = d4Results[0].eval;
@@ -780,7 +876,8 @@ export function planTurn(
               for (const r of selectDiverseTopK(d4Results, 4)) pushFinalist(r.plan, r.eval);
 
               const stageD4AscentEnd = budgetMs >= 8000 ? t0 + budgetMs * 0.8 : deadline - 45;
-              if (nowMs() < stageD4AscentEnd) {
+              const stageD4EvalCap = stageCap(0.95);
+              if (!overBudget(stageD4AscentEnd, stageD4EvalCap)) {
                 const refined4 = refinePlan(
                   { plan: bestPlan, eval: bestEval },
                   4,
@@ -788,14 +885,15 @@ export function planTurn(
                   budgetMs >= 8000 ? unitPriority : unitPriority.slice(0, Math.min(4, unitPriority.length)),
                   stageD4AscentEnd,
                   budgetMs >= 8000 ? 2 : 1,
+                  stageD4EvalCap,
                 );
-                if (refined4.eval.score > bestEval.score) {
+                if (compareRollout(refined4.eval, bestEval) > 0) {
                   bestPlan = refined4.plan;
                   bestEval = refined4.eval;
                   pushFinalist(refined4.plan, refined4.eval);
                 }
               }
-              if (budgetMs >= 10000 && unitPriority.length >= 2 && nowMs() < t0 + budgetMs * 0.86) {
+              if (budgetMs >= 10000 && unitPriority.length >= 2 && !overBudget(t0 + budgetMs * 0.86, stageD4EvalCap)) {
                 const paired4 = refinePairs(
                   { plan: bestPlan, eval: bestEval },
                   4,
@@ -803,14 +901,15 @@ export function planTurn(
                   ultraSeeds,
                   unitPriority,
                   t0 + budgetMs * 0.86,
+                  stageD4EvalCap,
                 );
-                if (paired4.eval.score > bestEval.score) {
+                if (compareRollout(paired4.eval, bestEval) > 0) {
                   bestPlan = paired4.plan;
                   bestEval = paired4.eval;
                   pushFinalist(paired4.plan, paired4.eval);
                 }
               }
-              if (nowMs() < deadline - 25) {
+              if (!overBudget(deadline - 25)) {
                 baselineEval = evalMemo(basePlan, 4, ultraSeeds);
               }
             }
@@ -821,7 +920,7 @@ export function planTurn(
   }
 
   // Stage F: Anytime Multi-Unit LNS (uses remaining budget to escape local optima via 2..4 unit joint moves!)
-  if (budgetMs >= 4000 && depthReached >= 2 && nowMs() < deadline - 220) {
+  if (budgetMs >= 4000 && depthReached >= 2 && !overBudget(deadline - 220)) {
     const lnsUntil = opts.skipFinalShootout
       ? deadline - 40
       : budgetMs >= 8000
@@ -834,8 +933,9 @@ export function planTurn(
       lnsSeeds,
       lnsUntil,
       101 + variant * 113,
+      stageCap(0.98),
     );
-    if (lnsRes.eval.score > bestEval.score) {
+    if (compareRollout(lnsRes.eval, bestEval) > 0) {
       bestPlan = lnsRes.plan;
       bestEval = lnsRes.eval;
       pushFinalist(lnsRes.plan, lnsRes.eval);
@@ -844,28 +944,28 @@ export function planTurn(
 
   // Final 17-Seed Ultra Verification Shootout on top 3 finalists (skipped when aibridge runs a unified cross-worker shootout!)
   let verified17 = false;
-  if (!opts.skipFinalShootout && budgetMs >= 6000 && finalists.length >= 2 && nowMs() < deadline - 140) {
-    finalists.sort((a, b) => b.eval.score - a.eval.score);
+  if (!opts.skipFinalShootout && budgetMs >= 6000 && finalists.length >= 2 && !overBudget(deadline - 140)) {
+    finalists.sort((a, b) => compareRollout(b.eval, a.eval));
     const shoot = finalists.slice(0, 3);
     const shootRes: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
     for (const f of shoot) {
-      if (nowMs() >= deadline - 25) break;
+      if (overBudget(deadline - 25)) break;
       shootRes.push({ plan: f.plan, eval: evalMemo(f.plan, depthReached, DEFAULT_VERIFY_SEEDS) });
     }
     if (shootRes.length === shoot.length && shootRes.length > 0) {
-      shootRes.sort((a, b) => b.eval.score - a.eval.score);
+      shootRes.sort((a, b) => compareRollout(b.eval, a.eval));
       bestPlan = shootRes[0].plan;
       bestEval = shootRes[0].eval;
       verified17 = true;
     }
   }
 
-  finalists.sort((a, b) => b.eval.score - a.eval.score);
+  finalists.sort((a, b) => compareRollout(b.eval, a.eval));
   const topCandidates = finalists.slice(0, 3).map((f) => clonePlan(f.plan));
 
   const elapsedMs = Math.round(nowMs() - t0);
   const deltaHp = Math.round((bestEval.worstLeaderMinHpRatio - baselineEval.worstLeaderMinHpRatio) * 100);
-  const tags: string[] = [];
+  const tags: string[] = [`[${BATTLE_PHASE_LABEL[phase]}]`];
   if (snap.stageIntel?.duels.length) {
     const hasReadyDuel = snap.stageIntel.duels.some(
       (d) => !isEventDeferred(d, s, snap.victorySlot, inFinish, Boolean(st.farming), snap.mixedAggro || snap.imminentReinforcement),
@@ -874,12 +974,7 @@ export function planTurn(
     else if (!inFinish) tags.push('[일기토 예약]');
   }
   if ((snap.stageIntel?.treasures?.length ?? 0) > 0 && !inFinish) tags.push('[보물]');
-  if (bestPlan.preMoves.length > 0) tags.push('[이동행동]');
   if (snap.stageIntel?.preferredVictory === 'exit') tags.push('[탈출]');
-  if (inFinish) tags.push('[돌파]');
-  else if (snap.mixedAggro) tags.push('[각개격파]');
-  else if (snap.outnumbered) tags.push('[지형방어]');
-  else if (snap.staticDefenders) tags.push('[공성]');
   const modeTag = tags.length ? `${tags.join('')} ` : '';
   const verifyTag = verified17 ? ' · 17시드검증' : '';
   const deltaNote =
@@ -905,6 +1000,7 @@ export function planTurn(
     best: bestEval,
     baseline: baselineEval,
     reason,
+    phase,
     topCandidates,
   };
 }
