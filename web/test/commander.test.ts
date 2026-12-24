@@ -544,5 +544,24 @@ describe('EXP farming mode (step 1 + step 2)', () => {
     const oLiu = orders.find((o) => o.slot === 0)!;
     expect(oLiu.text).not.toContain('후방 대기');
   });
+
+  it('clamps direct #18..#20 moraleSub in orderFile so DOS enemy morale never hits 0 outside native rout handler', () => {
+    const file = dumpFarm(
+      [
+        { slot: 0, officer: 1, x: 4, y: 4, cls: 6, level: 25, mp: 30, intel: 80 },
+        { slot: 15, officer: 2, x: 5, y: 5, cls: 0, level: 10, morale: 10, intel: 40 },
+      ],
+      0b1,
+      5,
+      30,
+      [[18, 6, 1]],
+    );
+    const s = parseState(file)!;
+    const pkt = orderFile(s, [], [{ slot: 0, tactic: 18, target: 15, exp: 8, text: '견제' }]);
+    expect(pkt[211]).toBe(1); // 1 tactic record encoded
+    const moraleSub = pkt[212 + 9];
+    expect(moraleSub).toBeLessThanOrEqual(9); // target morale 10 -> clamped to at most 9 so morale stays >= 1!
+  });
 });
+
 

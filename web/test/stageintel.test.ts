@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { parseState, STATE_SIZE } from '../src/commander';
 import type { Command, EventRecord, Stage } from '../src/formats/scenario';
-import { analyzeStageIntel, describeStageIntel, hasImminentTurnAmbush, isInAmbushZone, isInExitZone, isInTreasureZone } from '../src/stageintel';
+import {
+  analyzeStageIntel,
+  describeStageIntel,
+  hasImminentTurnAmbush,
+  isEventDeferred,
+  isInAmbushZone,
+  isInExitZone,
+  isInTreasureZone,
+} from '../src/stageintel';
 
 function makeDumpWithContext(opts?: {
   chapter?: number;
@@ -366,9 +374,65 @@ describe('stageintel live script analyzer', () => {
     const s = parseState(buf)!;
     const intel = analyzeStageIntel(s, stage)!;
     expect(intel.duels).toEqual([
-      { actorOfficer: 1, enemyOfficer: 6, givesItem: false, defeatsEnemy: true, endsBattle: true, removesCount: 2 },
+      {
+        actorOfficer: 1,
+        enemyOfficer: 6,
+        givesItem: false,
+        defeatsEnemy: true,
+        endsBattle: true,
+        removesCount: 2,
+        routsOfficers: [7],
+      },
     ]);
     expect(describeStageIntel(intel, s).join('\n')).toContain('적 소탕 후 마무리 일기토 예약');
+  });
+
+  it('defers a non-ending multi-rout sub-general duel only while its routsOfficers escorts are alive, then unlocks immediately', () => {
+    const stage = makeStage(
+      [
+        // Non-ending sub-general duel: 관우(1) <-> 부장(6) routs 부장(6) and 호위(7), but does NOT end battle!
+        { index: 0, trigger: 4, group: 0, resident: false, p1: 1, p2: 6, p3: 0, code: 100 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x32, name: 'DUEL', size: 6, a: 1, b: 6, outcome: 0 },
+            { op: 0x19, name: 'REMOVE', size: 3, officer: 6 },
+            { op: 0x19, name: 'REMOVE', size: 3, officer: 7 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const bufWithEscort = makeDumpWithContext();
+    const ds1 = bufWithEscort.subarray(1);
+    for (const [slot, offId, x, y] of [
+      [16, 6, 8, 5],
+      [17, 7, 9, 5],
+    ]) {
+      const r = 0xe2a2 + slot * 14;
+      ds1[r] = offId;
+      ds1[r + 3] = x;
+      ds1[r + 4] = y;
+      ds1[r + 5] = 0xff;
+      ds1[r + 9] = 2;
+      ds1[r + 0xb] = 1;
+      ds1[r + 0xc] = 100;
+    }
+    const sWithEscort = parseState(bufWithEscort)!;
+    const intelWith = analyzeStageIntel(sWithEscort, stage)!;
+    expect(intelWith.duels[0].endsBattle).toBe(false);
+    expect(intelWith.duels[0].routsOfficers).toEqual([7]);
+    // Escort 7 is alive -> deferred so we don't forfeit escort 7's EXP!
+    expect(isEventDeferred(intelWith.duels[0], sWithEscort, 15, false, true, false)).toBe(true);
+
+    // Once escort 7 is gone (even though boss 5 is still alive at slot 15!), the sub-duel immediately unlocks!
+    const bufNoEscort = bufWithEscort.slice();
+    bufNoEscort[1 + 0xe2a2 + 17 * 14 + 9] = 0; // slot 17 empty
+    const sNoEscort = parseState(bufNoEscort)!;
+    expect(isEventDeferred(intelWith.duels[0], sNoEscort, 15, false, true, false)).toBe(false);
   });
 
   it('detects 1-based Turn 6 reinforcements right on Turn 1 (s.turn=0) and drops them once Turn 6 (s.turn=5) starts', () => {

@@ -1366,6 +1366,14 @@ export function adaptFromTurn(
         fp.finishTurns--;
         notes.push(`지난 전투 여유 승리(${spared}턴 남음) → 더 오래 파밍하도록 마무리 ${fp.finishTurns}턴 전으로 조정`);
       }
+      // Gently decay temporary panic retreat ratchets after winning a battle so one hard stage
+      // never leaves allies permanently fleeing at 75%/90% HP for the rest of the campaign!
+      if (st.retreatAt > 0.45) {
+        st.retreatAt = quantize(Math.max(0.4, st.retreatAt - 0.05));
+      }
+      if (st.leaderRetreatAt > 0.7) {
+        st.leaderRetreatAt = quantize(Math.max(0.65, st.leaderRetreatAt - 0.05));
+      }
       if (prev.totalExp > mem.bestWinExp) mem.bestWinExp = prev.totalExp;
     }
     mem.stalledTurns = 0;

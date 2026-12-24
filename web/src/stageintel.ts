@@ -25,10 +25,12 @@ export interface DuelOpportunity {
   /** True if the event removes/defeats the enemy or awards an item. */
   givesItem: boolean;
   defeatsEnemy: boolean;
-  /** True if triggering this duel ends the battle, targets the enemy commander, or routs multiple enemies. */
+  /** True if triggering this duel ends the battle or defeats the enemy commander. */
   endsBattle?: boolean;
   /** Number of on-field enemy officers removed/defected/retreated by this event. */
   removesCount?: number;
+  /** Additional enemy officer IDs (besides enemyOfficer) routed/removed when this duel triggers. */
+  routsOfficers?: number[];
 }
 
 export interface ExitObjective {
@@ -59,10 +61,12 @@ export interface AdjacencyEvent {
   enemyOfficer: number;
   /** Effect kind: 'defect' (UNIT_FORCE), 'remove' (enemy leaves), 'halve' (enemy halved), 'item' (ADD_ITEM). */
   kind: 'defect' | 'remove' | 'halve' | 'item';
-  /** True if triggering this event ends the battle, targets the enemy commander, or routs multiple enemies. */
+  /** True if triggering this event ends the battle or defeats the enemy commander. */
   endsBattle?: boolean;
   /** Number of on-field enemy officers removed/defected/retreated by this event. */
   removesCount?: number;
+  /** Additional enemy officer IDs (besides enemyOfficer) routed/removed when this event triggers. */
+  routsOfficers?: number[];
 }
 
 export interface AmbushWarning {
@@ -247,7 +251,7 @@ function analyzeEventTermination(
   recs: EventRecord[],
   stage: Stage,
   flags: Uint8Array,
-): { endsBattle: boolean; removesCount: number } {
+): { endsBattle: boolean; removesCount: number; routsOfficers: number[] } {
   const direct = inspectTerminationCommands(cmds, enemyOfficers);
   let endsBattle = direct.endsBattle || (commanderOfficer !== null && targetOfficer === commanderOfficer);
   const removed = new Set(direct.removed);
@@ -279,9 +283,9 @@ function analyzeEventTermination(
     for (const off of sub.removed) removed.add(off);
   }
 
-  if (removed.size >= 2) endsBattle = true;
   if (commanderOfficer !== null && removed.has(commanderOfficer)) endsBattle = true;
-  return { endsBattle, removesCount: removed.size };
+  const routsOfficers = [...removed].filter((off) => off !== targetOfficer);
+  return { endsBattle, removesCount: removed.size, routsOfficers };
 }
 
 /**
@@ -342,6 +346,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                 defeatsEnemy,
                 endsBattle: term.endsBattle,
                 removesCount: term.removesCount,
+                ...(term.routsOfficers.length ? { routsOfficers: term.routsOfficers } : {}),
               });
             }
           } else {
@@ -366,6 +371,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                   kind,
                   endsBattle: term.endsBattle,
                   removesCount: term.removesCount,
+                  ...(term.routsOfficers.length ? { routsOfficers: term.routsOfficers } : {}),
                 });
               }
             }
@@ -545,23 +551,28 @@ export function hasImminentTurnAmbush(
 
 /** True if triggering this duel/adjacency event ends the battle, targets the victory commander, or routs 2+ enemies. */
 export function isBattleEndingEvent(
-  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number },
+  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[] },
   s: BattleState,
   victorySlot: number = ENEMY_COMMANDER,
 ): boolean {
-  if (ev.endsBattle || (ev.removesCount ?? 0) >= 2) return true;
+  if (ev.endsBattle) return true;
   const cmd = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
-  return Boolean(cmd && cmd.officer === ev.enemyOfficer);
+  if (cmd && cmd.officer === ev.enemyOfficer) return true;
+  if (ev.routsOfficers && ev.routsOfficers.length > 0) {
+    return Boolean(cmd && ev.routsOfficers.includes(cmd.officer));
+  }
+  return (ev.removesCount ?? 0) >= 2;
 }
 
 /**
  * True when an active duel or adjacency event should be DEFERRED to maximize team EXP:
- * 1) The event ends the battle / targets the enemy commander / routs multiple enemies, while other
- *    non-boss enemies are still alive and turns remain (`farming && !inFinish`).
- * 2) The rival is a sleeping garrison unit while active mobile enemies are still being fought (`isolateSleeping`).
+ * 1) The event ends the battle / defeats the enemy commander while other enemies are still alive (`farming && !inFinish`).
+ * 2) A non-ending multi-rout sub-event has additional officers in `routsOfficers` still alive on the field —
+ *    once those specific routed wingmen are cleared, the sub-duel immediately unlocks!
+ * 3) The rival is a sleeping garrison unit while active mobile enemies are still being fought (`isolateSleeping`).
  */
 export function isEventDeferred(
-  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number },
+  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[] },
   s: BattleState,
   victorySlot: number,
   inFinish: boolean,
@@ -574,6 +585,10 @@ export function isEventDeferred(
   const otherEnemies = s.enemies.filter((e) => e.slot !== rival.slot);
   if (otherEnemies.length > 0 && isBattleEndingEvent(ev, s, victorySlot)) {
     return true;
+  }
+  if (ev.routsOfficers && ev.routsOfficers.length > 0) {
+    const aliveRouted = ev.routsOfficers.some((off) => s.enemies.some((e) => e.officer === off));
+    if (aliveRouted) return true;
   }
   if (isolateSleeping && isSleepingEnemy(rival)) {
     return true;

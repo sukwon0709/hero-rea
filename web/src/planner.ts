@@ -65,6 +65,7 @@ import {
 } from './engine/battle/rules';
 import {
   CLASS_BAND,
+  CLASS_MOVE,
   CLASS_MOVE_TYPE,
   CLASS_SORCERER,
   CLASS_SUPPLY,
@@ -111,6 +112,8 @@ export interface PlannerOptions {
   stageIntel?: StageIntel | null;
   /** Portfolio worker diversification ID (0 = balanced, 1 = EXP/duel/treasure, 2 = ultra-safe, 3+ = LNS exploration). */
   portfolioVariant?: number;
+  /** Skip per-worker 17-seed shootout when aibridge runs a unified cross-worker 17-seed shootout afterward. */
+  skipFinalShootout?: boolean;
 }
 
 export interface RolloutSummary {
@@ -925,7 +928,12 @@ function rolloutStepOrders(
   // 0) Mixed aggro discipline: while mobile vanguard enemies are alive, focus mobile enemies first
   //    instead of blindly rushing into sleeping WAIT/HOLD defenders!
   if (hasMixed && mobile.length > 0) {
-    const tmap = buildTacticalMap(bs, terrain);
+    const wakesAt = (x: number, y: number) =>
+      sleeping.some((e) => {
+        const mv = e.mode === MODE_HOLD ? 0 : (CLASS_MOVE[e.cls] ?? 4);
+        const r = Math.max(classReach(e.cls), e.cls === CLASS_SORCERER && e.mp >= 4 ? 3 : 0);
+        return r > 0 && Math.abs(x - e.x) + Math.abs(y - e.y) <= mv + r;
+      });
     const mobileNonBoss = mobile.filter((e) => e.slot !== victorySlot);
     const mobilePool = strategy.farming && mobileNonBoss.length > 0 ? mobileNonBoss : mobile;
     for (const u of bs.ours) {
@@ -934,7 +942,7 @@ function rolloutStepOrders(
       const o = bySlot.get(u.slot);
       if (!o || o.mode === MODE_HOLD || o.mode === MODE_WAIT || o.mode === MODE_MOVE_ONLY) continue;
       const targetUnit = o.target !== NONE ? bs.bySlot.get(o.target) : null;
-      const wakesSleeper = targetUnit ? isSleepingEnemy(targetUnit) : tmap.sleepingAttackersAt(o.tx, o.ty) > 0;
+      const wakesSleeper = targetUnit ? isSleepingEnemy(targetUnit) : wakesAt(o.tx, o.ty);
       if (wakesSleeper) {
         const foe = mobilePool.reduce((a, e) => (dist(u, e) + ratio(e) * 4 < dist(u, a) + ratio(a) * 4 ? e : a));
         o.mode = MODE_MOVE;
@@ -1285,6 +1293,24 @@ function runSingleRollout(
       }
       return n;
     };
+    const countAliveRouted = (routs?: number[]): number => {
+      if (!routs || !routs.length) return 0;
+      let n = 0;
+      for (let i = PLAYER_SLOTS; i < UNIT_SLOTS; i++) {
+        const eu = units[i];
+        if (eu.status === Status.Field && routs.includes(snap.officerIds[eu.officer])) n++;
+      }
+      return n;
+    };
+    const removeRouted = (routs?: number[]) => {
+      if (!routs || !routs.length) return;
+      for (let i = PLAYER_SLOTS; i < UNIT_SLOTS; i++) {
+        const eu = units[i];
+        if (eu.status === Status.Field && routs.includes(snap.officerIds[eu.officer])) {
+          unitLeaves(state, i);
+        }
+      }
+    };
 
     // 1) Active duel check (orthogonally adjacent N/E/S/W, dist === 1)
     for (let di = 0; di < activeDuels.length; di++) {
@@ -1298,8 +1324,10 @@ function runSingleRollout(
         if (Math.abs(u.x - eu.x) + Math.abs(u.y - eu.y) === 1) {
           triggeredDuels.add(di);
           const otherAlive = countOtherEnemies(es);
-          const isEndingOrMulti = Boolean(d.endsBattle || es === snap.victorySlot || (d.removesCount ?? 0) >= 2);
-          if (isEndingOrMulti) {
+          const aliveRouted = countAliveRouted(d.routsOfficers);
+          const isBattleEnd = Boolean(d.endsBattle || es === snap.victorySlot);
+          const hasGenericMulti = !d.routsOfficers?.length && (d.removesCount ?? 0) >= 2;
+          if (isBattleEnd || hasGenericMulti) {
             if (strategy.farming && !snapInFinish && otherAlive > 0) {
               prematureDuelCount++;
               prematureDuelMissedEnemies = Math.max(prematureDuelMissedEnemies, otherAlive);
@@ -1308,14 +1336,20 @@ function runSingleRollout(
             } else {
               readyFinishDuels++;
             }
+          } else if (aliveRouted > 0 && strategy.farming && !snapInFinish) {
+            prematureDuelCount++;
+            prematureDuelMissedEnemies = Math.max(prematureDuelMissedEnemies, aliveRouted);
           }
           const ao = officers[u.officer];
           gainExp(ao, actorOffId, ao.exp + 60);
           if (d.defeatsEnemy || es === snap.victorySlot) {
             unitLeaves(state, es);
-            checkFlags();
           }
-          if (d.endsBattle && (d.removesCount ?? 0) < 2) {
+          if (d.routsOfficers?.length) {
+            removeRouted(d.routsOfficers);
+          }
+          checkFlags();
+          if (d.endsBattle && !d.routsOfficers?.length && (d.removesCount ?? 0) < 2) {
             won = true;
           }
           break;
@@ -1335,8 +1369,10 @@ function runSingleRollout(
         if (Math.abs(u.x - eu.x) + Math.abs(u.y - eu.y) === 1) {
           triggeredAdj.add(ai);
           const otherAlive = countOtherEnemies(es);
-          const isEndingOrMulti = Boolean(ev.endsBattle || es === snap.victorySlot || (ev.removesCount ?? 0) >= 2);
-          if (isEndingOrMulti) {
+          const aliveRouted = countAliveRouted(ev.routsOfficers);
+          const isBattleEnd = Boolean(ev.endsBattle || es === snap.victorySlot);
+          const hasGenericMulti = !ev.routsOfficers?.length && (ev.removesCount ?? 0) >= 2;
+          if (isBattleEnd || hasGenericMulti) {
             if (strategy.farming && !snapInFinish && otherAlive > 0) {
               prematureAdjCount++;
               prematureAdjMissedEnemies = Math.max(prematureAdjMissedEnemies, otherAlive);
@@ -1345,14 +1381,20 @@ function runSingleRollout(
             } else {
               readyFinishAdj++;
             }
+          } else if (aliveRouted > 0 && strategy.farming && !snapInFinish) {
+            prematureAdjCount++;
+            prematureAdjMissedEnemies = Math.max(prematureAdjMissedEnemies, aliveRouted);
           }
           if (ev.kind === 'defect' || ev.kind === 'remove') {
             unitLeaves(state, es);
-            checkFlags();
           } else if (ev.kind === 'halve') {
             officers[eu.officer].hp = Math.max(1, Math.floor(officers[eu.officer].hp / 2));
           }
-          if (ev.endsBattle && (ev.removesCount ?? 0) < 2) {
+          if (ev.routsOfficers?.length) {
+            removeRouted(ev.routsOfficers);
+          }
+          checkFlags();
+          if (ev.endsBattle && !ev.routsOfficers?.length && (ev.removesCount ?? 0) < 2) {
             won = true;
           }
           break;
@@ -1796,6 +1838,14 @@ function runSingleRollout(
     const hasMobileEnd = units.slice(PLAYER_SLOTS).some((e) => e.status === Status.Field && !isSleepingEnemy(e));
     const hasSleepEnd = units.slice(PLAYER_SLOTS).some((e) => e.status === Status.Field && isSleepingEnemy(e));
     const endMixedNow = hasMobileEnd && hasSleepEnd;
+    const hasAliveRoutedEnd = (routs?: number[]): boolean => {
+      if (!routs || !routs.length) return false;
+      for (let i = PLAYER_SLOTS; i < UNIT_SLOTS; i++) {
+        const eu = units[i];
+        if (eu.status === Status.Field && routs.includes(snap.officerIds[eu.officer])) return true;
+      }
+      return false;
+    };
     for (let di = 0; di < activeDuels.length; di++) {
       if (triggeredDuels.has(di)) continue;
       const d = activeDuels[di];
@@ -1805,7 +1855,12 @@ function runSingleRollout(
       const rivalUnit = units
         .slice(PLAYER_SLOTS)
         .find((u) => u.status === Status.Field && snap.officerIds[u.officer] === d.enemyOfficer);
-      const isEndingDuel = Boolean(d.endsBattle || (rivalUnit && rivalUnit.slot === snap.victorySlot) || (d.removesCount ?? 0) >= 2);
+      const isEndingDuel = Boolean(
+        d.endsBattle ||
+          (rivalUnit && rivalUnit.slot === snap.victorySlot) ||
+          (!d.routsOfficers?.length && (d.removesCount ?? 0) >= 2),
+      );
+      const waitingOnRouted = hasAliveRoutedEnd(d.routsOfficers);
       if (actorUnit && !rivalUnit) {
         if (leaderMinHpRatio >= 0.65 && allyDeaths === 0 && (!inFinish || isEndingDuel)) missedDuels++;
       } else if (actorUnit && rivalUnit && !won) {
@@ -1814,7 +1869,7 @@ function runSingleRollout(
           if (!safeFarmingWindow && (inFinish || !strategy.farming || nonBossEnemiesLeft === 0)) {
             eventApproachScore -= dist(actorUnit, rivalUnit) * 1_200;
           }
-        } else if (!inFinish && !(endMixedNow && isSleepingEnemy(rivalUnit))) {
+        } else if (!inFinish && !waitingOnRouted && !(endMixedNow && isSleepingEnemy(rivalUnit))) {
           eventApproachScore -= dist(actorUnit, rivalUnit) * 800;
         }
       }
@@ -1828,7 +1883,12 @@ function runSingleRollout(
       const rivalUnit = units
         .slice(PLAYER_SLOTS)
         .find((u) => u.status === Status.Field && snap.officerIds[u.officer] === ev.enemyOfficer);
-      const isEndingAdj = Boolean(ev.endsBattle || (rivalUnit && rivalUnit.slot === snap.victorySlot) || (ev.removesCount ?? 0) >= 2);
+      const isEndingAdj = Boolean(
+        ev.endsBattle ||
+          (rivalUnit && rivalUnit.slot === snap.victorySlot) ||
+          (!ev.routsOfficers?.length && (ev.removesCount ?? 0) >= 2),
+      );
+      const waitingOnRouted = hasAliveRoutedEnd(ev.routsOfficers);
       if (actorUnit && !rivalUnit) {
         if (leaderMinHpRatio >= 0.65 && allyDeaths === 0 && (!inFinish || isEndingAdj)) missedAdj++;
       } else if (actorUnit && rivalUnit && !won) {
@@ -1836,7 +1896,7 @@ function runSingleRollout(
           if (!safeFarmingWindow && (inFinish || !strategy.farming || nonBossEnemiesLeft === 0)) {
             eventApproachScore -= dist(actorUnit, rivalUnit) * 1_100;
           }
-        } else if (!inFinish && !(endMixedNow && isSleepingEnemy(rivalUnit))) {
+        } else if (!inFinish && !waitingOnRouted && !(endMixedNow && isSleepingEnemy(rivalUnit))) {
           eventApproachScore -= dist(actorUnit, rivalUnit) * 800;
         }
       }
@@ -4058,15 +4118,17 @@ function buildMacroPlans(
     }
   }
 
-  // 5d) Anti-Caster Blitz (promoted early so caster-heavy maps like confusion_attrition / rainy_caster_gauntlet always screen it!)
+  // 5d) Anti-Caster & Anti-Healer Blitz (promoted early so caster-heavy & boss-healer maps always screen it!)
   if (!inFinish) {
     const enemyCasters = s.enemies.filter(
       (e) =>
-        e.mp >= 4 &&
-        (e.cls === CLASS_SORCERER ||
-          castableTactics({ cls: e.cls, level: e.level } as Parameters<typeof castableTactics>[0], e.mp, s.learnTable).some(
-            (t) => t <= 14,
-          )) &&
+        (e.cls === CLASS_SUPPLY ||
+          e.cls === CLASS_BAND ||
+          (e.mp >= 4 &&
+            (e.cls === CLASS_SORCERER ||
+              castableTactics({ cls: e.cls, level: e.level } as Parameters<typeof castableTactics>[0], e.mp, s.learnTable).some(
+                (t) => t <= 14,
+              )))) &&
         (!isolateSleepingEarly || !isSleepingEnemy(e)),
     );
     const nonBossCasters = enemyCasters.filter((e) => e.slot !== victorySlot);
@@ -4112,10 +4174,10 @@ function buildMacroPlans(
           target: primaryCaster.slot,
           tx: primaryCaster.x,
           ty: primaryCaster.y,
-          text: `${u.name}: 적 책사 ${primaryCaster.name} 우선 제압`,
+          text: `${u.name}: 적 책사·치유사 ${primaryCaster.name} 우선 제압`,
         });
       });
-      push(`책사 우선 제압(${primaryCaster.name})`, blitzOrders);
+      push(`책사·치유사 우선 제압(${primaryCaster.name})`, blitzOrders);
     }
   }
 
@@ -4216,7 +4278,7 @@ function buildMacroPlans(
     }
   }
 
-  // 6) Focus most dangerous enemy caster/archer (skip during late finish crunch; prefer mobile threats when isolating!)
+  // 6) Focus most dangerous enemy caster/healer/archer (skip during late finish crunch; prefer mobile threats when isolating!)
   const dangerousPool = isolateSleepingEarly
     ? s.enemies.filter((e) => !isSleepingEnemy(e))
     : s.enemies;
@@ -4224,8 +4286,20 @@ function buildMacroPlans(
     inFinish && remaining <= 8
       ? undefined
       : dangerousPool
-          .filter((e) => e.cls === CLASS_SORCERER || e.cls === 3 || e.cls === 4 || e.cls === 5)
-          .sort((a, b) => (b.cls === CLASS_SORCERER ? 1 : 0) - (a.cls === CLASS_SORCERER ? 1 : 0) || b.mp - a.mp)[0];
+          .filter(
+            (e) =>
+              e.cls === CLASS_SORCERER ||
+              e.cls === CLASS_SUPPLY ||
+              e.cls === CLASS_BAND ||
+              e.cls === 3 ||
+              e.cls === 4 ||
+              e.cls === 5,
+          )
+          .sort(
+            (a, b) =>
+              (b.cls === CLASS_SORCERER || b.cls === CLASS_SUPPLY ? 1 : 0) -
+                (a.cls === CLASS_SORCERER || a.cls === CLASS_SUPPLY ? 1 : 0) || b.mp - a.mp,
+          )[0];
   if (dangerous) {
     const focusClaimed = new Set<number>();
     const focusCaster: Order[] = s.ours.map((u) => {
@@ -5520,7 +5594,11 @@ export function planTurn(
 
   // Stage F: Anytime Multi-Unit LNS (uses remaining budget to escape local optima via 2..4 unit joint moves!)
   if (budgetMs >= 4000 && depthReached >= 2 && nowMs() < deadline - 220) {
-    const lnsUntil = budgetMs >= 8000 ? t0 + budgetMs * 0.93 : deadline - 120;
+    const lnsUntil = opts.skipFinalShootout
+      ? deadline - 40
+      : budgetMs >= 8000
+        ? t0 + budgetMs * 0.93
+        : deadline - 120;
     const lnsSeeds = depthReached >= 4 ? ultraSeeds : deepSeeds;
     const lnsRes = refineLns(
       { plan: bestPlan, eval: bestEval },
@@ -5536,9 +5614,9 @@ export function planTurn(
     }
   }
 
-  // Final 17-Seed Ultra Verification Shootout on top 3 finalists (eliminates lucky-seed illusions!)
+  // Final 17-Seed Ultra Verification Shootout on top 3 finalists (skipped when aibridge runs a unified cross-worker shootout!)
   let verified17 = false;
-  if (budgetMs >= 6000 && finalists.length >= 2 && nowMs() < deadline - 140) {
+  if (!opts.skipFinalShootout && budgetMs >= 6000 && finalists.length >= 2 && nowMs() < deadline - 140) {
     finalists.sort((a, b) => b.eval.score - a.eval.score);
     const shoot = finalists.slice(0, 3);
     const shootRes: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
