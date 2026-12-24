@@ -69,6 +69,7 @@ import {
   CLASS_MOVE_TYPE,
   CLASS_SORCERER,
   CLASS_SUPPLY,
+  moveCost,
   NONE,
   PLAYER_SLOTS,
   RAIN,
@@ -202,6 +203,8 @@ interface SimSnapshot {
   initExpTotal: Map<number, number>;
   playerSlots: number[];
   activeSlots: number[];
+  exitDistMap: Int16Array | null;
+  exitRunnerMove: number;
 }
 
 const DEFAULT_FAST_SEEDS = [11, 47, 97];
@@ -209,6 +212,7 @@ const DEFAULT_DEEP_SEEDS = [11, 29, 47, 73, 97];
 const DEFAULT_ULTRA_SEEDS = [11, 23, 29, 47, 73, 97, 131];
 export const DEFAULT_VERIFY_SEEDS = [11, 19, 23, 29, 37, 47, 53, 61, 73, 83, 97, 107, 113, 131, 149, 163, 181];
 const ENEMY_COMMANDER = PLAYER_SLOTS;
+const EXIT_UNREACHABLE = 9999;
 
 function nowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
@@ -216,6 +220,68 @@ function nowMs(): number {
 
 function dist(a: { x: number; y: number }, b: { x: number; y: number }): number {
   return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+}
+
+/**
+ * Reverse-Dijkstra minimum walkable move-cost from every cell to the exit zone for `cls`.
+ * Eliminates Manhattan cul-de-sac traps (e.g. walls, rivers, or mountains between runner and exit).
+ */
+function computeExitDistMap(
+  w: number,
+  h: number,
+  terrain: Uint8Array,
+  cls: number,
+  ex: { x1: number; y1: number; x2: number; y2: number },
+): Int16Array {
+  const distMap = new Int16Array(w * h).fill(EXIT_UNREACHABLE);
+  const mt = CLASS_MOVE_TYPE[cls] ?? 0;
+  const qx: number[] = [];
+  const qy: number[] = [];
+  const qc: number[] = [];
+  for (let y = Math.max(0, ex.y1); y <= Math.min(h - 1, ex.y2); y++) {
+    for (let x = Math.max(0, ex.x1); x <= Math.min(w - 1, ex.x2); x++) {
+      const idx = y * w + x;
+      if (moveCost(mt, terrain[idx]) === 0xff) continue;
+      distMap[idx] = 0;
+      qx.push(x);
+      qy.push(y);
+      qc.push(0);
+    }
+  }
+  let head = 0;
+  while (head < qx.length) {
+    let best = head;
+    for (let i = head + 1; i < qx.length; i++) {
+      if (qc[i] < qc[best]) best = i;
+    }
+    const cx = qx[best];
+    const cy = qy[best];
+    const cc = qc[best];
+    qx[best] = qx[head];
+    qy[best] = qy[head];
+    qc[best] = qc[head];
+    head++;
+    const cIdx = cy * w + cx;
+    if (cc > distMap[cIdx]) continue;
+    const enterCur = moveCost(mt, terrain[cIdx]);
+    if (enterCur === 0xff) continue;
+    const step = Math.max(1, enterCur);
+    for (let d = 0; d < 4; d++) {
+      const nx = cx + (d === 1 ? 1 : d === 3 ? -1 : 0);
+      const ny = cy + (d === 2 ? 1 : d === 0 ? -1 : 0);
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const nIdx = ny * w + nx;
+      if (moveCost(mt, terrain[nIdx]) === 0xff) continue;
+      const nc = cc + step;
+      if (nc < distMap[nIdx]) {
+        distMap[nIdx] = nc;
+        qx.push(nx);
+        qy.push(ny);
+        qc.push(nc);
+      }
+    }
+  }
+  return distMap;
 }
 
 function ratio(u: Pick<BattleUnit, 'troops' | 'maxTroops'>): number {
@@ -427,15 +493,26 @@ function buildSnapshot(
   const hasCloseMobile = s.enemies.some(
     (e) => !isSleepingEnemy(e) && s.ours.some((u) => dist(u, e) <= 7),
   );
-  // If turn-based enemy reinforcements (e.g. Turn 6 wave) are arriving within 5 turns,
-  // hold high-DEF ground from Turn 1 instead of rushing into the sleeping garrison and getting pincered!
-  const imminentReinforcement = Boolean(hasImminentTurnAmbush(intel, s.turn, 5));
+  // Brace when turn-based enemy reinforcements arrive within 2 turns (not 5 turns — waiting 5 full turns
+  // freezes the whole army on Turns 1-5 and causes Turn 30 timeout defeats!).
+  const imminentReinforcement = Boolean(hasImminentTurnAmbush(intel, s.turn, 2));
   const staticDefenders =
     !imminentReinforcement && (allStatic || (Boolean(cmdUnit && isSleepingEnemy(cmdUnit)) && !hasCloseMobile));
   const bossOnRecovery = Boolean(cmdUnit && RECOVERY.has(mapTerrain[cmdUnit.y * w + cmdUnit.x]));
   const bossStatic = Boolean(cmdUnit && cmdUnit.mode === MODE_HOLD);
   const initCmdHpRatio = cmdUnit ? ratio(cmdUnit) : 0;
   const hasAreaAmbush = Boolean(intel?.ambushes?.some((a) => a.kind === 'area'));
+
+  let exitDistMap: Int16Array | null = null;
+  let exitRunnerMove = 4;
+  if (intel && intel.exits.length > 0) {
+    const ex = intel.exits[0];
+    const runner = s.ours.find((u) => u.officer === ex.officer) ?? s.ours.find((u) => u.slot === s.leader) ?? s.ours[0];
+    if (runner) {
+      exitDistMap = computeExitDistMap(w, h, mapTerrain, runner.cls, ex);
+      exitRunnerMove = CLASS_MOVE[runner.cls] ?? 4;
+    }
+  }
 
   const initAvgPlayerLevel =
     playerSlots.length > 0
@@ -492,6 +569,8 @@ function buildSnapshot(
     initExpTotal,
     playerSlots,
     activeSlots,
+    exitDistMap,
+    exitRunnerMove,
   };
 }
 
@@ -1555,7 +1634,13 @@ function runSingleRollout(
       const ru = units[runnerSlot];
       const ro = candidate.orders.find((o) => o.slot === runnerSlot);
       if (ro && ro.target === NONE && (ro.mode === MODE_MOVE_ONLY || ro.mode === MODE_MOVE)) {
-        if (isInExitZone(intel, snap.officerIds[ru.officer], ro.tx, ro.ty) || dist({ x: ro.tx, y: ro.ty }, { x: ecx, y: ecy }) < dist(ru, { x: ecx, y: ecy })) {
+        const ruCost = snap.exitDistMap ? snap.exitDistMap[ru.y * snap.width + ru.x] : EXIT_UNREACHABLE;
+        const roCost = snap.exitDistMap ? snap.exitDistMap[ro.ty * snap.width + ro.tx] : EXIT_UNREACHABLE;
+        const closerByPath =
+          ruCost < EXIT_UNREACHABLE && roCost < EXIT_UNREACHABLE
+            ? roCost < ruCost
+            : dist({ x: ro.tx, y: ro.ty }, { x: ecx, y: ecy }) < dist(ru, { x: ecx, y: ecy });
+        if (isInExitZone(intel, snap.officerIds[ru.officer], ro.tx, ro.ty) || (ro.tx === ecx && ro.ty === ecy) || closerByPath) {
           ply0EscapeIntent = true;
         }
       }
@@ -2052,9 +2137,14 @@ function runSingleRollout(
         endBs.ours.find((u) => u.slot === snap.leader) ??
         endBs.ours[0];
       if (runner) {
+        const rawRunnerCost = snap.exitDistMap ? snap.exitDistMap[runner.y * snap.width + runner.x] : EXIT_UNREACHABLE;
+        const runnerExitDist = rawRunnerCost < EXIT_UNREACHABLE ? rawRunnerCost : dist(runner, { x: cx, y: cy });
         const escorts = endBs.ours.filter((u) => u.slot !== runner.slot);
-        const escortExitDist = escorts.reduce((acc, u) => acc + dist(u, { x: cx, y: cy }), 0);
-        progressScore = -dist(runner, { x: cx, y: cy }) * 2_400 - escortExitDist * 900;
+        const escortExitDist = escorts.reduce((acc, u) => {
+          const c = snap.exitDistMap ? snap.exitDistMap[u.y * snap.width + u.x] : EXIT_UNREACHABLE;
+          return acc + (c < EXIT_UNREACHABLE ? c : dist(u, { x: cx, y: cy }));
+        }, 0);
+        progressScore = -runnerExitDist * 2_400 - escortExitDist * 900;
       }
     } else {
       const shouldAdvance =
@@ -2083,7 +2173,8 @@ function runSingleRollout(
             (1 - ratio(endCmd)) * (finalCrunch ? 170_000 : 110_000) +
             bossDmg * (finalCrunch ? 36 : 22);
           // Dual-victory emergency fallback: when the boss is unreachable OR still healthy as we reach
-          // the point-of-no-return for escaping, strongly steer the exit runner to the exit tile!
+          // the point-of-no-return for escaping, strongly steer the exit runner along the true walkable
+          // Dijkstra path (`exitDistMap`) so obstacles never trap the runner in a Manhattan cul-de-sac!
           if (intel?.exits.length && remaining >= 0) {
             const ex = intel.exits[0];
             const ecx = Math.floor((ex.x1 + ex.x2) / 2);
@@ -2093,14 +2184,18 @@ function runSingleRollout(
               endBs.ours.find((u) => u.slot === snap.leader) ??
               endBs.ours[0];
             if (runner) {
-              const exitDist = dist(runner, { x: ecx, y: ecy });
-              const escapeTurnsNeeded = Math.ceil(exitDist / 2.4) + 1;
+              const rawExitCost = snap.exitDistMap ? snap.exitDistMap[runner.y * snap.width + runner.x] : EXIT_UNREACHABLE;
+              const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
+              const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
+              const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
               const bossTooSlow =
                 endMinCmdDist > remaining * 2.5 + 1 ||
                 (remaining <= Math.max(4, escapeTurnsNeeded + 1) && ratio(endCmd) > 0.4) ||
                 (remaining <= 3 && ratio(endCmd) > 0.2);
               if (bossTooSlow) {
-                progressScore -= exitDist * 2_600;
+                // Cancel runner's own pull toward the boss so runner sprints cleanly around obstacles to exit!
+                const runnerCmdWeight = ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 800) : 0;
+                progressScore += dist(runner, endCmd) * runnerCmdWeight - exitDist * 3_500;
               }
             }
           }
@@ -2117,7 +2212,7 @@ function runSingleRollout(
 
         if (
           !safeFarmingWindow &&
-          !snap.imminentReinforcement &&
+          (!snap.imminentReinforcement || !endOnlyStatic) &&
           enemyDmg === 0 &&
           enemyKills === 0 &&
           distShrank < 1.0 &&
@@ -2986,6 +3081,7 @@ function unitOrderChoices(
   inFinish: boolean = false,
   farming: boolean = true,
   vipSlot: number = NONE,
+  exitDistMap: Int16Array | null = null,
 ): Order[] {
   const choices: Order[] = [];
   const seen = new Set<string>();
@@ -3009,6 +3105,10 @@ function unitOrderChoices(
     const isRunner = ex.officer === u.officer || (ex.officer === 0x400 && u.slot === s.leader);
     const cx = Math.floor((ex.x1 + ex.x2) / 2);
     const cy = Math.floor((ex.y1 + ex.y2) / 2);
+    const exitCostAt = (x: number, y: number, idx: number) => {
+      if (exitDistMap && exitDistMap[idx] < EXIT_UNREACHABLE) return exitDistMap[idx];
+      return dist({ x, y }, { x: cx, y: cy });
+    };
     if (isRunner && cells.length) {
       const exitBest = cells
         .slice()
@@ -3016,7 +3116,7 @@ function unitOrderChoices(
           (a, b) =>
             (isInExitZone(stageIntel, u.officer, b.x, b.y) ? 1 : 0) -
               (isInExitZone(stageIntel, u.officer, a.x, a.y) ? 1 : 0) ||
-            dist(a, { x: cx, y: cy }) - dist(b, { x: cx, y: cy }) ||
+            exitCostAt(a.x, a.y, a.idx) - exitCostAt(b.x, b.y, b.idx) ||
             tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y),
         )[0];
       if (exitBest) {
@@ -3037,10 +3137,19 @@ function unitOrderChoices(
           text: `${u.name}: 탈출 지점 교전 이동 (${exitBest.x},${exitBest.y})`,
         });
       }
+      // Also emit direct native pathfinding toward (cx, cy) so MAIN.EXE floodMove routes cleanly around obstacles.
+      add({
+        slot: u.slot,
+        mode: MODE_MOVE_ONLY,
+        target: NONE,
+        tx: cx,
+        ty: cy,
+        text: `${u.name}: ${inFinish && stageIntel.preferredVictory !== 'exit' ? '비상 탈출 직행' : '탈출 지점 직행'} (${cx},${cy})`,
+      });
     } else if (stageIntel.preferredVictory === 'exit' && cells.length) {
       const escortRetreat = cells.reduce((best, c) => {
         const sc = (x: { x: number; y: number; idx: number }) =>
-          -dist(x, { x: cx, y: cy }) * 12 -
+          -exitCostAt(x.x, x.y, x.idx) * 12 -
           tmap.attackersAt(x.x, x.y) * 20 +
           Math.max(0, tmap.defAt(x.idx)) * 1.4;
         return sc(c) > sc(best) ? c : best;
@@ -3608,6 +3717,7 @@ function buildMacroPlans(
   stageIntel: StageIntel | null = null,
   victorySlot: number = ENEMY_COMMANDER,
   vipSlot: number = NONE,
+  exitDistMap: Int16Array | null = null,
 ): CandidatePlan[] {
   const plans: CandidatePlan[] = [];
   const seen = new Set<string>();
@@ -3632,7 +3742,7 @@ function buildMacroPlans(
   const leader = s.bySlot.get(s.leader);
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
   const mixedAggroEarly = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
-  const imminentReinforceEarly = Boolean(hasImminentTurnAmbush(stageIntel, s.turn, 5));
+  const imminentReinforceEarly = Boolean(hasImminentTurnAmbush(stageIntel, s.turn, 2));
   const isolateSleepingEarly = !inFinish && (mixedAggroEarly || imminentReinforceEarly);
 
   // Precompute deferred battle-ending event rivals per ally slot BEFORE Macro #1 so NO macro plan
@@ -3826,6 +3936,19 @@ function buildMacroPlans(
         return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
       }
       if (!inFinish && ratio(u) < 0.48) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (inFinish) {
+        const finCmd = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
+        if (finCmd && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY) {
+          return guardDeferredActor(u, {
+            slot: u.slot,
+            mode: MODE_MOVE,
+            target: finCmd.slot,
+            tx: finCmd.x,
+            ty: finCmd.y,
+            text: `${u.name}: 유비 엄호·보스 집중 → ${finCmd.name}`,
+          });
+        }
+      }
       return guardDeferredActor(u, { slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 전선 교전 (유비 엄호)` });
     });
     push('유비 대피 + 전선 교전', evadeOrders);
@@ -4553,30 +4676,35 @@ function buildMacroPlans(
       s.ours.find((u) => u.slot === s.leader) ??
       s.ours[0];
     if (runner) {
+      const exitCostAt = (x: number, y: number, idx: number) => {
+        if (exitDistMap && exitDistMap[idx] < EXIT_UNREACHABLE) return exitDistMap[idx];
+        return dist({ x, y }, { x: cx, y: cy });
+      };
       const rCells = reachableCells(runner, s, terrain, occupied, new Set());
       const bestCell = rCells.reduce((best, c) => {
         const sc = (x: { x: number; y: number; idx: number }) =>
           (isInExitZone(stageIntel, runner.officer, x.x, x.y) ? 500 : 0) -
-          dist(x, { x: cx, y: cy }) * 25 -
+          exitCostAt(x.x, x.y, x.idx) * 25 -
           tmap.attackersAt(x.x, x.y) * 14 +
           Math.max(0, tmap.defAt(x.idx));
         return sc(c) > sc(best) ? c : best;
       });
       const exitOnly = stageIntel.preferredVictory === 'exit';
-      const runnerExitDist = dist(runner, { x: cx, y: cy });
+      const runnerExitDist = exitCostAt(runner.x, runner.y, runner.y * s.width + runner.x);
       const aheadBlocker = exitOnly
-        ? s.enemies.find((e) => dist(e, { x: cx, y: cy }) < runnerExitDist && dist(e, runner) <= 6)
+        ? s.enemies.find((e) => exitCostAt(e.x, e.y, e.y * s.width + e.x) < runnerExitDist && dist(e, runner) <= 6)
         : null;
       const claimedEscort = new Set<number>([bestCell.idx]);
       const exitOrders: Order[] = s.ours.map((u) => {
         if (u.slot === runner.slot) {
+          const stalled = bestCell.x === runner.x && bestCell.y === runner.y && !isInExitZone(stageIntel, runner.officer, runner.x, runner.y);
           return {
             slot: u.slot,
             mode: MODE_MOVE_ONLY,
             target: NONE,
-            tx: bestCell.x,
-            ty: bestCell.y,
-            text: `${u.name}: ${exitOnly ? '탈출 지점 돌파' : '비상 탈출 돌파'} (${bestCell.x},${bestCell.y})`,
+            tx: stalled ? cx : bestCell.x,
+            ty: stalled ? cy : bestCell.y,
+            text: `${u.name}: ${exitOnly ? '탈출 지점 돌파' : '비상 탈출 돌파'} (${stalled ? cx : bestCell.x},${stalled ? cy : bestCell.y})`,
           };
         }
         if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
@@ -4596,7 +4724,7 @@ function buildMacroPlans(
           const eCells = reachableCells(u, s, terrain, occupied, claimedEscort);
           const safeFallBack = eCells.reduce((best, c) => {
             const sc = (x: { x: number; y: number; idx: number }) =>
-              -dist(x, { x: cx, y: cy }) * 14 -
+              -exitCostAt(x.x, x.y, x.idx) * 14 -
               tmap.attackersAt(x.x, x.y) * 20 +
               Math.max(0, tmap.defAt(x.idx)) * 1.4;
             return sc(c) > sc(best) ? c : best;
@@ -5061,6 +5189,7 @@ export function planTurn(
     snap.stageIntel,
     snap.victorySlot,
     snap.vipSlot,
+    snap.exitDistMap,
   );
   const scored: { plan: CandidatePlan; eval: RolloutSummary; sig: string }[] = [];
   const seenSig = new Set<string>();
@@ -5154,6 +5283,7 @@ export function planTurn(
           inFinish,
           Boolean(st.farming),
           snap.vipSlot,
+          snap.exitDistMap,
         );
         for (const ch of choices) {
           if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
@@ -5247,6 +5377,7 @@ export function planTurn(
       inFinish,
       Boolean(st.farming),
       snap.vipSlot,
+      snap.exitDistMap,
     );
     for (const o of orderChoices.slice(1, maxMoves)) {
       moves.push({ order: o, tactic: o.mode === MODE_MOVE_ONLY ? null : curTac, item: curItem, preMove: null });

@@ -1367,15 +1367,18 @@ export function adaptFromTurn(
         notes.push(`지난 전투 여유 승리(${spared}턴 남음) → 더 오래 파밍하도록 마무리 ${fp.finishTurns}턴 전으로 조정`);
       }
       // Gently decay temporary panic retreat ratchets after winning a battle so one hard stage
-      // never leaves allies permanently fleeing at 75%/90% HP for the rest of the campaign!
-      if (st.retreatAt > 0.45) {
+      // never leaves allies permanently fleeing at high HP for the rest of the campaign!
+      if (st.retreatAt > 0.42) {
         st.retreatAt = quantize(Math.max(0.4, st.retreatAt - 0.05));
       }
-      if (st.leaderRetreatAt > 0.7) {
+      if (st.leaderRetreatAt > 0.68) {
         st.leaderRetreatAt = quantize(Math.max(0.65, st.leaderRetreatAt - 0.05));
       }
       if (prev.totalExp > mem.bestWinExp) mem.bestWinExp = prev.totalExp;
     }
+    // Always cap any stale/over-ratcheted retreat thresholds on a new battle so fighters don't freeze at 74% HP.
+    if (st.retreatAt > 0.5) st.retreatAt = 0.5;
+    if (st.leaderRetreatAt > 0.75) st.leaderRetreatAt = 0.75;
     mem.stalledTurns = 0;
   } else if (prev && snap.turn > prev.turn) {
     const expGain = snap.totalExp - prev.totalExp;
@@ -1385,7 +1388,7 @@ export function adaptFromTurn(
 
     if (leaderHp < 0.45 && fp.leaderRole !== 'evasive') {
       fp.leaderRole = 'evasive';
-      st.leaderRetreatAt = Math.max(st.leaderRetreatAt, 0.75);
+      st.leaderRetreatAt = Math.max(st.leaderRetreatAt, 0.72);
       notes.push(`유비 위기(${Math.round(leaderHp * 100)}%) → 'evasive' 절대 보호 및 후퇴 기준 ${Math.round(st.leaderRetreatAt * 100)}%로 상향`);
     } else if (leaderHp < 0.65 && (fp.leaderRole === 'normal' || st.leaderRetreatAt < 0.65)) {
       if (fp.leaderRole === 'normal') fp.leaderRole = 'safe-rear';
@@ -1394,8 +1397,8 @@ export function adaptFromTurn(
     }
 
     if (lostUnits > 0) {
-      const nextRetreat = quantize(clamp(st.retreatAt + 0.05, 0.2, 0.75));
-      const nextLeader = quantize(clamp(st.leaderRetreatAt + 0.05, 0.5, 0.9));
+      const nextRetreat = quantize(clamp(st.retreatAt + 0.05, 0.2, 0.5));
+      const nextLeader = quantize(clamp(st.leaderRetreatAt + 0.05, 0.5, 0.75));
       if (nextRetreat !== st.retreatAt || nextLeader !== st.leaderRetreatAt) {
         st.retreatAt = nextRetreat;
         st.leaderRetreatAt = nextLeader;
