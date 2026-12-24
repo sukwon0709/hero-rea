@@ -1,0 +1,19 @@
+{
+  "name": "삼국지영걸전 Web",
+  "short_name": "영걸전 Web",
+  "description": "삼국지영걸전(1995) 브라우저 에뮬레이터 및 커스텀 AI",
+  "start_url": "./play.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#16140f",
+  "theme_color": "#16140f",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -13,11 +13,13 @@ export class Input {
   private waiters: (() => void)[] = [];
 
   constructor(canvas: HTMLCanvasElement) {
-    const pos = (e: MouseEvent) => {
+    canvas.style.touchAction = 'none';
+    const setClientPos = (clientX: number, clientY: number) => {
       const r = canvas.getBoundingClientRect();
-      this.x = Math.max(0, Math.min(WIDTH - 1, Math.floor(((e.clientX - r.left) / r.width) * WIDTH)));
-      this.y = Math.max(0, Math.min(HEIGHT - 1, Math.floor(((e.clientY - r.top) / r.height) * HEIGHT)));
+      this.x = Math.max(0, Math.min(WIDTH - 1, Math.floor(((clientX - r.left) / Math.max(1, r.width)) * WIDTH)));
+      this.y = Math.max(0, Math.min(HEIGHT - 1, Math.floor(((clientY - r.top) / Math.max(1, r.height)) * HEIGHT)));
     };
+    const pos = (e: MouseEvent) => setClientPos(e.clientX, e.clientY);
     canvas.addEventListener('mousemove', pos);
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     canvas.addEventListener('mousedown', (e) => {
@@ -35,6 +37,49 @@ export class Input {
         this.push({ button: 'right', x: this.x, y: this.y });
       }
     });
+    let touchTwoFinger = false;
+    canvas.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.cancelable) e.preventDefault();
+        const t = e.touches[0];
+        if (t) setClientPos(t.clientX, t.clientY);
+        if (e.touches.length >= 2) {
+          touchTwoFinger = true;
+          this.left = false;
+          this.right = true;
+        } else {
+          touchTwoFinger = false;
+          this.left = true;
+        }
+      },
+      { passive: false },
+    );
+    canvas.addEventListener(
+      'touchmove',
+      (e) => {
+        if (e.cancelable) e.preventDefault();
+        const t = e.touches[0];
+        if (t) setClientPos(t.clientX, t.clientY);
+      },
+      { passive: false },
+    );
+    canvas.addEventListener(
+      'touchend',
+      (e) => {
+        if (e.cancelable) e.preventDefault();
+        if (e.touches.length > 0) return;
+        if (touchTwoFinger) {
+          this.right = false;
+          this.push({ button: 'right', x: this.x, y: this.y });
+        } else if (this.left) {
+          this.left = false;
+          this.push({ button: 'left', x: this.x, y: this.y });
+        }
+        touchTwoFinger = false;
+      },
+      { passive: false },
+    );
     window.addEventListener('keydown', (e) => {
       if (e.target instanceof HTMLInputElement) return;
       this.keys.push(e.key);

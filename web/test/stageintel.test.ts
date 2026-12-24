@@ -640,5 +640,57 @@ describe('stageintel live script analyzer', () => {
     expect(intel.adjEvents![0].unlocksMap).toBe(true);
     expect(describeStageIntel(intel, s).join('\n')).toContain('지형·적교 개방');
   });
+
+  it('classifies trigger-7 rout + trigger-11 exit stages without victoryOfficer as routVictoryOnly (slot-15 duel is NOT battle-ending)', () => {
+    // Generalized dual-victory rout stage (like Xuzhou): victoryEnabled=false, trigger 7 = rout all enemies,
+    // trigger 11 = area exit, plus a slot-15 enemy officer duel that removes ONLY that officer.
+    const stage = makeStage(
+      [
+        { index: 0, trigger: 4, group: 0, resident: false, p1: 1, p2: 5, p3: 0, code: 100 },
+        { index: 1, trigger: 7, group: 0, resident: false, p1: 0, p2: 0, p3: 0, code: 200 },
+        { index: 2, trigger: 11, group: 0, resident: false, p1: 0, p2: (18 << 8) | 6, p3: (19 << 8) | 10, code: 300 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x32, name: 'DUEL', size: 6, a: 1, b: 5, outcome: 0 },
+            { op: 0x19, name: 'REMOVE', size: 3, officer: 5 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          200,
+          [
+            { op: 0x0b, name: 'DATA', size: 4, kind: 4, value: 50 },
+            { op: 0x28, name: 'BATTLE_END', size: 1 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          300,
+          [
+            { op: 0x0b, name: 'DATA', size: 4, kind: 4, value: 30 },
+            { op: 0x28, name: 'BATTLE_END', size: 1 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const buf = makeDumpWithContext({ victoryEnabled: false });
+    const s = parseState(buf)!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.routVictoryOnly).toBe(true);
+    expect(intel.victoryOfficer).toBeNull();
+    expect(intel.hasCombatVictory).toBe(true);
+    expect(intel.preferredVictory).toBe('combat-team-exp');
+    expect(intel.duels).toHaveLength(1);
+    expect(intel.duels[0].enemyOfficer).toBe(5);
+    expect(intel.duels[0].endsBattle).toBe(false);
+    // Because slot 15 is NOT a battle-ending boss, isEventDeferred(victorySlot=0xff) must NOT defer it!
+    expect(isEventDeferred(intel.duels[0], s, 0xff, false, true, false)).toBe(false);
+  });
 });
+
 

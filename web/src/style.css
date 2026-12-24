@@ -76,15 +76,30 @@ body.play {
   flex-direction: column;
   height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--bg);
   color: var(--fg);
+  padding-top: env(safe-area-inset-top);
+}
+body.play .play-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  background: #000;
+  overflow: hidden;
 }
 body.play #dos {
   flex: 1 1 auto;
   min-height: 0;
   width: 100%;
-  height: auto;
+  height: 100%;
   background: #000;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 body.play [hidden] { display: none !important; }
 
@@ -273,6 +288,8 @@ body.play .codehelp-out {
   border: 1px solid var(--border);
   border-radius: 6px;
   height: 26px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 body.play .codehelp .picked {
   font-size: 14px;
@@ -280,6 +297,7 @@ body.play .codehelp .picked {
   letter-spacing: 2px;
   min-width: 3.4em;
   text-align: center;
+  white-space: nowrap;
 }
 body.play .codehelp .arrow { color: var(--muted); font-size: 12px; }
 body.play .codehelp .code {
@@ -288,6 +306,7 @@ body.play .codehelp .code {
   font-variant-numeric: tabular-nums;
   color: var(--accent);
   min-width: 2.8em;
+  white-space: nowrap;
 }
 body.play .codehelp .codeclose { margin-left: auto; }
 
@@ -790,10 +809,234 @@ body.play .coach-branch {
 }
 body.play .coach-branch b { color: var(--fg); }
 
-@media (max-width: 780px) {
-  body.play .play-header,
-  body.play .ai-toolbar,
-  body.play .codehelp { padding: 6px 10px; }
+/* ── Mobile Touch Controls & Immersive Fullscreen Mode ───────────────────── */
+body.play.is-immersive .play-header,
+body.play.is-immersive .codehelp,
+body.play.is-immersive .customai {
+  display: none !important;
+}
+body.play .hud-restore {
+  position: absolute;
+  top: max(8px, env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+  z-index: 25;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(22, 20, 15, 0.72);
+  color: #fff5df;
+  font: 600 12px/1 inherit;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  cursor: pointer;
+  touch-action: manipulation;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+body.play .hud-restore:active {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+/* Bottom Android Touch Dock */
+body.play .mobile-dock {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px max(8px, env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-x;
+}
+body.play .mobile-dock::-webkit-scrollbar { display: none; }
+body.play .dock-btn {
+  flex: 1 0 auto;
+  min-width: 54px;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font: 600 12.5px/1 inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 110ms ease, border-color 110ms ease, transform 70ms ease;
+}
+body.play .dock-btn:active {
+  transform: scale(0.95);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+body.play .dock-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+body.play .dock-btn-accent {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+body.play .dock-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* Floating Translucent D-Pad Overlay */
+body.play .mobile-dpad {
+  position: absolute;
+  left: max(12px, env(safe-area-inset-left));
+  bottom: 12px;
+  z-index: 20;
+  display: grid;
+  grid-template-columns: repeat(3, 44px);
+  grid-template-rows: repeat(3, 44px);
+  gap: 4px;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+body.play .dpad-btn {
+  pointer-events: auto;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(22, 20, 15, 0.64);
+  color: #fff5df;
+  font-size: 16px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+body.play .dpad-btn.is-pressed,
+body.play .dpad-btn:active {
+  background: var(--accent);
+  border-color: #fff;
+  color: #fff;
+}
+body.play .dpad-up { grid-column: 2; grid-row: 1; }
+body.play .dpad-left { grid-column: 1; grid-row: 2; }
+body.play .dpad-right { grid-column: 3; grid-row: 2; }
+body.play .dpad-down { grid-column: 2; grid-row: 3; }
+
+@media (max-width: 820px), (max-height: 540px) {
+  body.play .play-header {
+    padding: 4px max(8px, env(safe-area-inset-right)) 4px max(8px, env(safe-area-inset-left));
+    min-height: 38px;
+    gap: 8px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  body.play .play-header::-webkit-scrollbar,
+  body.play .ai-toolbar::-webkit-scrollbar,
+  body.play .codehelp::-webkit-scrollbar { display: none; }
+  body.play .header-left,
+  body.play .header-actions {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+  }
   body.play .mode-tag { display: none; }
-  body.play .ai-tabs { margin-left: 0; }
+  body.play .brand { font-size: 13px; }
+  body.play .ai-toolbar {
+    padding: 4px max(8px, env(safe-area-inset-right)) 4px max(8px, env(safe-area-inset-left));
+    min-height: 38px;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  body.play .ai-primary,
+  body.play .ai-subcontrols,
+  body.play .ai-tabs {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    margin-left: 0;
+    gap: 5px;
+  }
+  body.play .ai-toolbar .ui-tab {
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  body.play .ai-toolbar .ui-tab-icon {
+    padding: 0;
+  }
+  body.play .codehelp {
+    padding: 5px max(8px, env(safe-area-inset-right)) 5px max(8px, env(safe-area-inset-left));
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  body.play .codehelp .keys { flex-wrap: nowrap; flex-shrink: 0; }
+  body.play .codehelp .keys button {
+    width: 32px;
+    height: 32px;
+    font-size: 14px;
+    touch-action: manipulation;
+  }
+  body.play .codehelp .ui-btn { flex-shrink: 0; }
+  /* Overlay drawers on phones/landscape so the DOS canvas is never crushed to 0px */
+  body.play .ai-drawer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    z-index: 30;
+    max-height: min(58dvh, 420px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    border-bottom: 1px solid var(--border);
+  }
+  body.play .picker {
+    margin: 20px 12px;
+    padding: 20px 16px;
+  }
+  body.play .picker .ui-btn {
+    height: 40px;
+    padding: 0 16px;
+    margin: 4px;
+  }
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+  body.play .mobile-dock {
+    padding: 4px max(8px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    gap: 5px;
+  }
+  body.play .dock-btn {
+    height: 34px;
+    min-width: 48px;
+    font-size: 12px;
+    padding: 0 8px;
+  }
+  body.play .mobile-dpad {
+    grid-template-columns: repeat(3, 38px);
+    grid-template-rows: repeat(3, 38px);
+  }
+  body.play .dpad-btn {
+    width: 38px;
+    height: 38px;
+    font-size: 14px;
+  }
 }

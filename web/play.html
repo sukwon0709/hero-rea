@@ -2,7 +2,13 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#16140f" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
   <title>삼국지영걸전 Web — Classic</title>
   <link rel="stylesheet" href="./src/style.css" />
 </head>
@@ -13,6 +19,8 @@
       <span class="mode-tag">Classic DOS</span>
     </div>
     <div class="header-actions">
+      <button id="docktoggle" class="ui-btn" type="button" aria-pressed="false" title="모바일 터치 컨트롤 바 표시/숨기기">터치패드</button>
+      <button id="fullscreenbtn" class="ui-btn" type="button" aria-pressed="false" title="상단바를 접고 전체화면(가로 모드)으로 전환">전체화면</button>
       <button id="codetoggle" class="ui-btn" type="button" hidden title="시작 코드 도우미 열기/닫기">시작 코드</button>
       <button id="export" class="ui-btn" type="button" title="모든 세이브 슬롯을 zip 파일로 백업합니다">세이브 백업</button>
       <label class="ui-btn" title="백업해 둔 세이브 zip 또는 .R3S 파일을 불러옵니다">세이브 복원<input id="import" type="file" accept=".zip,.R3S,.r3s,.R3M,.r3m,.R3,.r3" multiple hidden /></label>
@@ -36,6 +44,7 @@
       <span class="arrow">→</span>
       <b class="code"></b>
     </span>
+    <button type="button" class="ui-btn ui-btn-sm ui-btn-primary codeauto" disabled title="계산된 3자리 숫자와 Enter를 게임에 바로 입력합니다 (모바일 키보드 불필요)">자동 입력</button>
     <button type="button" class="ui-btn ui-btn-sm reset">초기화</button>
     <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost codeclose" title="코드 입력이 끝나면 숨길 수 있습니다 (상단 '시작 코드'로 다시 열기)">닫기</button>
   </aside>
@@ -181,11 +190,36 @@
         <li><b>수동 조작 복귀</b>: 컴퓨터가 움직이는 동안 아무 키나 누르면 다음 턴부터 직접 조작할 수 있습니다. 전투 종료 시 자동 해제됩니다.</li>
         <li><b>AI 전투 속도</b>: 2x~10x 배속은 AI 자동전투 중에만 적용됩니다 (2x: 5속, 3x: 전투 화면 생략, 5x/10x: 적 이동 생략 + 수직귀선 가속). 수동 조작·스토리·배경음은 원래 설정과 정상 1배속을 자동 유지합니다.</li>
         <li><b>2099+ 극한 육성</b>: <b>2099+ 육성</b> 탭에서 장수의 <b>★</b> 버튼을 누르면 해당 장수에게 보스 막타·경험치 가중치가 집중되고, 유비·고레벨은 자동으로 막타를 양보합니다. 군악대 2~3기 십자(+) 진형과 초열서·소용돌이서 비살상 파밍도 자동 지원합니다.</li>
+        <li><b>안드로이드 / 모바일 조작</b>: 화면을 <b>두 손가락 탭</b>하면 바로 우클릭(취소/메뉴 닫기)됩니다. 하단 바의 <b>직접터치 / 트랙패드</b>로 정밀 커서 조작을 전환하고, <b>우클 탭</b>으로 적·지형 정보 확인, <b>시작 코드 → 자동 입력</b>으로 키보드 없이 암호를 입력할 수 있습니다. 가로 화면에서는 <b>전체화면</b> 버튼으로 상단바를 접어 화면을 넓히세요.</li>
       </ul>
     </div>
   </aside>
 
-  <div id="dos" hidden></div>
+  <div class="play-stage">
+    <div id="dos" hidden></div>
+
+    <button id="hudrestore" class="hud-restore" type="button" hidden aria-label="메뉴 및 AI 바 열기" title="상단 메뉴와 AI 바 다시 보기">☰ 메뉴 · AI</button>
+
+    <div id="mobile-dpad" class="mobile-dpad" hidden aria-label="방향키 패드">
+      <button type="button" class="dpad-btn dpad-up" data-dir="up" aria-label="위">▲</button>
+      <button type="button" class="dpad-btn dpad-left" data-dir="left" aria-label="왼쪽">◀</button>
+      <button type="button" class="dpad-btn dpad-right" data-dir="right" aria-label="오른쪽">▶</button>
+      <button type="button" class="dpad-btn dpad-down" data-dir="down" aria-label="아래">▼</button>
+    </div>
+  </div>
+
+  <nav id="mobile-dock" class="mobile-dock" hidden aria-label="모바일 터치 컨트롤">
+    <button type="button" class="dock-btn" data-mobile="mode" aria-pressed="false" title="직접 터치 / 정밀 트랙패드 전환">직접터치</button>
+    <button type="button" class="dock-btn dock-btn-primary" data-mobile="lclick" hidden title="현재 커서 위치 좌클릭">좌클</button>
+    <button type="button" class="dock-btn dock-btn-accent" data-mobile="rclick" title="현재 위치 즉시 우클릭 (취소·메뉴 닫기)">우클</button>
+    <button type="button" class="dock-btn" data-mobile="rtap" aria-pressed="false" title="다음 화면 터치를 우클릭으로 전송 (적·지형 확인)">우클 탭</button>
+    <button type="button" class="dock-btn" data-mobile="enter" title="Enter (확인·대사 넘기기)">확인</button>
+    <button type="button" class="dock-btn" data-mobile="esc" title="ESC (취소·시스템 메뉴)">ESC</button>
+    <button type="button" class="dock-btn" data-mobile="space" title="Space (자동전투 수동 복귀)">수동</button>
+    <button type="button" class="dock-btn" data-mobile="dpad" aria-pressed="false" title="방향키 패드 열기/닫기">방향키</button>
+    <button type="button" class="dock-btn" data-mobile="fullscreen" aria-pressed="false" title="전체화면 · 상단바 접기">전체</button>
+  </nav>
+
   <script type="module" src="./src/play.ts"></script>
 </body>
 </html>

@@ -695,11 +695,15 @@ function buildSnapshot(
   }
 
   const intel = stageIntel ?? null;
-  const vicEnemy =
-    intel?.victoryOfficer !== null && intel?.victoryOfficer !== undefined
-      ? s.enemies.find((e) => e.officer === intel.victoryOfficer)
-      : undefined;
-  const victorySlot = vicEnemy ? vicEnemy.slot : ENEMY_COMMANDER;
+  let victorySlot: number;
+  if (intel?.routVictoryOnly) {
+    victorySlot = NONE;
+  } else if (intel?.victoryOfficer !== null && intel?.victoryOfficer !== undefined) {
+    const vicEnemy = s.enemies.find((e) => e.officer === intel.victoryOfficer);
+    victorySlot = vicEnemy ? vicEnemy.slot : NONE;
+  } else {
+    victorySlot = ENEMY_COMMANDER;
+  }
   const vipUnit =
     intel?.defeatOfficer !== null && intel?.defeatOfficer !== undefined
       ? [...s.bySlot.values()].find((u) => u.slot < PLAYER_SLOTS && u.slot !== s.leader && u.officer === intel.defeatOfficer)
@@ -708,18 +712,22 @@ function buildSnapshot(
 
   const movers = s.ours.filter((u) => !hasMpOverflowRisk(u));
   const refOurs = movers.length ? movers : s.ours;
-  const cmdUnit = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER) ?? s.enemies[0];
+  const cmdUnit = victorySlot !== NONE ? (s.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
   const initCmdHp = cmdUnit ? cmdUnit.troops : 0;
   let initCmdDist = 0;
   let initMinCmdDist = 0;
   let initNearDist = 0;
+  if (s.enemies.length && refOurs.length) {
+    initNearDist = refOurs.reduce((a, u) => a + minEnemyDist(s, u), 0) / refOurs.length;
+  }
   if (cmdUnit && refOurs.length) {
     const cmdDists = refOurs.map((u) => dist(u, cmdUnit));
     initCmdDist = cmdDists.reduce((a, b) => a + b, 0) / refOurs.length;
     initMinCmdDist = Math.min(...cmdDists);
-  }
-  if (s.enemies.length && refOurs.length) {
-    initNearDist = refOurs.reduce((a, u) => a + minEnemyDist(s, u), 0) / refOurs.length;
+  } else if (s.enemies.length && refOurs.length) {
+    // Rout-only stage (no single commander target): track nearest enemy distance instead of a fake slot 15!
+    initCmdDist = initNearDist;
+    initMinCmdDist = Math.min(...refOurs.map((u) => minEnemyDist(s, u)));
   }
   const allStatic = s.enemies.length > 0 && s.enemies.every((e) => isSleepingEnemy(e));
   const hasMobile = s.enemies.some((e) => !isSleepingEnemy(e));
@@ -736,7 +744,7 @@ function buildSnapshot(
     !imminentReinforcement && (allStatic || (Boolean(cmdUnit && isSleepingEnemy(cmdUnit)) && !hasCloseMobile));
   const bossOnRecovery = Boolean(cmdUnit && RECOVERY.has(mapTerrain[cmdUnit.y * w + cmdUnit.x]));
   const bossStatic = Boolean(cmdUnit && cmdUnit.mode === MODE_HOLD);
-  const initCmdHpRatio = cmdUnit ? ratio(cmdUnit) : 0;
+  const initCmdHpRatio = cmdUnit ? ratio(cmdUnit) : 1;
   const hasAreaAmbush = Boolean(intel?.ambushes?.some((a) => a.kind === 'area'));
 
   let exitDistMap: Int16Array | null = null;
@@ -1026,10 +1034,10 @@ function rolloutStepOrders(
   if (inFinish) {
     if (intel && intel.exits.length > 0 && (intel.preferredVictory === 'exit' || escapeMode)) {
       applyEscapeOrders(intel.exits[0]);
-      if (intel.preferredVictory === 'exit') return bs.ours.map((u) => bySlot.get(u.slot)!);
+      if (intel.preferredVictory === 'exit' || victorySlot === NONE) return bs.ours.map((u) => bySlot.get(u.slot)!);
     }
 
-    const cmd = bs.enemies.find((e) => e.slot === victorySlot) ?? bs.enemies.find((e) => e.slot === ENEMY_COMMANDER) ?? bs.enemies[0];
+    const cmd = victorySlot !== NONE ? (bs.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
     if (cmd && (intel?.hasCombatVictory ?? true)) {
       const exitRunnerSlot =
         escapeMode && intel && intel.exits.length > 0
@@ -1950,10 +1958,13 @@ function runSingleRollout(
     }
 
     // 4) Exit victory zone check (unitAt / unitInArea -> BATTLE_END):
-    //    Always wins on escape-only stages; on dual-victory stages, avoid premature exit while farming,
-    //    but allow emergency escape victory during snapInFinish so we NEVER lose by timeout!
+    //    Always wins on escape-only stages; on dual-victory stages, avoid premature exit while healthy & farming,
+    //    but allow emergency escape victory during snapInFinish or severe squad crisis so we NEVER lose by timeout!
+    const snapCombatCrisis =
+      (snap.initPlayerCount <= 3 && snap.initEnemyCount >= snap.initPlayerCount + 2) ||
+      (snap.initPlayerCount <= 2 && snap.initEnemyCount >= 2);
     if (intel.exits.length > 0 && isInExitZone(intel, actorOffId, u.x, u.y)) {
-      if (intel.preferredVictory === 'exit' || snapInFinish) {
+      if (intel.preferredVictory === 'exit' || snapInFinish || snapCombatCrisis) {
         won = true;
         wonViaExit = true;
       } else {
@@ -2061,8 +2072,12 @@ function runSingleRollout(
     return 1_800 + spec.power * 600;
   };
 
+  const allowEmergencyEscapeRoll =
+    snapInFinish ||
+    (snap.initPlayerCount <= 3 && snap.initEnemyCount >= snap.initPlayerCount + 2) ||
+    (snap.initPlayerCount <= 2 && snap.initEnemyCount >= 2);
   let ply0EscapeIntent = false;
-  if (snapInFinish && intel && intel.exits.length > 0 && (!snap.exitDistMap || snap.exitTarget !== null)) {
+  if (allowEmergencyEscapeRoll && intel && intel.exits.length > 0 && (!snap.exitDistMap || snap.exitTarget !== null)) {
     const ex = intel.exits[0];
     const ecx = snap.exitTarget ? snap.exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
     const ecy = snap.exitTarget ? snap.exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
@@ -2496,7 +2511,7 @@ function runSingleRollout(
     const tmap = buildTacticalMap(endBs, state.terrain, { items: snap.items });
     const endMixedAggro = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
     const endOnlyStatic = !tmap.hasMobileEnemies && endBs.enemies.length > 0;
-    const endCmd = endBs.enemies.find((e) => e.slot === snap.victorySlot) ?? endBs.enemies[0];
+    const endCmd = snap.victorySlot !== NONE ? (endBs.enemies.find((e) => e.slot === snap.victorySlot) ?? null) : null;
     const bands = endBs.ours.filter((u) => u.cls === CLASS_BAND);
     const endCentroid = squadRearCentroid(endBs);
     let bandNeighbors = 0;
@@ -2557,10 +2572,14 @@ function runSingleRollout(
         posScore -= excess * 650;
       }
 
-      // Gang-up / focus-fire prevention (beyond-horizon Turn 5 wipeout protection)
-      if (!finalCrunch && atk >= 2 && ratio(u) < 0.85) posScore -= atk * (inFinish ? 350 : 1_100) * wMul;
-      if (atk >= 3 && !inFinish) posScore -= (atk - 2) * 2_400 * wMul;
-      if (!finalCrunch && !inFinish && atk >= 3 && ratio(u) < 0.62) posScore -= (atk - 1) * 2_800 * wMul;
+      // Gang-up / focus-fire prevention (beyond-horizon Turn 5 wipeout protection).
+      // Keep active during inFinish on rout-only stages (victorySlot === NONE) or large 6+ enemy packs
+      // with >= 6 turns left, without blocking decisive boss-pocket rushes on 4-5 enemy single-boss stages.
+      const keepFocusGuard =
+        !inFinish || (!finalCrunch && (snap.victorySlot === NONE || (endEnemyCount >= 6 && remaining >= 6)));
+      if (!finalCrunch && atk >= 2 && ratio(u) < 0.85) posScore -= atk * (keepFocusGuard ? 1_100 : 350) * wMul;
+      if (atk >= 3 && keepFocusGuard) posScore -= (atk - 2) * 2_400 * wMul;
+      if (!finalCrunch && keepFocusGuard && atk >= 3 && ratio(u) < 0.62) posScore -= (atk - 1) * 2_800 * wMul;
       if ((isLeader || isVip) && atk >= 1 && ratio(u) < 0.72) posScore -= atk * 2_400;
       // Leader/VIP 1-turn burst immunity: even at 100% HP, standing in range of 3+ enemies or caster+melee overlap is lethal!
       if ((isLeader || isVip) && !finalCrunch) {
@@ -2707,38 +2726,12 @@ function runSingleRollout(
             endMinWalkCmdDist * 2_200 +
             (1 - ratio(endCmd)) * (finalCrunch ? 170_000 : 110_000) +
             bossDmg * (finalCrunch ? 36 : 24);
-          // Dual-victory emergency fallback: when the boss is unreachable OR still healthy as we reach
-          // the point-of-no-return for escaping, strongly steer the exit runner along the true walkable
-          // Dijkstra path (`exitDistMap`) so obstacles never trap the runner in a Manhattan cul-de-sac!
-          if (intel?.exits.length && remaining >= 0) {
-            const ex = intel.exits[0];
-            const ecx = Math.floor((ex.x1 + ex.x2) / 2);
-            const ecy = Math.floor((ex.y1 + ex.y2) / 2);
-            const runner =
-              endBs.ours.find((u) => u.officer === ex.officer) ??
-              endBs.ours.find((u) => u.slot === snap.leader) ??
-              endBs.ours[0];
-            if (runner) {
-              const rawExitCost = snap.exitDistMap ? snap.exitDistMap[runner.y * snap.width + runner.x] : EXIT_UNREACHABLE;
-              const reachableExit = !snap.exitDistMap || rawExitCost < EXIT_UNREACHABLE;
-              if (reachableExit) {
-                const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
-                const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
-                const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
-                const exitFeasible = escapeTurnsNeeded <= remaining + 1;
-                const bossTooSlow =
-                  exitFeasible &&
-                  (endMinWalkCmdDist > remaining * 2.5 + 1 ||
-                    (remaining <= Math.min(7, Math.max(4, escapeTurnsNeeded + 1)) && ratio(endCmd) > 0.45 && endMinWalkCmdDist >= 3) ||
-                    (remaining <= 3 && ratio(endCmd) > 0.25));
-                if (bossTooSlow) {
-                  // Cancel runner's own pull toward the boss so runner sprints cleanly around obstacles to exit!
-                  const runnerCmdWeight = ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_600 : 1_250) : 0;
-                  progressScore += cmdDistOf(runner) * runnerCmdWeight - exitDist * 3_500;
-                }
-              }
-            }
-          }
+        } else if (inFinish && !endCmd) {
+          // Rout-only stage (no single commander target): press nearest enemies cohesively instead of fake-charging slot 15!
+          progressScore =
+            -endSumNearDist * (finalCrunch ? 1_100 : 750) -
+            endMinCmdDist * 1_400 +
+            enemyDmg * (finalCrunch ? 24 : 16);
         } else if (snap.hasAreaAmbush && endOnlyStatic && !snap.imminentReinforcement) {
           // Clear untriggered area ambushes early with the full healthy squad rather than stalling by the band!
           progressScore = -(endSumNearDist * 320 + endSumCmdDist * 320 + endMinCmdDist * 650);
@@ -2748,6 +2741,51 @@ function runSingleRollout(
           progressScore = -(endSumNearDist * 110 + endSumCmdDist * 110);
         } else {
           progressScore = 0;
+        }
+
+        // Unified Dual-Victory Emergency Escape: applies to BOTH boss-kill and rout-only dual-victory stages!
+        // Triggers when combat victory is unfeasible before the escape window closes OR the squad collapses,
+        // steering the exit runner cleanly along `exitDistMap` without ever freezing in place.
+        if (intel?.exits.length && remaining >= 0) {
+          const ex = intel.exits[0];
+          const ecx = Math.floor((ex.x1 + ex.x2) / 2);
+          const ecy = Math.floor((ex.y1 + ex.y2) / 2);
+          const runner =
+            endBs.ours.find((u) => u.officer === ex.officer) ??
+            endBs.ours.find((u) => u.slot === snap.leader) ??
+            endBs.ours[0];
+          if (runner) {
+            const rawExitCost = snap.exitDistMap ? snap.exitDistMap[runner.y * snap.width + runner.x] : EXIT_UNREACHABLE;
+            const reachableExit = !snap.exitDistMap || rawExitCost < EXIT_UNREACHABLE;
+            if (reachableExit) {
+              const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
+              const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
+              const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
+              const exitFeasible = escapeTurnsNeeded <= remaining + 4;
+              const squadCollapsed =
+                (endPlayerCount <= 3 && endEnemyCount >= endPlayerCount + 2) ||
+                (endPlayerCount <= 2 && endEnemyCount >= 2);
+              const combatTooSlow = endCmd
+                ? endMinWalkCmdDist > remaining * 2.5 + 1 ||
+                  (remaining <= Math.max(4, escapeTurnsNeeded + 1) && ratio(endCmd) > 0.45) ||
+                  (remaining <= 3 && ratio(endCmd) > 0.25) ||
+                  (squadCollapsed && ratio(endCmd) > 0.35)
+                : squadCollapsed ||
+                  (endEnemyCount >= 4 && remaining <= Math.max(escapeTurnsNeeded + 2, 7)) ||
+                  (endEnemyCount >= 2 && remaining <= escapeTurnsNeeded + 1);
+              if (exitFeasible && (squadCollapsed || (inFinish && combatTooSlow))) {
+                const runnerPullCancel = inFinish
+                  ? endCmd
+                    ? cmdDistOf(runner) * (ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_600 : 1_250) : 0)
+                    : minEnemyDist(endBs, runner) * (ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 750) : 0)
+                  : 0;
+                progressScore += runnerPullCancel - exitDist * 4_500;
+              } else if (ratio(runner) < 0.65) {
+                // Gentle retreat bias: wounded exit runner retreats toward the exit side instead of opposite map corner!
+                progressScore -= exitDist * 140;
+              }
+            }
+          }
         }
 
         if (
@@ -2888,12 +2926,13 @@ function runSingleRollout(
     score += 26_000;
   }
 
+  const initHasBoss = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;
   // Whole-team survival priority: never trade hero lives for 200 EXP or extra damage!
   score -= allyDeaths * (finalCrunch ? 95_000 : 150_000);
-  // In finish breakthrough (and especially final 4 turns), never let low-HP fear pull fighters 15 tiles away from the boss!
-  score -= woundedAllyPenalty * (finalCrunch ? 0 : inFinish ? 0.25 : 1.0);
-  score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (finalCrunch ? 200 : 800) : 7_500);
-  const initHasBoss = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;
+  // In single-boss finish crunch, relax wounded fear so fighters converge on the boss;
+  // on rout-only stages (!initHasBoss), keep fighters alive and reward EVERY enemy kill!
+  score -= woundedAllyPenalty * (finalCrunch ? (initHasBoss ? 0 : 0.25) : inFinish ? (initHasBoss ? 0.25 : 0.85) : 1.0);
+  score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (initHasBoss ? (finalCrunch ? 200 : 800) : 6_500) : 7_500);
   const initNonBossCount = Math.max(0, snap.initEnemyCount - (initHasBoss ? 1 : 0));
   if (inFinish) {
     // Boss damage is already rewarded heavily in progressScore (+24..+36/HP); keep non-boss damage minimal so
@@ -3697,8 +3736,12 @@ function unitOrderChoices(
   const emptyClaimed = new Set<number>();
   const cells = reachableCells(u, s, terrain, occupied, emptyClaimed);
 
-  // 0) Exit objective choices (always on escape-only stages, AND as emergency fallback in inFinish on dual-victory stages!)
-  if ((stageIntel?.preferredVictory === 'exit' || inFinish) && stageIntel && stageIntel.exits.length > 0) {
+  const combatCrisis =
+    (s.ours.length <= 3 && s.enemies.length >= s.ours.length + 2) ||
+    (s.ours.length <= 2 && s.enemies.length >= 2);
+
+  // 0) Exit objective choices (always on escape-only stages, AND as emergency fallback in inFinish or squad crisis on dual-victory stages!)
+  if ((stageIntel?.preferredVictory === 'exit' || inFinish || combatCrisis) && stageIntel && stageIntel.exits.length > 0) {
     const ex = stageIntel.exits[0];
     const isRunner = ex.officer === u.officer || (ex.officer === 0x400 && u.slot === s.leader);
     const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
@@ -3725,7 +3768,7 @@ function unitOrderChoices(
           target: NONE,
           tx: exitBest.x,
           ty: exitBest.y,
-          text: `${u.name}: ${inFinish && stageIntel.preferredVictory !== 'exit' ? '비상 탈출 이동' : '탈출 지점 신속 이동'} (${exitBest.x},${exitBest.y})`,
+          text: `${u.name}: ${stageIntel.preferredVictory !== 'exit' ? '비상 탈출 이동' : '탈출 지점 신속 이동'} (${exitBest.x},${exitBest.y})`,
         });
         add({
           slot: u.slot,
@@ -3743,7 +3786,7 @@ function unitOrderChoices(
         target: NONE,
         tx: cx,
         ty: cy,
-        text: `${u.name}: ${inFinish && stageIntel.preferredVictory !== 'exit' ? '비상 탈출 직행' : '탈출 지점 직행'} (${cx},${cy})`,
+        text: `${u.name}: ${stageIntel.preferredVictory !== 'exit' ? '비상 탈출 직행' : '탈출 지점 직행'} (${cx},${cy})`,
       });
     } else if (stageIntel.preferredVictory === 'exit' && cells.length) {
       const escortRetreat = cells.reduce((best, c) => {
@@ -3773,7 +3816,7 @@ function unitOrderChoices(
   const imminentReinforce = Boolean(hasImminentTurnAmbush(stageIntel, s.turn, 5));
   const isolateSleeping = !inFinish && (mixedAggro || imminentReinforce);
 
-  const commander = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
+  const commander = victorySlot !== NONE ? (s.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
   const finishFighterCrunch =
     inFinish &&
     !isProtected &&
@@ -4386,6 +4429,14 @@ function unitOrderChoices(
         a.cls === CLASS_SORCERER ||
         (a.items?.some((id) => id !== NONE && healingItemSpec(id) !== null) ?? false),
     );
+    const exitZoneSafe = stageIntel?.exits.length ? stageIntel.exits[0] : null;
+    const isExitRunnerSafe = Boolean(
+      exitZoneSafe && (exitZoneSafe.officer === u.officer || (exitZoneSafe.officer === 0x400 && u.slot === s.leader)),
+    );
+    const curExitCostSafe =
+      isExitRunnerSafe && exitDistMap && exitDistMap[u.y * s.width + u.x] < EXIT_UNREACHABLE
+        ? exitDistMap[u.y * s.width + u.x]
+        : null;
     const safeScored = cells
       .filter((c) => (c.x !== u.x || c.y !== u.y) && !avoidExitTrap(c.x, c.y) && !avoidAmbush(c.x, c.y) && !avoidDeferredDuel(c.x, c.y))
       .map((c) => {
@@ -4408,6 +4459,10 @@ function unitOrderChoices(
           needsRetreat && healers.length
             ? Math.max(0, 16 - Math.min(...healers.map((h) => dist(c, h))) * 4)
             : 0;
+        const exitBias =
+          curExitCostSafe !== null && exitDistMap && exitDistMap[c.idx] < EXIT_UNREACHABLE
+            ? (curExitCostSafe - exitDistMap[c.idx]) * 4.5
+            : 0;
         const incPen = inc >= u.troops ? 95 : (inc / Math.max(1, u.troops)) * 55;
         const score =
           (atk === 0 ? 36 : -atk * 22) +
@@ -4416,7 +4471,8 @@ function unitOrderChoices(
           tAdv * 1.05 +
           clsAff * 0.7 +
           (RECOVERY.has(terrain[c.idx]) && needsRetreat ? 28 : 0) +
-          healerBonus -
+          healerBonus +
+          exitBias -
           sleepPen -
           cornerPen +
           cohesion +
@@ -4658,10 +4714,14 @@ function buildMacroPlans(
     push('전원 유인 대기', baitOrders);
   }
 
+  const combatCrisisMacro =
+    (s.ours.length <= 3 && s.enemies.length >= s.ours.length + 2) ||
+    (s.ours.length <= 2 && s.enemies.length >= 2);
+
   // 5) Leader safe retreat + frontline attack nearest
   if (leader && s.ours.some((u) => u.slot === leader.slot)) {
     const avoidLeaderExit =
-      stageIntel?.preferredVictory === 'combat-team-exp' && stageIntel.exits.length > 0
+      !inFinish && !combatCrisisMacro && stageIntel?.preferredVictory === 'combat-team-exp' && stageIntel.exits.length > 0
         ? (x: number, y: number) => isInExitZone(stageIntel, leader.officer, x, y)
         : () => false;
     const hasEnemyElem = tmap.threats.some((th) => th.elems.length > 0);
@@ -4670,6 +4730,14 @@ function buildMacroPlans(
       const uCells = reachableCells(u, s, terrain, occupied, evadeClaimed);
       const safePool = u.slot === leader.slot ? uCells.filter((c) => !avoidLeaderExit(c.x, c.y)) : uCells;
       const pool = safePool.length ? safePool : uCells;
+      const ex0 = stageIntel?.exits.length ? stageIntel.exits[0] : null;
+      const isExitRunner = Boolean(
+        ex0 && (ex0.officer === u.officer || (ex0.officer === 0x400 && u.slot === s.leader)),
+      );
+      const curExitCost =
+        isExitRunner && exitDistMap && exitDistMap[u.y * s.width + u.x] < EXIT_UNREACHABLE
+          ? exitDistMap[u.y * s.width + u.x]
+          : null;
       const best = pool.reduce((b, c) => {
         const sc = (x: { x: number; y: number; idx: number }) => {
           const ed = minEnemyDist(s, x);
@@ -4677,12 +4745,17 @@ function buildMacroPlans(
           const isEdgeY = x.y === 0 || x.y === s.height - 1;
           const cornerPen = ed <= 6 ? (isEdgeX && isEdgeY ? 30 : isEdgeX || isEdgeY ? 12 : 0) : 0;
           const immuneBonus = hasEnemyElem && resistsTactics(terrain[x.idx]) ? 24 : 0;
+          const exitBias =
+            curExitCost !== null && exitDistMap && exitDistMap[x.idx] < EXIT_UNREACHABLE
+              ? (curExitCost - exitDistMap[x.idx]) * 4.5
+              : 0;
           return (
             (tmap.attackersAt(x.x, x.y) === 0 ? 40 : -tmap.attackersAt(x.x, x.y) * 20) -
             tmap.elemHazardAt(x.x, x.y, x.idx, u.intel) * 2.2 +
             immuneBonus +
             Math.max(0, tmap.defAt(x.idx)) +
             (RECOVERY.has(terrain[x.idx]) ? 25 : 0) +
+            exitBias +
             Math.min(ed, 6) * 4 -
             cornerPen
           );
@@ -4728,7 +4801,7 @@ function buildMacroPlans(
       }
       if (!inFinish && ratio(u) < 0.48) return baseOrders.find((o) => o.slot === u.slot)!;
       if (inFinish) {
-        const finCmd = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
+        const finCmd = victorySlot !== NONE ? (s.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
         if (finCmd && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY) {
           return guardDeferredActor(u, {
             slot: u.slot,
@@ -4749,7 +4822,7 @@ function buildMacroPlans(
   const farmResMacro = computeFarmResources(s, terrain);
   const hasAreaAmbushMacro = Boolean(stageIntel?.ambushes?.some((a) => a.kind === 'area'));
   const hasUncollectedTreasure = !inFinish && Boolean(stageIntel?.treasures?.length);
-  const cmd = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
+  const cmd = victorySlot !== NONE ? (s.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
   const hasFutureTurnAmbushMacro = Boolean(
     stageIntel?.ambushes?.some((a) => a.kind === 'turn' && (a.turn === 0 || a.turn > s.turn + 1)),
   );
@@ -5529,8 +5602,8 @@ function buildMacroPlans(
     }
   }
 
-  // 12) Escape-only stage escort plan OR emergency escape fallback during inFinish on dual-victory stages
-  if ((stageIntel?.preferredVictory === 'exit' || inFinish) && stageIntel && stageIntel.exits.length > 0) {
+  // 12) Escape-only stage escort plan OR emergency escape fallback during inFinish / squad crisis on dual-victory stages
+  if ((stageIntel?.preferredVictory === 'exit' || inFinish || combatCrisisMacro) && stageIntel && stageIntel.exits.length > 0) {
     const ex = stageIntel.exits[0];
     const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
     const cy = exitTarget ? exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
@@ -5553,8 +5626,9 @@ function buildMacroPlans(
         return sc(c) > sc(best) ? c : best;
       });
       const exitOnly = stageIntel.preferredVictory === 'exit';
+      const screenExitPath = exitOnly || !cmd;
       const runnerExitDist = exitCostAt(runner.x, runner.y, runner.y * s.width + runner.x);
-      const aheadBlocker = exitOnly
+      const aheadBlocker = screenExitPath
         ? s.enemies.find((e) => exitCostAt(e.x, e.y, e.y * s.width + e.x) < runnerExitDist && dist(e, runner) <= 6)
         : null;
       const claimedEscort = new Set<number>([bestCell.idx]);
@@ -5571,9 +5645,9 @@ function buildMacroPlans(
           };
         }
         if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
-        if (exitOnly) {
-          // On escape-only stages, escorts retreat WITH the runner toward the exit (clearing only blockers ahead!)
-          // instead of diving backward into overwhelming pursuers and dying!
+        if (screenExitPath) {
+          // On escape-only or rout-only emergency-exit stages, escorts clear blockers ahead of the runner
+          // and withdraw/screen WITH the runner toward the exit instead of diving into pursuers!
           if (aheadBlocker && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY && ratio(u) >= 0.55) {
             return {
               slot: u.slot,
