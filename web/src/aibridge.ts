@@ -356,7 +356,9 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       return resp?.result ?? null;
     }
 
-    // Multi-core Portfolio Parallel Search: run K diversified workers simultaneously, then 17-seed shootout!
+    // Multi-core Portfolio Parallel Search: run K diversified workers simultaneously (skipping redundant per-worker
+    // 17-seed shootouts so every core devotes 100% of searchBudget to deeper LNS/pair search), then run ONE unified
+    // parallel 17-seed shootout across every core's best candidates!
     const searchBudget = Math.max(1200, Math.floor(safeBudget * 0.84));
     const responses = await Promise.all(
       pool.map((w, idx) =>
@@ -373,6 +375,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
             itemTable: items,
             stageIntel,
             portfolioVariant: idx,
+            skipFinalShootout: true,
           },
           searchBudget + 3500,
         ),
@@ -384,14 +387,21 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const totalEvaluated = valid.reduce((acc, r) => acc + r.evaluated, 0);
     const maxDepthReached = Math.max(...valid.map((r) => r.depthReached));
 
-    // Deduplicate top candidates across all portfolio workers
+    // Deduplicate top candidates in rank-first order (every worker's #1 best first, sorted by score, then #2, then #3)
+    // so later cores (Workers 3..5) never get silently truncated before the 17-seed shootout!
+    const sortedWorkers = valid.slice().sort((a, b) => b.best.score - a.best.score);
+    const workerLists = sortedWorkers.map((r) =>
+      r.topCandidates?.length
+        ? r.topCandidates
+        : [{ label: 'worker', orders: r.orders, actions: r.actions, itemActions: r.itemActions, preMoves: r.preMoves }],
+    );
+    const maxRank = Math.max(...workerLists.map((l) => l.length));
     const uniqCandidates: CandidatePlan[] = [];
     const seen = new Set<string>();
-    for (const r of valid) {
-      const list = r.topCandidates?.length
-        ? r.topCandidates
-        : [{ label: 'worker', orders: r.orders, actions: r.actions, itemActions: r.itemActions, preMoves: r.preMoves }];
-      for (const c of list) {
+    for (let rank = 0; rank < maxRank; rank++) {
+      for (const list of workerLists) {
+        const c = list[rank];
+        if (!c) continue;
         const k = candidateKey(c);
         if (!seen.has(k)) {
           seen.add(k);
@@ -401,7 +411,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     }
 
     // Pick initial best across workers; if >= 2 unique candidates and time remains, run parallel 17-seed shootout!
-    let winner = valid.reduce((a, b) => (b.best.score > a.best.score ? b : a));
+    const winner = sortedWorkers[0];
     let bestOrders = winner.orders;
     let bestActions = winner.actions;
     let bestItems = winner.itemActions;
@@ -413,7 +423,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const remMs = safeBudget - elapsedSoFar;
     const livePool = ensureWorkerPool(pool.length);
     if (uniqCandidates.length >= 2 && remMs >= 250 && livePool.length >= 1) {
-      const topShoot = uniqCandidates.slice(0, Math.min(8, uniqCandidates.length));
+      const topShoot = uniqCandidates.slice(0, Math.min(12, uniqCandidates.length));
       const chunks: CandidatePlan[][] = Array.from({ length: Math.min(livePool.length, topShoot.length) }, () => []);
       topShoot.forEach((c, i) => chunks[i % chunks.length].push(c));
       const evalResps = await Promise.all(
@@ -647,6 +657,11 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       if (adapted.notes.length) save(STRATEGY_KEY, JSON.stringify(strategy));
       const mapTerrain = terrain(s.map);
       const stageIntel = getStageIntel(s);
+      const vipSlot =
+        stageIntel?.defeatOfficer !== null && stageIntel?.defeatOfficer !== undefined
+          ? ([...s.bySlot.values()].find((u) => u.slot < 15 && u.slot !== s.leader && u.officer === stageIntel.defeatOfficer)?.slot ??
+            0xff)
+          : 0xff;
       let orders: Order[];
       let actions: TacticAction[];
       let itemActions: ItemAction[];
@@ -665,14 +680,14 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
           if (statusEl) statusEl.textContent = planned.reason;
         } else {
           orders = decide(s, mapTerrain, strategy);
-          actions = decideActions(s, strategy, orders);
-          itemActions = decideItemActions(s, orders, actions);
+          actions = decideActions(s, strategy, orders, vipSlot);
+          itemActions = decideItemActions(s, orders, actions, vipSlot);
           if (statusEl) statusEl.textContent = '수읽기 시간 초과 → 즉시 휴리스틱 전략 적용';
         }
       } else {
         orders = decide(s, mapTerrain, strategy);
-        actions = decideActions(s, strategy, orders);
-        itemActions = decideItemActions(s, orders, actions);
+        actions = decideActions(s, strategy, orders, vipSlot);
+        itemActions = decideItemActions(s, orders, actions, vipSlot);
       }
       await ci.fsWriteFile(ORDER_FILE, orderFile(s, orders, actions, itemActions, preMoves));
       lastSeq = s.seq;

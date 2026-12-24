@@ -22,6 +22,7 @@ export interface PlannerWorkerPlanRequest {
   itemTable?: { value: number; type: number; name?: string }[] | null;
   stageIntel?: StageIntel | null;
   portfolioVariant?: number;
+  skipFinalShootout?: boolean;
 }
 
 export interface PlannerWorkerEvalRequest {
@@ -70,6 +71,7 @@ self.onmessage = (ev: MessageEvent<PlannerWorkerRequest>) => {
       items,
       stageIntel: req.stageIntel,
       portfolioVariant: req.portfolioVariant,
+      skipFinalShootout: req.skipFinalShootout,
     });
     const msg: PlannerWorkerResponse = { id: req.id, result };
     self.postMessage(msg);

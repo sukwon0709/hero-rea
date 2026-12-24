@@ -2271,7 +2271,11 @@ function encodeTacticActions(
         if (t <= 17) {
           if (tacticSucceeds(rng, oc, ot, 2)) flagSet = UnitFlag.Confused;
         } else {
-          if (tacticSucceeds(rng, oc, ot, 4)) mSub = Math.min(100, moraleDrop(oc, ot, TACTIC_POWER[t], tu.morale));
+          // Never drop a DOS unit's morale to 0 directly inside aiblob.asm (which does not invoke MAIN.EXE's
+          // native unitLeaves/sprite-erase routine); clamp to >= 1 so the enemy is crippled and routes cleanly in combat!
+          if (tacticSucceeds(rng, oc, ot, 4)) {
+            mSub = Math.min(Math.max(0, tu.morale - 1), moraleDrop(oc, ot, TACTIC_POWER[t], tu.morale));
+          }
         }
         records.push({
           casterSlot: first ? act.slot : 0xfe,
