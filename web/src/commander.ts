@@ -1728,14 +1728,17 @@ export function decideActions(
   }
 
   for (const pUnit of protectedUnits) {
-    const needHp = ratio(pUnit) < 0.65;
+    const pThreatened = s.enemies.some((e) => dist(e, pUnit) <= 4);
+    const needHp = ratio(pUnit) < (pThreatened ? 0.85 : 0.7);
     const isConfused = (pUnit.flags & UnitFlag.Confused) !== 0;
     if (!needHp && !isConfused) continue;
     const isLeader = pUnit.slot === s.leader;
     const tag = isLeader ? '유비' : 'VIP';
     for (const u of s.ours) {
       if (actions.length >= MAX_ACTIONS) break;
-      if (usedCasters.has(u.slot) || !needsExp(u) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
+      if (usedCasters.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
+      // Never let a non-urgent move order block an in-range healer from saving a wounded/confused 유비 or VIP!
+      if (movingOnly.has(u.slot) && u.slot === pUnit.slot) continue;
       const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
       const isCaster = isSupport || u.cls === 15;
       const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
@@ -1782,7 +1785,7 @@ export function decideActions(
         }
         if (usedCasters.has(u.slot)) continue;
       }
-      if (isCaster && ratio(pUnit) < 0.65) {
+      if (isCaster && ratio(pUnit) < 0.65 && !movingOnly.has(u.slot)) {
         const threats = s.enemies.filter((e) => dist(e, pUnit) <= 2 && (e.flags & UnitFlag.Confused) === 0);
         if (threats.length) {
           const confusions = avail.filter((t) => t >= 15 && t <= 17).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
@@ -1805,7 +1808,7 @@ export function decideActions(
     const curedSlots = new Set<number>();
     for (const u of s.ours) {
       if (actions.length >= MAX_ACTIONS) break;
-      if (usedCasters.has(u.slot) || !needsExp(u) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
+      if (usedCasters.has(u.slot) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
       const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
       const isCaster = isSupport || u.cls === 15;
       if (!isCaster) continue;
@@ -1837,7 +1840,7 @@ export function decideActions(
     const healedSlots = new Set<number>();
     for (const u of s.ours) {
       if (actions.length >= MAX_ACTIONS) break;
-      if (usedCasters.has(u.slot) || !needsExp(u) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
+      if (usedCasters.has(u.slot) || movingOnly.has(u.slot) || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) continue;
       const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
       const isCaster = isSupport || u.cls === CLASS_SORCERER;
       if (!isCaster) continue;
@@ -1871,6 +1874,7 @@ export function decideActions(
     if (!avail.length) continue;
 
     const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+
     const singleHeals = avail.filter((t) => t >= 21 && t <= 29).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
     const hpHealsOnly = singleHeals.filter((t) => t >= 24);
     const areaHeals = avail.filter((t) => t >= 30 && t <= 35).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
@@ -1906,7 +1910,10 @@ export function decideActions(
     const tryDebuff = (): TacticAction | null => {
       for (const t of debuffs) {
         const foes = unitsInShape(u, TACTIC_POWER[t] | 0x80, false);
-        const foe = !inEarlyCombat && t >= 18 ? foes.find((e) => e.morale > 45) : foes[0];
+        const foe =
+          !inEarlyCombat && t >= 18
+            ? foes.find((e) => (e.flags & UnitFlag.Confused) === 0 || e.morale > 25)
+            : foes[0];
         if (foe) return { slot: u.slot, tactic: t, target: foe.slot, exp: 8, text: `${u.name}: 방해 책략 #${t} → ${foe.name} (+8 EXP)` };
       }
       return null;
@@ -1919,9 +1926,9 @@ export function decideActions(
           ? [tryDebuff, trySupport, tryArea]
           : params.tacticOrder === 'balanced'
             ? isSupport
-              ? [trySupport, tryDebuff, tryArea]
+              ? [trySupport, tryArea, tryDebuff]
               : s.turn % 2 === 0
-                ? [tryArea, trySupport, tryDebuff]
+                ? [tryArea, tryDebuff, trySupport]
                 : [tryDebuff, tryArea, trySupport]
             : isSupport
               ? [trySupport, tryArea, tryDebuff]

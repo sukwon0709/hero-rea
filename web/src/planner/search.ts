@@ -2,6 +2,7 @@
 
 import {
   buildTacticalMap,
+  classReach,
   decide,
   decideActions,
   decideItemActions,
@@ -12,6 +13,7 @@ import {
   MODE_HOLD,
   MODE_MOVE,
   MODE_MOVE_ONLY,
+  reachableCells,
   resolveStrategy,
   type BattleState,
   type BattleUnit,
@@ -21,13 +23,14 @@ import {
   type TacticAction,
 } from '../commander';
 import { Rng } from '../engine/battle/rules';
-import { CLASS_BAND, CLASS_SUPPLY, NONE } from '../engine/battle/types';
+import { CLASS_BAND, CLASS_SORCERER, CLASS_SUPPLY, NONE, UnitFlag } from '../engine/battle/types';
 import { isEventDeferred } from '../stageintel';
 import { sequentialBeamSearch } from './beam';
 import { unitItemChoices, unitOrderChoices, unitTacticChoices } from './candidates';
 import { buildMacroPlans } from './macros';
 import { evaluateCandidate } from './rollout';
 import {
+  augmentPlannerActions,
   BATTLE_PHASE_LABEL,
   buildSnapshot,
   classifyBattlePhase,
@@ -35,10 +38,13 @@ import {
   compareRollout,
   compareRolloutTiers,
   computeDynamicFinishTurns,
+  computeExitDistMap,
   DEFAULT_DEEP_SEEDS,
   DEFAULT_FAST_SEEDS,
   DEFAULT_ULTRA_SEEDS,
   DEFAULT_VERIFY_SEEDS,
+  dist,
+  findPriorityWoundedAlly,
   isBetterRollout,
   makeRolloutSummary,
   needsExp,
@@ -46,6 +52,7 @@ import {
   planKey,
   ratio,
   safeOrders,
+  squadRearCentroid,
   type BattlePhase,
   type CandidatePlan,
   type PlannerOptions,
@@ -86,9 +93,47 @@ export function planTurn(
   const baseItemActions = decideItemActions(s, baseOrders, baseActions);
 
   if (!s.ours.length || !s.enemies.length) {
+    let orders = baseOrders;
+    if (s.ours.length && !s.enemies.length && opts.stageIntel) {
+      const sw = opts.stageIntel.mapSwitches?.[0];
+      const ex = opts.stageIntel.exits?.[0];
+      const amb = opts.stageIntel.ambushes?.find((a) => a.kind === 'area');
+      const goal = sw
+        ? { officer: sw.officer, x1: sw.x1, y1: sw.y1, x2: sw.x2, y2: sw.y2, label: '적교·성문 개방 이동' }
+        : ex
+          ? { officer: ex.officer, x1: ex.x1, y1: ex.y1, x2: ex.x2, y2: ex.y2, label: '탈출 지점 이동' }
+          : amb
+            ? { officer: amb.officer, x1: amb.x1, y1: amb.y1, x2: amb.x2, y2: amb.y2, label: '후속 전장 진입' }
+            : null;
+      if (goal) {
+        const terr0 = terrain && terrain.length >= s.width * s.height ? terrain : new Uint8Array(s.width * s.height);
+        const occ0 = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
+        const claimed0 = new Set<number>();
+        const gx = Math.floor((goal.x1 + goal.x2) / 2);
+        const gy = Math.floor((goal.y1 + goal.y2) / 2);
+        orders = s.ours.map((u) => {
+          if (goal.officer !== 0x400 && goal.officer !== u.officer) {
+            return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 대기` };
+          }
+          const dMap = computeExitDistMap(s.width, s.height, terr0, u.cls, [goal]);
+          const cells = reachableCells(u, s, terr0, occ0, claimed0);
+          const pick = cells.reduce((best, c) => {
+            const cCost = dMap[c.idx];
+            const bCost = dMap[best.idx];
+            if (cCost !== bCost) return cCost < bCost ? c : best;
+            return dist(c, { x: gx, y: gy }) < dist(best, { x: gx, y: gy }) ? c : best;
+          });
+          claimed0.add(pick.idx);
+          const stalled = pick.x === u.x && pick.y === u.y && dMap[pick.idx] > 0;
+          const tx = stalled ? gx : pick.x;
+          const ty = stalled ? gy : pick.y;
+          return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx, ty, text: `${u.name}: ${goal.label} (${tx},${ty})` };
+        });
+      }
+    }
     const empty = makeRolloutSummary();
     return {
-      orders: baseOrders,
+      orders,
       actions: baseActions,
       itemActions: baseItemActions,
       preMoves: [],
@@ -97,7 +142,7 @@ export function planTurn(
       elapsedMs: 0,
       best: empty,
       baseline: empty,
-      reason: '전투 종료 또는 대상 없음',
+      reason: '전투 종료 또는 후속 구역 진입',
       phase: 'FINISH',
     };
   }
@@ -106,15 +151,15 @@ export function planTurn(
   const tmap = buildTacticalMap(s, snap.terrain, { exactReach: true, items: snap.items });
   const occupied = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
   const fp = { ...DEFAULT_FARMING_PARAMS, ...(st.farmingParams ?? {}) };
-  const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+  const remaining = snap.turnLimit > 0 ? snap.turnLimit - (s.turn + 1) : Infinity;
   const hasFarmResPlan =
     (snap.initHasBand && snap.initFarmableBandPotential > 0) ||
-    (snap.initPlayerCount >= 2 && snap.initFarmableMp >= 12) ||
+    (snap.initPlayerCount >= 2 && snap.initFarmableMp >= 4) ||
     snap.initChipFarmReady;
   const dynFinish = computeDynamicFinishTurns(
     snap.initCmdDist,
     snap.initMinCmdDist,
-    s.turnLimit,
+    snap.turnLimit,
     fp.finishTurns,
     snap.bossOnRecovery,
     snap.hasAreaAmbush,
@@ -125,14 +170,19 @@ export function planTurn(
     snap.bossDuelDist,
   );
   const inFinish = !st.farming || remaining <= dynFinish || !s.ours.some(needsExp);
+  const bossNotSpawnedYet = Boolean(
+    opts.stageIntel && opts.stageIntel.victoryOfficer !== null && !opts.stageIntel.routVictoryOnly && snap.victorySlot === NONE,
+  );
   const safeFarmWindow =
     Boolean(st.farming) &&
     !inFinish &&
+    !bossNotSpawnedYet &&
     hasFarmResPlan &&
-    !snap.hasAreaAmbush &&
+    !snap.hasFutureTurnAmbush &&
     !snap.imminentReinforcement &&
+    !(snap.stageIntel?.mapSwitches?.length) &&
     snap.initEnemyCount <= fp.spareEnemies &&
-    snap.staticDefenders;
+    (snap.staticDefenders || snap.initPlayerCount >= 3);
   const phase: BattlePhase = classifyBattlePhase(snap, st, inFinish, safeFarmWindow);
 
   const cacheByKey = new Map<number, Map<string, RolloutSummary>>();
@@ -884,6 +934,79 @@ export function planTurn(
       bestPlan = lnsRes.plan;
       bestEval = lnsRes.eval;
       pushFinalist(lnsRes.plan, lnsRes.eval);
+    }
+  }
+
+  // Stage G: Post-Search Safe Tactic-Leveling Overlay (1-2 evals max):
+  // Layers guaranteed +8/+12 EXP standing casts (#30/#33/#21..#29/#15..#20) for non-attacking supports, casters,
+  // and safe backliners directly onto the ALREADY-VERIFIED winning combat plan, accepting ONLY when strictly better
+  // across all 5 lexicographic tiers (zero leader death, zero timeout, zero extra ally deaths, strictly higher score).
+  if (
+    st.farming &&
+    !inFinish &&
+    bestEval.leaderDeathRate === 0 &&
+    bestEval.timeoutRate === 0 &&
+    !snap.stageIntel?.mapSwitches?.length &&
+    snap.stageIntel?.preferredVictory !== 'exit'
+  ) {
+    const overlaySeeds = depthReached >= 4 ? ultraSeeds : depthReached >= 2 ? deepSeeds : fastSeeds;
+    const overlayCentroid = squadRearCentroid(s);
+    const tryOverlay = (supportsAndCastersOnly: boolean): boolean => {
+      const existingActSlots = new Set(bestPlan.actions.map((a) => a.slot));
+      const existingItemSlots = new Set(bestPlan.itemActions.map((ia) => ia.slot));
+      const tryOrders = bestPlan.orders.map((o) => {
+        if (existingActSlots.has(o.slot) || existingItemSlots.has(o.slot)) return o;
+        const u = s.bySlot.get(o.slot);
+        if (!u || !needsExp(u) || u.mp < 4 || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) return o;
+        const isSup = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+        const isCas = u.cls === CLASS_SORCERER;
+        if (supportsAndCastersOnly && !isSup && !isCas) return o;
+        if (isSup) {
+          const hurtPrio = findPriorityWoundedAlly(s, snap.vipSlot, u.slot);
+          if (hurtPrio && dist(u, hurtPrio) > 4) return o;
+          if (overlayCentroid && dist(u, overlayCentroid) > 5) return o;
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 지원 책략 육성` };
+        }
+        const reach = classReach(u.cls);
+        const foeInReach = reach > 0 && s.enemies.some((e) => dist(u, e) <= reach);
+        if (foeInReach || ratio(u) < 0.7) return o;
+        if (isCas || u.slot === s.leader || o.mode === MODE_HOLD || s.enemies.length <= 2) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 책략 육성` };
+        }
+        return o;
+      });
+      const aug = augmentPlannerActions(s, st, tryOrders, snap.vipSlot, false);
+      const mergedActs = bestPlan.actions.slice();
+      const mergedSlots = new Set(mergedActs.map((a) => a.slot));
+      let added = 0;
+      for (const a of aug) {
+        if (mergedSlots.has(a.slot) || existingItemSlots.has(a.slot)) continue;
+        mergedActs.push(a);
+        mergedSlots.add(a.slot);
+        added++;
+      }
+      if (added === 0) return false;
+      const finalOrders = tryOrders.map((o, idx) =>
+        mergedSlots.has(o.slot) && !existingActSlots.has(o.slot) ? o : bestPlan.orders[idx],
+      );
+      const overlayPlan: CandidatePlan = {
+        label: `${bestPlan.label}+책략육성`,
+        orders: finalOrders,
+        actions: mergedActs,
+        itemActions: bestPlan.itemActions,
+        preMoves: bestPlan.preMoves,
+      };
+      const overlayEval = evalMemo(overlayPlan, depthReached, overlaySeeds);
+      if (isBetterRollout(overlayEval, bestEval)) {
+        bestPlan = overlayPlan;
+        bestEval = overlayEval;
+        pushFinalist(overlayPlan, overlayEval);
+        return true;
+      }
+      return false;
+    };
+    if (!tryOverlay(false)) {
+      tryOverlay(true);
     }
   }
 

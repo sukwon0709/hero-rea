@@ -1,0 +1,733 @@
+// Real-game full-campaign Lv.99 simulator & Classic DOS AI benchmark.
+// Drives the actual headless 삼국지 영걸전 engine (`Playthrough` + `BattleScene`) using the
+// real game files from `HERO_GAME_DIR` (never committed) and executes EVERY player turn through
+// our exact Classic DOS AI pipeline (`analyzeStageIntel` + `planTurn` + direct items/tactics
+// with Classic DOS morale>=1 clamp + unit orders).
+//
+// Usage:
+//   HERO_GAME_DIR=/path/to/GAME node scripts/sim-real-campaign.mjs [options]
+//     --max-evals=55      Deterministic planner evaluations per turn (default 55)
+//     --depth=3           Lookahead depth in full turns (1..4, default 3)
+//     --seed=12345        Campaign RNG seed (default 12345)
+//     --max-battles=48    Stop after N battles (default 60 = full campaign)
+//     --route=default|lv99 Story branch policy (default lv99)
+//     --prep=none|smart   Formation & promotion/item prep (default none)
+//     --continue-on-fail  Record AI failures and force-advance to profile all remaining battles
+//     --verbose           Log turn-by-turn diagnostics on failures
+
+import { build } from 'esbuild';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const GAME_DIR = process.env.HERO_GAME_DIR ?? '';
+if (!GAME_DIR || !existsSync(join(GAME_DIR, 'MAIN.EXE'))) {
+  console.error('Set HERO_GAME_DIR to the folder containing MAIN.EXE, BAKDATA.R3, HEXZMAP.R3, SNR*D.R3.');
+  process.exit(1);
+}
+
+const args = Object.fromEntries(
+  process.argv.slice(2).map((a) => {
+    const m = a.match(/^--([^=]+)(?:=(.*))?$/);
+    return m ? [m[1], m[2] ?? '1'] : [a, '1'];
+  }),
+);
+
+const maxEvals = Number(args['max-evals'] ?? 55);
+const maxDepth = Number(args.depth ?? 3);
+const seed = Number(args.seed ?? 12345);
+const maxBattles = Number(args['max-battles'] ?? 60);
+const routeMode = args.route ?? 'lv99';
+const prepMode = args.prep ?? 'none';
+const continueOnFail = args['continue-on-fail'] !== undefined;
+const verbose = args.verbose !== undefined;
+
+const dir = mkdtempSync(join(tmpdir(), 'hero-real-campaign-'));
+const outfile = join(dir, 'bundle.mjs');
+
+try {
+  await build({
+    stdin: {
+      contents: `
+        export { Playthrough } from './src/native/dev/playthrough.ts';
+        export { EVOLVED_STRATEGY } from './src/commander.ts';
+        export { planTurn, BATTLE_PHASE_LABEL } from './src/planner.ts';
+        export { analyzeStageIntel } from './src/stageintel.ts';
+        export { castTactic, useHealingItem, useTacticBookItem } from './src/engine/battle/combat.ts';
+        export { maxHp, maxMp, tryCure } from './src/engine/battle/rules.ts';
+        export { AiMode, CLASS_BAND, CLASS_SUPPLY, NONE, PLAYER_SLOTS, Status, UNIT_SLOTS, UnitFlag } from './src/engine/battle/types.ts';
+        export { rosterOfficers } from './src/engine/state.ts';
+        export { factionOf } from './src/native/battle/model.ts';
+        export { tacticBookSpec } from './src/level99.ts';
+      `,
+      resolveDir: process.cwd(),
+      loader: 'ts',
+    },
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile,
+    logLevel: 'silent',
+  });
+
+  const m = await import(pathToFileURL(outfile).href);
+  const files = new Map();
+  for (const name of readdirSync(GAME_DIR)) {
+    const p = join(GAME_DIR, name);
+    try {
+      files.set(name.toUpperCase(), new Uint8Array(readFileSync(p)));
+    } catch {
+      // skip subdirectories
+    }
+  }
+
+  // Silence IndexedDB save warnings in Node headless mode
+  const origWarn = console.warn;
+  console.warn = (...a) => {
+    if (typeof a[0] === 'string' && a[0].includes('IndexedDB')) return;
+    origWarn(...a);
+  };
+
+  /** Builds the exact BattleState equivalent to Classic DOS AISTATE.BIN from a live native BattleScene. */
+  function sceneToBattleState(sc, game, seq) {
+    const b = sc.b;
+    const ours = [];
+    const enemies = [];
+    const bySlot = new Map();
+    let leader = m.NONE;
+    for (let slot = 0; slot < m.UNIT_SLOTS; slot++) {
+      const u = sc.units[slot];
+      if (u.status !== m.Status.Field || u.officer === 0xffff) continue;
+      const o = b.officerOf(u);
+      const so = b.stateOfficer(u);
+      const bu = {
+        slot,
+        officer: u.officer,
+        name: so?.name ?? `#${u.officer}`,
+        x: u.x,
+        y: u.y,
+        target: u.target,
+        tx: u.tx,
+        ty: u.ty,
+        mode: u.mode,
+        morale: u.morale,
+        troops: o.hp,
+        maxTroops: m.maxHp(o),
+        cls: o.cls,
+        level: o.level,
+        exp: o.exp,
+        lead: o.lead,
+        force: o.force,
+        intel: o.intel,
+        mp: u.mp,
+        flags: u.flags,
+        items: Array.from(o.items),
+      };
+      bySlot.set(slot, bu);
+      if (slot < m.PLAYER_SLOTS) {
+        // Exact Classic DOS MASK parity: only player-faction units (faction 0), NEVER green NPC allies!
+        if (so && m.factionOf(so) === 0) {
+          ours.push(bu);
+          if (u.officer === 0 || (leader === m.NONE && game.script.defeat.enabled && u.officer === game.script.defeat.officer)) {
+            leader = slot;
+          }
+        }
+      } else {
+        enemies.push(bu);
+      }
+    }
+    const scState = game.script;
+    const itemTable = game.state.items.map((it) => ({
+      value: it?.power ?? 0,
+      type: it?.type ?? 0,
+      name: it?.name ?? '',
+    }));
+    return {
+      seq,
+      map: b.info.map,
+      turn: b.info.turn,
+      turnLimit: b.info.turnLimit,
+      width: b.width,
+      height: b.height,
+      ours,
+      enemies,
+      bySlot,
+      playerRecords: new Uint8Array(m.PLAYER_SLOTS * 14),
+      leader,
+      learnTable: b.learn,
+      weather: b.info.weather,
+      closeup: b.closeupOn,
+      itemTable,
+      scriptContext: {
+        chapter: scState.chapter,
+        stage: scState.stage,
+        block: scState.block,
+        group: scState.group,
+        flags: new Uint8Array(scState.flags),
+        victoryEnabled: scState.victory.enabled,
+        victoryOfficer: scState.victory.officer,
+        defeatEnabled: scState.defeat.enabled,
+        defeatOfficer: scState.defeat.officer,
+      },
+    };
+  }
+
+  /** Total cumulative EXP across all officers currently in the player's roster. */
+  function snapshotRosterExp(state) {
+    const map = new Map();
+    for (const o of m.rosterOfficers(state)) {
+      map.set(o.index, o.dyn.level * 100 + o.dyn.exp);
+    }
+    return map;
+  }
+
+  /** Smart Lv.99 story branch selection matching CAMPAIGN_2099_BRANCHES (zero battle hardcoding). */
+  function pickLv99Choice(labels, unsafe, key, count) {
+    const ok = (i) => i >= 0 && i < labels.length && !unsafe.has(i);
+    const find = (pat) => labels.findIndex((l, i) => ok(i) && pat.test(l));
+    // Known high-EXP / extra-battle story branches
+    const prefs = [
+      /신도성을 지난다/, // 신도 (초반 EXP)
+      /거록을 통과한다/, // 거록 (관순 합류)
+      /여남에서 조조와 싸운다/, // 여남 (고취구 군악대 + 조운↔허저 일기토 + 전원 +50)
+      /박망파/, // 박망파 40턴
+      /강하로 간다/, // 박망파 루트 진입 체크
+      /계양을 공격한다|영릉을 공격한다/, // 계양/영릉 (+50 보너스 & 일기토 양립)
+      /마초에게 맡기지 않는다/, // 성도 전투 출진 (+4500 EXP)
+      /신야로 가게한다/, // 신야2 (10턴 제한 없는 풀파밍)
+      /별동대를 파견한다/, // 진창 -> 장안
+      /실은 이것은 조조의 책모입니다/, // 서주/하비 안전 선택
+      /아니오\. 그건 관우가 아닙니다/, // 원소 오해 회피
+    ];
+    for (const pat of prefs) {
+      const idx = find(pat);
+      if (idx >= 0) return idx;
+    }
+    // 소패 hub: visit 태산 -> 하구 -> 팽성 -> 소패성으로 돌아간다
+    if (labels.some((l) => l.includes('태산으로 간다'))) {
+      const order = [1, 2, 3, 0];
+      const idx = order[count % order.length];
+      if (ok(idx)) return idx;
+    }
+    return -1;
+  }
+
+  // Known bad story choices learned by playToEnd (from audit) so we don't waste a restart
+  const avoidChoices = new Set([
+    '1/4/8/4/준다|주지 않는다#0=0',
+    '2/0/2/7/예. 그건 관우입니다.|아니오. 그건 관우가 아닙니다.#0=0',
+    '2/0/4/7/위험하다, 얼른 도망가자|실은 이것은 조조의 책모입니다|아니오, 관우가 아닙니다#0=0',
+    '2/0/4/7/위험하다, 얼른 도망가자|실은 이것은 조조의 책모입니다|아니오, 관우가 아닙니다#0=2',
+  ]);
+
+  const battleReports = [];
+  const tStart = Date.now();
+
+  const p = new m.Playthrough(files, {
+    start: 'new',
+    seed,
+    botAttempts: 1,
+    forceAll: false,
+    saveSlot: 4,
+    hangFrames: 800_000,
+    avoidChoices,
+    stopWhen: (pt) => pt.battles.length > maxBattles,
+    log: verbose ? (l) => console.log('[pt]', l) : undefined,
+  });
+
+  // Optional Lv.99 story-branch override
+  if (routeMode === 'lv99') {
+    const g = p.game;
+    const host = g.vm.host;
+    const origChoose = host.choose.bind(host);
+    const seenCounts = new Map();
+    host.choose = async (opts) => {
+      const labels = opts.map((x) => x.text.trim());
+      const key = `${g.script.chapter}/${g.script.stage}/${g.script.block}/${g.script.group}/${labels.join('|')}`;
+      const c = seenCounts.get(key) ?? 0;
+      seenCounts.set(key, c + 1);
+      const want = pickLv99Choice(labels, new Set(), key, c);
+      if (want >= 0) {
+        // Temporarily hook pickButton for this single choose call
+        const origPick = g.ui.pickButton.bind(g.ui);
+        g.ui.pickButton = async (buttons, cancel) => {
+          g.ui.pickButton = origPick;
+          return want;
+        };
+      }
+      return origChoose(opts);
+    };
+  }
+
+  /** Legal human-player pre-battle prep using ONLY real game gold & owned items (promotions, 고취구 band, beans). */
+  function runSmartPrep(state) {
+    const roster = m.rosterOfficers(state);
+    // 1) Legal class promotions at Lv.15 (tier 1->2) and Lv.30 (tier 2->3) paying exact BAKDATA shop prices
+    const promoTable = {
+      0: { minLv: 15, next: 1, cost: 30 },  // 보병 -> 장창 (장창 30g)
+      1: { minLv: 30, next: 2, cost: 60 },  // 장창 -> 근위 (보병차 60g)
+      3: { minLv: 15, next: 4, cost: 35 },  // 궁병 -> 연노 (연노 35g)
+      4: { minLv: 30, next: 5, cost: 70 },  // 연노 -> 발석 (투석기 70g)
+      6: { minLv: 15, next: 7, cost: 40 },  // 기병 -> 중기병 (마개 40g)
+      7: { minLv: 30, next: 8, cost: 80 },  // 중기병 -> 친위대 (근위개 80g)
+      9: { minLv: 15, next: 10, cost: 20 }, // 산적 -> 흉적 (무술교본 20g)
+      10: { minLv: 30, next: 11, cost: 40 }, // 흉적 -> 의적 (의협교본 40g)
+    };
+    for (const o of roster) {
+      const pr = promoTable[o.dyn.cls];
+      if (pr && o.dyn.level >= pr.minLv && state.progress.money >= pr.cost) {
+        state.progress.money -= pr.cost;
+        o.dyn.cls = pr.next;
+      }
+    }
+    // 2) If any roster officer holds 고취구 (0x02) and we have < 2 군악대, legally convert a low-attack officer into a 2nd 군악대!
+    const bandCount = roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length;
+    if (bandCount < 2) {
+      let holder = null;
+      let itemPos = -1;
+      for (const o of roster) {
+        const idx = o.dyn.items.indexOf(0x02);
+        if (idx >= 0) {
+          holder = o;
+          itemPos = idx;
+          break;
+        }
+      }
+      if (holder) {
+        const candidate = roster
+          .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 75 && o.dyn.level < 90)
+          .sort((a, b) => a.strength - b.strength)[0];
+        if (candidate) {
+          holder.dyn.items[itemPos] = 0xff;
+          candidate.dyn.cls = m.CLASS_BAND;
+        }
+      }
+    }
+    // 2b) If holding 청랑서 (0x01) and < 2 수송대, legally convert a low-attack officer into a 2nd 수송대!
+    const supplyCount = roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length;
+    if (supplyCount < 2) {
+      let holder = null;
+      let itemPos = -1;
+      for (const o of roster) {
+        const idx = o.dyn.items.indexOf(0x01);
+        if (idx >= 0) {
+          holder = o;
+          itemPos = idx;
+          break;
+        }
+      }
+      if (holder) {
+        const candidate = roster
+          .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 75 && o.dyn.level < 90)
+          .sort((a, b) => a.strength - b.strength)[0];
+        if (candidate) {
+          holder.dyn.items[itemPos] = 0xff;
+          candidate.dyn.cls = m.CLASS_SUPPLY;
+        }
+      }
+    }
+    // 3) Legally buy 콩 (0x1e, 10g) / 보리 (0x1f, 20g for Lv20+ 유비) while maintaining gold reserve
+    const beanPrice = state.items[0x1e]?.price || 10;
+    const barleyPrice = state.items[0x1f]?.price || 20;
+    const leader = roster.find((o) => o.index === 0);
+    if (leader) {
+      const wantHealId = leader.dyn.level >= 20 ? 0x1f : 0x1e;
+      const wantPrice = wantHealId === 0x1f ? barleyPrice : beanPrice;
+      const healCount = leader.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
+      for (let k = healCount; k < 3 && state.progress.money >= wantPrice + 80; k++) {
+        const free = leader.dyn.items.indexOf(0xff);
+        if (free < 0) break;
+        leader.dyn.items[free] = wantHealId;
+        state.progress.money -= wantPrice;
+      }
+    }
+    for (const o of roster.slice(0, 14)) {
+      if (o.index === 0) continue;
+      if (o.dyn.items.some((id) => id === 0x1e || id === 0x1f || id === 0x20) || state.progress.money < beanPrice + 100) continue;
+      const free = o.dyn.items.indexOf(0xff);
+      if (free < 0) continue;
+      o.dyn.items[free] = 0x1e;
+      state.progress.money -= beanPrice;
+    }
+  }
+
+  // Optional smart Lv.99 pre-battle formation & promotion/bean prep
+  if (prepMode === 'smart') {
+    const g = p.game;
+    const host = g.vm.host;
+    const origFormation = host.formation.bind(host);
+    host.formation = async () => {
+      runSmartPrep(g.state);
+      // Balanced Lv.99 deployment: cap supports (군악대 <= 2, 수송대 <= 1..2) so frontline fighters are NEVER benched,
+      // while ensuring every battle has infinite MP recharge + strong < Lv.99 leveling roster!
+      const units = g.script.units;
+      const fixedOfficers = [];
+      let totalSlots = 0;
+      for (let i = 0; i < m.PLAYER_SLOTS; i++) {
+        const u = units[i];
+        if (!u || u.officer === 0xffff) continue;
+        totalSlots++;
+        if (u.officer < 0x400) fixedOfficers.push(u.officer);
+      }
+      const needPicks = totalSlots - fixedOfficers.length;
+      if (needPicks > 0) {
+        const fixedSet = new Set(fixedOfficers);
+        const allRoster = m.rosterOfficers(g.state);
+        const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_BAND).length;
+        const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_SUPPLY).length;
+        const maxBands = Math.min(2, Math.max(1, Math.floor(totalSlots / 4)));
+        const maxSupplies = Math.min(2, Math.max(1, Math.floor(totalSlots / 5)));
+        const pool = allRoster.filter((o) => !fixedSet.has(o.index));
+        const byLv99 = (a, b) => {
+          const aCap = a.dyn.level >= 99 ? 1 : 0;
+          const bCap = b.dyn.level >= 99 ? 1 : 0;
+          if (aCap !== bCap) return aCap - bCap;
+          // Prioritize casters & strong frontliners who can farm +8 EXP/turn AND carry battles cleanly
+          return b.dyn.level - a.dyn.level || (b.strength + b.intel) - (a.strength + a.intel) || a.index - b.index;
+        };
+        const bands = pool.filter((o) => o.dyn.cls === m.CLASS_BAND).sort(byLv99);
+        const supplies = pool.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).sort(byLv99);
+        const fighters = pool.filter((o) => o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY).sort(byLv99);
+
+        const picked = [];
+        const pickedSet = new Set();
+        const take = (arr, cap) => {
+          let n = 0;
+          for (const o of arr) {
+            if (picked.length >= needPicks || n >= cap) break;
+            if (pickedSet.has(o.index)) continue;
+            picked.push(o.index);
+            pickedSet.add(o.index);
+            n++;
+          }
+        };
+        take(bands, Math.max(0, maxBands - fixedBands));
+        take(supplies, Math.max(0, maxSupplies - fixedSupplies));
+        take(fighters, needPicks - picked.length);
+        // If slots still remain, fill from leftover supports
+        take([...bands, ...supplies], needPicks - picked.length);
+
+        const chosen = [...fixedOfficers, ...picked];
+        if (g.script.hexFlag & 1) {
+          g.formation = chosen;
+          return;
+        }
+        const picks = chosen.slice(fixedOfficers.length);
+        for (const u of units.slice(0, 0x2d)) {
+          if (u.officer !== 0xffff && u.officer >= 0x400) u.officer = picks.shift() ?? 0xffff;
+        }
+        return;
+      }
+      return origFormation();
+    };
+  }
+
+  // Hook EVERY real battle to execute our EXACT Classic DOS AI pipeline!
+  const g = p.game;
+  const gx = g;
+  gx.afterSetup = (sc) => {
+    const rec = p.battles[p.battles.length - 1];
+    if (!rec) return;
+    rec.attempts++;
+    if (prepMode === 'smart') {
+      runSmartPrep(g.state);
+      for (let i = 0; i < m.PLAYER_SLOTS; i++) {
+        const u = sc.units[i];
+        if (u.status === m.Status.Field && u.officer !== 0xffff) {
+          const o = sc.b.officerOf(u);
+          o.hp = m.maxHp(o);
+          u.mp = m.maxMp(o) & 0xff;
+        }
+      }
+    }
+    if (verbose) console.log(`[START] battle #${p.battles.length}: ${rec.name} (map ${rec.map}, limit=${sc.b.info.turnLimit})`);
+
+    // Fast headless rendering
+    const v = sc.v;
+    if (!v.throttled) {
+      const render = v.render.bind(v);
+      v.throttled = true;
+      v.render = () => {
+        if ((v.tick & 63) === 0) render();
+      };
+    }
+
+    // Auto-join reinforcement units (same as Playthrough)
+    if (!sc.autoJoin) {
+      sc.autoJoin = true;
+      const loop = sc.eventLoop.bind(sc);
+      sc.eventLoop = async (first, autoFallback) => {
+        const r = await loop(first, autoFallback);
+        for (let i = 0; i < m.PLAYER_SLOTS; i++) {
+          if (sc.units[i].mode === m.AiMode.Player) sc.units[i].mode = m.AiMode.AttackNearest;
+        }
+        return r;
+      };
+    }
+
+    const startExp = snapshotRosterExp(g.state);
+    const startUnits = sc.units.slice(0, m.PLAYER_SLOTS).filter((u) => u.status === m.Status.Field).length;
+    const battleStartMs = Date.now();
+    let seq = 0;
+    let lastPlannedTurn = -1;
+    let aiFailedReason = null;
+    let forcedAdvance = false;
+    let phaseCounts = {};
+    let directTactics = 0;
+    let directItems = 0;
+    let turnLogs = [];
+
+    const origAiUnit = sc.aiUnit.bind(sc);
+    const origLeave = sc.leave.bind(sc);
+
+    // Track ally retreats & leader/VIP death
+    let allyRetreats = 0;
+    const guarded = new Set([0]);
+    if (g.script.defeat.enabled) guarded.add(g.script.defeat.officer);
+
+    let failDiagLines = [];
+    const captureFailDiag = () => {
+      if (failDiagLines.length) return;
+      const bsEnd = sceneToBattleState(sc, g, seq);
+      const intelEnd = m.analyzeStageIntel(bsEnd, g.vm.stage);
+      const foesStr = bsEnd.enemies.slice(0, 6).map((e) => `${e.name}(s${e.slot})@(${e.x},${e.y})hp${Math.round((e.troops / Math.max(1, e.maxTroops)) * 100)}%m${e.mode}`).join(', ');
+      const oursStr = bsEnd.ours.slice(0, 6).map((u) => `${u.name}(s${u.slot})@(${u.x},${u.y})hp${Math.round((u.troops / Math.max(1, u.maxTroops)) * 100)}%`).join(', ');
+      failDiagLines.push(`     [FAIL-DIAG] ours(${bsEnd.ours.length}): ${oursStr}`);
+      failDiagLines.push(`     [FAIL-DIAG] foes(${bsEnd.enemies.length}): ${foesStr}`);
+      if (intelEnd) {
+        failDiagLines.push(`     [FAIL-DIAG] intel: vic=${intelEnd.victoryOfficer} routOnly=${Boolean(intelEnd.routVictoryOnly)} exits=${intelEnd.exits.length} duels=${intelEnd.duels.length} amb=${intelEnd.ambushes?.length ?? 0}`);
+      }
+    };
+
+    sc.leave = async (slot) => {
+      const u = sc.units[slot];
+      if (slot < m.PLAYER_SLOTS && u.status === m.Status.Field && !sc.b.info.result && !forcedAdvance) {
+        if (guarded.has(u.officer)) {
+          aiFailedReason = `VIP/유비 퇴각(${sc.b.stateOfficer(u)?.name ?? u.officer} @ T${sc.b.info.turn + 1})`;
+          captureFailDiag();
+          if (continueOnFail) {
+            const o = sc.b.officerOf(u);
+            if (o.hp === 0) o.hp = 1;
+            forcedAdvance = true;
+            await p.forceWin(sc, rec);
+            return;
+          }
+        } else {
+          allyRetreats++;
+        }
+      }
+      await origLeave(slot);
+    };
+
+    sc.aiUnit = async (slot) => {
+      rec.turns = sc.b.info.turn + 1;
+      if (sc.b.info.result) return;
+
+      // Once per player turn: run Classic DOS AI (tryCure -> analyzeStageIntel -> planTurn -> apply items/tactics/orders)
+      if (slot < m.PLAYER_SLOTS && lastPlannedTurn !== sc.b.info.turn) {
+        lastPlannedTurn = sc.b.info.turn;
+        seq++;
+
+        // Match Classic DOS player-phase confusion cure check
+        for (let i = 0; i < m.PLAYER_SLOTS; i++) {
+          const pu = sc.units[i];
+          if (pu.status === m.Status.Field && pu.officer !== 0xffff) {
+            m.tryCure(sc.b.rng, pu, sc.b.officerOf(pu).lead);
+          }
+        }
+
+        const bs = sceneToBattleState(sc, g, seq);
+        const intel = m.analyzeStageIntel(bs, g.vm.stage);
+        const plan = m.planTurn(bs, sc.b.map.terrain, m.EVOLVED_STRATEGY, {
+          maxEvaluations: maxEvals,
+          maxDepth,
+          stageIntel: intel,
+          items: sc.b.s.items,
+          skipFinalShootout: true,
+        });
+
+        const ph = plan.phase ?? 'NONE';
+        phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
+
+        if (verbose) {
+          const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${m.BATTLE_PHASE_LABEL[ph] ?? ph}] ours=${bs.ours.length} foes=${bs.enemies.length} act=${plan.actions.length} itm=${plan.itemActions.length} lhp=${Math.round((plan.best.worstLeaderMinHpRatio ?? 0) * 100)}% exp+${Math.round(plan.best.avgExp ?? 0)}`;
+          turnLogs.push(tLine);
+          console.log(tLine);
+        }
+
+        // 1) Apply Classic DOS direct itemActions
+        for (const ia of plan.itemActions) {
+          if (sc.b.info.result) break;
+          const u = sc.units[ia.slot];
+          if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
+          const res = m.tacticBookSpec(ia.itemId)
+            ? m.useTacticBookItem(sc.b.s, ia.slot, ia.itemIdx, ia.target)
+            : m.useHealingItem(sc.b.s, ia.slot, ia.itemIdx, ia.target);
+          if (res.ok) {
+            directItems++;
+            u.flags |= m.UnitFlag.Acted;
+            if (res.left.length) await sc.leaveAll(res.left);
+            await sc.victoryCheck();
+          }
+        }
+
+        // 2) Apply Classic DOS direct tactic actions (exact aiblob.asm morale >= 1 clamp parity)
+        for (const a of plan.actions) {
+          if (sc.b.info.result) break;
+          const u = sc.units[a.slot];
+          if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
+          const isMoraleDrop = a.tactic >= 18 && a.tactic <= 20;
+          const tgt = a.target !== m.NONE && a.target < m.UNIT_SLOTS ? sc.units[a.target] : null;
+          const savedMorale = tgt ? tgt.morale : 0;
+          const wasConfused = tgt ? (tgt.flags & m.UnitFlag.Confused) !== 0 : false;
+          const res = m.castTactic(sc.b.s, a.slot, a.tactic, a.target);
+          if (res.ok) {
+            directTactics++;
+            let leftSlots = res.left;
+            if (tgt && isMoraleDrop && savedMorale > 0 && !wasConfused) {
+              if (tgt.morale < 1) tgt.morale = 1;
+              tgt.flags &= ~m.UnitFlag.Confused;
+              leftSlots = leftSlots.filter((ls) => ls !== a.target);
+            }
+            u.flags |= m.UnitFlag.Acted;
+            if (leftSlots.length) await sc.leaveAll(leftSlots);
+            await sc.victoryCheck();
+          }
+        }
+
+        // 3) Apply orders to remaining player units
+        if (!sc.b.info.result) {
+          for (const ord of plan.orders) {
+            const u = sc.units[ord.slot];
+            if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
+            u.mode = ord.mode;
+            u.target = ord.target;
+            u.tx = ord.tx;
+            u.ty = ord.ty;
+          }
+        }
+      }
+
+      if (sc.b.info.result) return;
+      if (slot < m.PLAYER_SLOTS && (sc.units[slot].flags & m.UnitFlag.Acted)) return;
+
+      await origAiUnit(slot);
+
+      // Check real timeout right before turnLimit (or script turn GAME_OVER)
+      if (!sc.b.info.result && !forcedAdvance && slot < m.PLAYER_SLOTS && sc.b.info.turn + 1 >= sc.b.info.turnLimit) {
+        // Let the rest of the final turn play out; timeout triggers naturally in scene.battle()
+      }
+    };
+
+    // Hook finish to record exact battle metrics
+    const origFinish = sc.finish.bind(sc);
+    sc.finish = async () => {
+      await origFinish();
+      const endExp = snapshotRosterExp(g.state);
+      let expGained = 0;
+      for (const [id, v] of endExp) {
+        const prev = startExp.get(id) ?? v;
+        if (v > prev) expGained += v - prev;
+      }
+      const wonByAi = sc.b.info.result === 2 && !forcedAdvance && !aiFailedReason;
+      if (sc.b.info.result === 3 && !aiFailedReason) {
+        aiFailedReason = sc.b.info.turn >= sc.b.info.turnLimit ? `시간초과(${sc.b.info.turn}/${sc.b.info.turnLimit})` : `패배(T${sc.b.info.turn + 1})`;
+      }
+      const survivors = sc.units.slice(0, m.PLAYER_SLOTS).filter((u) => u.status !== m.Status.Empty && sc.b.officerOf(u).hp > 0).length;
+      const lv99Now = m.rosterOfficers(g.state).filter((o) => o.dyn.level >= 99).length;
+      const report = {
+        idx: battleReports.length + 1,
+        chapter: rec.chapter,
+        stage: rec.stage,
+        block: rec.block,
+        map: rec.map,
+        name: rec.name,
+        wonByAi,
+        reason: aiFailedReason,
+        turns: sc.b.info.turn,
+        turnLimit: sc.b.info.turnLimit,
+        startUnits,
+        survivors,
+        allyRetreats,
+        expGained,
+        directTactics,
+        directItems,
+        lv99Now,
+        ms: Date.now() - battleStartMs,
+        phases: phaseCounts,
+      };
+      battleReports.push(report);
+      const statusStr = wonByAi ? 'WIN ' : `FAIL(${aiFailedReason})`;
+      const phStr = Object.entries(phaseCounts)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(' ');
+      console.log(
+        `${String(report.idx).padStart(2, ' ')}. ch${report.chapter} ${report.name.padEnd(6, ' ')} | ${statusStr.padEnd(22, ' ')} | T${String(report.turns).padStart(2, ' ')}/${String(report.turnLimit).padStart(2, ' ')} | ret=${report.allyRetreats} | EXP+${String(report.expGained).padStart(4, ' ')} | tac=${String(report.directTactics).padStart(3, ' ')} itm=${String(report.directItems).padStart(2, ' ')} | Lv99=${report.lv99Now} | ${report.ms}ms | ${phStr}`,
+      );
+      if (!wonByAi) {
+        if (!failDiagLines.length) captureFailDiag();
+        for (const l of failDiagLines) console.log(l);
+        if (verbose && turnLogs.length) console.log(turnLogs.slice(-8).join('\n'));
+      }
+      // If battle was lost naturally and continueOnFail is set, force-win BEFORE finish leaves battle?
+      // Note: if result === 3 here, scene.battle() will return 'lost' -> GAME_OVER.
+    };
+
+    // If continueOnFail, intercept timeout() before result becomes 3!
+    if (continueOnFail) {
+      const origTimeout = sc.timeout.bind(sc);
+      sc.timeout = async () => {
+        if (!forcedAdvance) {
+          aiFailedReason = `시간초과(${sc.b.info.turn}/${sc.b.info.turnLimit})`;
+          captureFailDiag();
+          forcedAdvance = true;
+          await p.forceWin(sc, rec);
+          return;
+        }
+        await origTimeout();
+      };
+    }
+  };
+
+  console.log(
+    `=== REAL-GAME CAMPAIGN LV.99 SIM (route=${routeMode}, prep=${prepMode}, evals=${maxEvals}, depth=${maxDepth}, seed=${seed}, maxBattles=${maxBattles}) ===\n`,
+  );
+  const res = await p.run();
+  const elapsedSec = ((Date.now() - tStart) / 1000).toFixed(1);
+
+  const roster = m
+    .rosterOfficers(p.game.state)
+    .map((o) => ({
+      id: o.index,
+      name: o.name,
+      cls: o.dyn.cls,
+      lv: o.dyn.level,
+      exp: o.dyn.exp,
+    }))
+    .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+
+  const lv99 = roster.filter((o) => o.lv >= 99);
+  const wonCount = battleReports.filter((b) => b.wonByAi).length;
+  const failCount = battleReports.length - wonCount;
+  const totalExp = battleReports.reduce((a, b) => a + b.expGained, 0);
+  const totalRetreats = battleReports.reduce((a, b) => a + b.allyRetreats, 0);
+
+  console.log('\n============================================================');
+  console.log(`Campaign Result: ${res} (${elapsedSec}s)`);
+  console.log(`Battles: ${wonCount}/${battleReports.length} AI WON (${failCount} failed) | Total Retreats: ${totalRetreats} | Total EXP: +${totalExp}`);
+  console.log(`Lv.99 Officers: ${lv99.length} / ${roster.length}`);
+  console.log('\nTop 25 Officers:');
+  for (let i = 0; i < Math.min(25, roster.length); i++) {
+    const o = roster[i];
+    console.log(`  ${String(i + 1).padStart(2, ' ')}. ${o.name.padEnd(6, ' ')} Lv.${String(o.lv).padStart(2, ' ')} (${String(o.exp).padStart(2, ' ')}/100) [cls=${o.cls}, id=${o.id}]`);
+  }
+  if (failCount > 0) {
+    console.log('\nFailed Battles:');
+    for (const b of battleReports.filter((x) => !x.wonByAi)) {
+      console.log(`  #${b.idx} ch${b.chapter} st${b.stage} bl${b.block} map=${b.map} ${b.name}: ${b.reason} (T${b.turns}/${b.turnLimit}, EXP+${b.expGained})`);
+    }
+  }
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

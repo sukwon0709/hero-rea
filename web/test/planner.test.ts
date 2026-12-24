@@ -2659,14 +2659,127 @@ describe('multi-turn lookahead planner', () => {
     expect(summary.leaderDeathRate).toBe(0);
     expect(summary.totalOverflows).toBe(0);
   });
+
+  it('routes around an impassable water wall via Dijkstra when 0 enemies are currently on the field', () => {
+    const buf = makeFullDump();
+    const ds = buf.subarray(1);
+    // Remove all enemies (slots 15..44) using 16-bit 0xffff empty marker so 0-enemy router activates
+    for (let slot = 15; slot < 45; slot++) {
+      ds[0xe2a2 + slot * 14] = 0xff;
+      ds[0xe2a2 + slot * 14 + 1] = 0xff;
+    }
+    // Only slot 0 (유비) at (3, 5) controlled
+    ds[0x3ad5] = 0b1;
+    ds[0xe2a2 + 14] = 0xff;
+    ds[0xe2a2 + 15] = 0xff;
+
+    const s = parseState(buf)!;
+    expect(s.enemies).toHaveLength(0);
+    // Vertical impassable water wall at x=5, y=0..9 with a single bridge opening at (5, 10)
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    for (let y = 0; y <= 9; y++) terrain[y * s.width + 5] = 17; // impassable water
+    const intel: StageIntel = {
+      duels: [],
+      victoryOfficer: null,
+      defeatOfficer: 1,
+      combatVictoryBonusExp: 0,
+      hasCombatVictory: false,
+      exits: [],
+      preferredVictory: 'combat-team-exp',
+      mapSwitches: [{ officer: 0x400, x1: 8, y1: 5, x2: 8, y2: 5 }],
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { maxEvals: 12, depth: 2, budgetMs: 800, stageIntel: intel });
+    expect(res.orders).toHaveLength(1);
+    expect(res.orders[0].mode).toBe(MODE_MOVE_ONLY);
+    // Must step downward toward the bridge opening at (5, 10), not slam into the water wall at x=5, y=5
+    expect(res.orders[0].ty).toBeGreaterThan(5);
+  });
+
+  it('clamps effective turnLimit to scriptDeadline - 1 and enters FINISH before scripted GAME_OVER', () => {
+    const buf = makeFullDump();
+    const ds = buf.subarray(1);
+    ds[0xe198] = 9; // turn 9 (10/24)
+    ds[0xe199] = 24;
+    const s = parseState(buf)!;
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    const intel: StageIntel = {
+      duels: [],
+      victoryOfficer: s.enemies[0]?.officer ?? 20,
+      defeatOfficer: s.ours[0]?.officer ?? 1,
+      combatVictoryBonusExp: 0,
+      hasCombatVictory: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp',
+      scriptDeadline: 12, // scripted GAME_OVER on turn 12 -> effective limit 11 (only 2 turns left)
+    };
+    const snap = buildSnapshot(s, terrain, undefined, intel);
+    expect(snap.turnLimit).toBe(11);
+    expect(classifyBattlePhase(snap, EVOLVED_STRATEGY, true, false)).toBe('FINISH');
+  });
+
+  it('steers the designated officer toward an active MAP_CHIP switch objective', () => {
+    const buf = makeFullDump();
+    const ds = buf.subarray(1);
+    // Keep enemy far away at (13, 10) while MAP_CHIP switch is close to slot 0 at (6, 5)
+    ds[0xe2a2 + 15 * 14 + 3] = 13;
+    ds[0xe2a2 + 15 * 14 + 4] = 10;
+    ds[0xe2a2 + 16 * 14] = 0xff;
+    ds[0xe2a2 + 16 * 14 + 1] = 0xff;
+    const s = parseState(buf)!;
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    const intel: StageIntel = {
+      duels: [],
+      victoryOfficer: s.enemies[0].officer,
+      defeatOfficer: s.ours[0].officer,
+      combatVictoryBonusExp: 0,
+      hasCombatVictory: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp',
+      mapSwitches: [{ officer: s.ours[0].officer, x1: 6, y1: 5, x2: 6, y2: 5 }],
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { maxEvals: 24, depth: 2, budgetMs: 1200, stageIntel: intel });
+    const o0 = res.orders.find((o) => o.slot === 0)!;
+    expect(o0).toBeDefined();
+    expect(o0.mode).not.toBe(MODE_HOLD);
+    expect(Math.abs(o0.tx - 6) + Math.abs(o0.ty - 5)).toBeLessThan(Math.abs(s.ours[0].x - 6) + Math.abs(s.ours[0].y - 5));
+  });
+
+  it('lets a Lv.24+ band support cast area #30 (+8 EXP) via Stage G without penalizing non-combat boss distance', () => {
+    const buf = makeFullDump();
+    const ds = buf.subarray(1);
+    // Populate slot 1 as officer #3 Lv.24 군악대 (cls 12) adjacent to 유비 at (4, 5) with MP 40; enemy at (11, 5)
+    const r1 = 0xe2a2 + 14;
+    ds[r1] = 3; // officer #3
+    ds[r1 + 3] = 4;
+    ds[r1 + 4] = 5;
+    ds[r1 + 5] = 0xff;
+    ds[r1 + 9] = 2;
+    ds[r1 + 0xb] = 1; // Status.Field
+    ds[r1 + 0xc] = 100; // morale
+    ds[r1 + 0xd] = 40; // MP
+    const o3 = 0x7a94 + 3 * 0x2c;
+    ds[o3 + 0x18] = 65; // lead
+    ds[o3 + 0x19] = 50; // force
+    ds[o3 + 0x1a] = 80; // intel
+    ds[o3 + 0x1e] = 1000 & 0xff;
+    ds[o3 + 0x1f] = 1000 >> 8;
+    ds[o3 + 0x20] = 12; // CLASS_BAND (군악대)
+    ds[o3 + 0x21] = 24; // Lv.24
+    for (let i = 0; i < 8; i++) ds[o3 + 0x23 + i] = 0xff;
+    // Place enemy commander at (11, 5) so slot 1 is out of danger and not adjacent to boss
+    ds[0xe2a2 + 15 * 14 + 3] = 11;
+    ds[0xe2a2 + 15 * 14 + 4] = 5;
+    ds[0xe2a2 + 16 * 14] = 0xff;
+    ds[0xe2a2 + 16 * 14 + 1] = 0xff;
+
+    const s = parseState(buf)!;
+    s.learnTable.fill(0xff);
+    s.learnTable[21 * CLASS_COUNT + 12] = 1; // 격려
+    s.learnTable[30 * CLASS_COUNT + 12] = 24; // 대격려 (area, always +8 EXP)
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { maxEvals: 24, depth: 2, budgetMs: 1200 });
+    expect(res.actions.some((a) => a.slot === 1 && a.tactic === 30)).toBe(true);
+  });
 });
-
-
-
-
-
-
-
-
-
-

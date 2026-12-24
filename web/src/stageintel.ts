@@ -87,6 +87,15 @@ export interface AmbushWarning {
   spawnCount: number;
 }
 
+export interface MapSwitchObjective {
+  /** Officer ID that triggers MAP_CHIP (0 = 유비, 0x400 = any player unit). */
+  officer: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
 export interface StageIntel {
   /** Active, not-yet-triggered duels where both participants are currently on the field. */
   duels: DuelOpportunity[];
@@ -110,6 +119,10 @@ export interface StageIntel {
   adjEvents?: AdjacencyEvent[];
   /** Active enemy reinforcement / ambush warnings (area lines, upcoming turns, officer defeats). */
   ambushes?: AmbushWarning[];
+  /** Active position/area MAP_CHIP switch cells (lowering a drawbridge or opening a castle gate). */
+  mapSwitches?: MapSwitchObjective[];
+  /** 1-based battle turn when a scripted turn event triggers GAME_OVER before turnLimit (e.g. fire spread). */
+  scriptDeadline?: number;
 }
 
 const u16 = (d: Uint8Array, o: number) => d[o] | (d[o + 1] << 8);
@@ -406,6 +419,41 @@ function analyzeEventTermination(
  * all victory routes (combat vs position/area exits), treasures, special persuasion/debuff
  * adjacency events, ambush/reinforcement warnings, team bonus EXP, and protected VIPs.
  */
+/**
+ * Peeks into the immediately following group of the same block when `cmds` contains `LEAVE_GROUP`
+ * (without `GAME_OVER`). Some stages (e.g. exit triggers that advance to a victory group) put
+ * `BATTLE_END` inside the next group's auto-trigger (trigger 0 or 1).
+ */
+function peekLeaveGroupVictory(
+  stage: Stage,
+  ctx: ScriptContextInfo,
+  cmds: Command[],
+  flags: Uint8Array,
+): { isVictory: boolean; bonusExp: number } {
+  if (cmds.some((c) => c.name === 'GAME_OVER')) return { isVictory: false, bonusExp: 0 };
+  if (!cmds.some((c) => c.name === 'LEAVE_GROUP')) return { isVictory: false, bonusExp: 0 };
+  const blk = stage.blocks[ctx.block];
+  if (!blk || !blk.records.length) return { isVictory: false, bonusExp: 0 };
+  const startIdx = ctx.group < blk.records.length ? ctx.group : 0;
+  const curGroup = blk.records[startIdx].group;
+  let nextIdx = startIdx;
+  while (nextIdx < blk.records.length && blk.records[nextIdx].group === curGroup) nextIdx++;
+  if (nextIdx >= blk.records.length) return { isVictory: false, bonusExp: 0 };
+  const nextGroup = blk.records[nextIdx].group;
+  for (let i = nextIdx; i < blk.records.length && blk.records[i].group === nextGroup; i++) {
+    const r = blk.records[i];
+    if (r.trigger !== 0 && r.trigger !== 1) continue;
+    const nCmds = walkReachableCommands(stage, r.code, flags);
+    if (!nCmds.length || nCmds.some((c) => c.name === 'GAME_OVER')) continue;
+    const endIdx = nCmds.findIndex((c) => c.name === 'BATTLE_END' || c.name === 'NEXT_CHAPTER' || c.name === 'ENDING');
+    if (endIdx >= 0 && nCmds[endIdx + 1]?.name !== 'GAME_OVER') {
+      const bonusExp = nCmds.reduce((acc, c) => (c.name === 'DATA' && c.kind === 4 ? acc + c.value : acc), 0);
+      return { isVictory: true, bonusExp };
+    }
+  }
+  return { isVictory: false, bonusExp: 0 };
+}
+
 export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIntel | null {
   const ctx = s.scriptContext;
   if (!ctx && !stage) return null;
@@ -434,6 +482,8 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
   const treasures: TreasureObjective[] = [];
   const adjEvents: AdjacencyEvent[] = [];
   const ambushes: AmbushWarning[] = [];
+  const mapSwitches: MapSwitchObjective[] = [];
+  let scriptDeadline: number | undefined;
   let combatVictoryBonusExp = 0;
   let hasTargetDefeatedVictory = false;
 
@@ -449,7 +499,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       const cmds = walkReachableCommands(stage, r.code, flags);
       const endIdx = cmds.findIndex((c) => c.name === 'BATTLE_END');
       const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
-      const isVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
+      const directVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
+      const leaveVictory = !directVictory && peekLeaveGroupVictory(stage, ctx, cmds, flags).isVictory;
+      const isVictory = directVictory || leaveVictory;
       if (!isVictory) continue;
       if (r.trigger === 7) hasRoutVictoryTrigger = true;
       else if ((r.trigger === 6 || r.trigger === 11) && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
@@ -475,6 +527,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     const seenAdj = new Set<string>();
     const seenTreasures = new Set<string>();
     const seenAmbushes = new Set<string>();
+    const seenSwitches = new Set<string>();
 
     for (const r of recs) {
       const cmds = walkReachableCommands(stage, r.code, flags);
@@ -541,7 +594,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
 
       const endIdx = cmds.findIndex((c) => c.name === 'BATTLE_END');
       const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
-      const isVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
+      const directVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
+      const leaveRes = !directVictory ? peekLeaveGroupVictory(stage, ctx, cmds, flags) : { isVictory: false, bonusExp: 0 };
+      const isVictory = directVictory || leaveRes.isVictory;
 
       // 2) Turn-based (trigger 9, p1 = 1-based battle turn) or defeat/area-triggered enemy reinforcements & garrison wake-ups
       const enemySpawns = countEnemySpawns(cmds, ourOfficers);
@@ -588,34 +643,45 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
         }
       }
 
+      // 2b) Turn-based scripted GAME_OVER deadline (e.g. fire spreads on turn 28)
+      if (r.trigger === 9 && r.p1 > 0 && hasGameOver) {
+        scriptDeadline = scriptDeadline === undefined ? r.p1 : Math.min(scriptDeadline, r.p1);
+      }
+
       // 3) Collectible treasure / hidden item cells (unitAt / unitInArea -> ADD_ITEM without ending battle)
+      //    and MAP_CHIP switch cells (unitAt / unitInArea -> lowering a drawbridge or opening a gate)
       if ((r.trigger === 6 || r.trigger === 11) && !isVictory && !hasGameOver) {
         const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
         const itemIds = cmds.filter((c): c is Extract<Command, { name: 'ADD_ITEM' }> => c.name === 'ADD_ITEM').map((c) => c.item);
+        const x1 = r.p2 & 0xff;
+        const y1 = (r.p2 >> 8) & 0xff;
+        const x2 = r.trigger === 11 ? r.p3 & 0xff : x1;
+        const y2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : y1;
+        const tx1 = Math.min(x1, x2);
+        const ty1 = Math.min(y1, y2);
+        const tx2 = Math.max(x1, x2);
+        const ty2 = Math.max(y1, y2);
         if (actorOk && itemIds.length > 0) {
-          const x1 = r.p2 & 0xff;
-          const y1 = (r.p2 >> 8) & 0xff;
-          const x2 = r.trigger === 11 ? r.p3 & 0xff : x1;
-          const y2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : y1;
-          const tx1 = Math.min(x1, x2);
-          const ty1 = Math.min(y1, y2);
-          const tx2 = Math.max(x1, x2);
-          const ty2 = Math.max(y1, y2);
           const key = `${r.p1}:${tx1},${ty1},${tx2},${ty2}`;
           if (!seenTreasures.has(key)) {
             seenTreasures.add(key);
             treasures.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2, itemIds });
           }
         }
+        if (actorOk && cmds.some((c) => c.name === 'MAP_CHIP')) {
+          const key = `${r.p1}:${tx1},${ty1},${tx2},${ty2}`;
+          if (!seenSwitches.has(key)) {
+            seenSwitches.add(key);
+            mapSwitches.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2 });
+          }
+        }
       }
 
-      // 4) Victory routes (BATTLE_END without GAME_OVER)
+      // 4) Victory routes (BATTLE_END without GAME_OVER, including LEAVE_GROUP -> next-group BATTLE_END)
       if (!isVictory) continue;
 
-      const bonusExp = cmds.reduce(
-        (acc, c) => (c.name === 'DATA' && c.kind === 4 ? acc + c.value : acc),
-        0,
-      );
+      const bonusExp =
+        cmds.reduce((acc, c) => (c.name === 'DATA' && c.kind === 4 ? acc + c.value : acc), 0) + leaveRes.bonusExp;
 
       if (r.trigger === 7 || (r.trigger === 12 && inferredVictoryOfficer !== null && r.p1 === inferredVictoryOfficer)) {
         hasTargetDefeatedVictory = true;
@@ -656,7 +722,17 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     treasures,
     adjEvents,
     ambushes,
+    ...(mapSwitches.length ? { mapSwitches } : {}),
+    ...(scriptDeadline !== undefined ? { scriptDeadline } : {}),
   };
+}
+
+/** True when unit `(x, y)` sits inside an active MAP_CHIP switch cell for that unit's officer ID. */
+export function isInMapSwitchZone(intel: StageIntel | null | undefined, officer: number, x: number, y: number): boolean {
+  if (!intel?.mapSwitches?.length) return false;
+  return intel.mapSwitches.some(
+    (sw) => (sw.officer === officer || sw.officer === 0x400) && x >= sw.x1 && x <= sw.x2 && y >= sw.y1 && y <= sw.y2,
+  );
 }
 
 /** True when unit `(x, y)` sits inside an active exit victory zone for that unit's officer ID. */
@@ -825,6 +901,13 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
     const ex = intel.exits[0];
     const label = intel.exits.map(fmtExit).join('/');
     lines.push(`탈출 승리 스테이지: ${nameOf(ex.officer)} → ${label} 호위 돌파`);
+  }
+  for (const sw of intel.mapSwitches ?? []) {
+    const pos = sw.x1 === sw.x2 && sw.y1 === sw.y2 ? `(${sw.x1},${sw.y1})` : `(${sw.x1},${sw.y1})~(${sw.x2},${sw.y2})`;
+    lines.push(`지형·적교 개방 지점 감지: ${pos} [${nameOf(sw.officer)}]`);
+  }
+  if (intel.scriptDeadline !== undefined && intel.scriptDeadline > 0) {
+    lines.push(`특수 턴 제한 경보: ${intel.scriptDeadline}턴 이전 결착 필요`);
   }
   if (intel.defeatOfficer !== null && intel.defeatOfficer !== 0) {
     const vip = [...s.bySlot.values()].find((u) => u.officer === intel.defeatOfficer);
