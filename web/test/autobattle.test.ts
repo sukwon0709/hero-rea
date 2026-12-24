@@ -95,4 +95,43 @@ describe('custom-AI bridge code', () => {
     expect(bin.subarray(AI_BLOB.length).every((b) => b === 0)).toBe(true);
     expect(bin.length).toBeLessThanOrEqual(0x7c0); // room at image 0000:a9a0
   });
+
+  it('keeps Classic DOS AIORDER.BIN packets strictly <= MAX_PKT (543 B) and never emits ghost-prone preMoves', async () => {
+    const { orderFile, parseState, STATE_SIZE, MODE_HOLD } = await import('../src/commander');
+    const dump = new Uint8Array(STATE_SIZE);
+    dump[0] = 5;
+    const ds = dump.subarray(1);
+    ds[0xe194] = 12;
+    ds[0xe195] = 12;
+    ds[0x3ad5] = 0b11;
+    // Two player units on field
+    for (let slot = 0; slot < 2; slot++) {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = slot + 1;
+      ds[r + 3] = 3 + slot;
+      ds[r + 4] = 5;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = 7;
+      ds[r + 0xc] = 80;
+      ds[r + 0xd] = 30;
+      const o = 0x7a94 + (slot + 1) * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 75;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = 200;
+      ds[o + 0x20] = 12;
+      ds[o + 0x21] = 10;
+      ds[o + 0x23] = 0x3c; // 콩
+    }
+    const s = parseState(dump)!;
+    const orders = s.ours.map((u) => ({ slot: u.slot, mode: MODE_HOLD, target: 0xff, tx: u.x, ty: u.y, text: 'hold' }));
+    const fakePreMoves = [{ slot: 0, x: 4, y: 5, text: 'forbidden ram teleport' }];
+    const pktNoMove = orderFile(s, orders, [], [], []);
+    const pktWithPreMove = orderFile(s, orders, [], [], fakePreMoves);
+    // Passing preMoves MUST produce the exact same packet (never appends preMove bytes that desync VRAM)
+    expect(pktWithPreMove).toEqual(pktNoMove);
+    expect(pktNoMove.length).toBe(1 + 15 * 14);
+    expect(pktNoMove.length).toBeLessThanOrEqual(543);
+  });
 });

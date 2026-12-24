@@ -1,10 +1,7 @@
 // Battle snapshot construction, distance maps, and shared tactical helpers for the multi-turn planner.
 
 import {
-  buildTacticalMap,
   classReach,
-  classTerrainBonus,
-  DEFAULT_FARMING_PARAMS,
   hasMpOverflowRisk,
   isSleepingEnemy,
   minEnemyDist,
@@ -12,7 +9,6 @@ import {
   MODE_HOLD,
   MODE_MOVE,
   MODE_MOVE_ONLY,
-  MODE_WAIT,
   reachableCells,
   RECOVERY,
   type BattleState,
@@ -35,7 +31,6 @@ import {
   NONE,
   PLAYER_SLOTS,
   Status,
-  TERRAIN_FOREST,
   terrainDefence,
   UNIT_SLOTS,
   UnitFlag,
@@ -872,6 +867,8 @@ export function buildSnapshot(
   };
 }
 
+const EMPTY_PLAYER_RECORDS = new Uint8Array(PLAYER_SLOTS * 14);
+
 export function snapshotToBattleState(
   units: Unit[],
   officers: Officer[],
@@ -882,7 +879,9 @@ export function snapshotToBattleState(
   const ours: BattleUnit[] = [];
   const enemies: BattleUnit[] = [];
   const bySlot = new Map<number, BattleUnit>();
-  for (const u of units) {
+  const active = snap.activeSlots;
+  for (let k = 0; k < active.length; k++) {
+    const u = units[active[k]];
     if (u.status !== Status.Field) continue;
     const o = officers[u.officer];
     const bu: BattleUnit = {
@@ -925,7 +924,7 @@ export function snapshotToBattleState(
     ours,
     enemies,
     bySlot,
-    playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+    playerRecords: EMPTY_PLAYER_RECORDS,
     leader: snap.leader,
     learnTable: snap.learn,
     weather,
@@ -1011,13 +1010,41 @@ export function planSignature(
   return `${oKey}|${aKey}|${iKey}|${mKey}`;
 }
 
+export function planKey(p: Pick<CandidatePlan, 'orders' | 'actions' | 'itemActions' | 'preMoves'>): string {
+  return planSignature(p.orders, p.actions, p.itemActions, p.preMoves);
+}
+
+export function makeRolloutSummary(overrides: Partial<RolloutSummary> = {}): RolloutSummary {
+  return {
+    score: 0,
+    avgScore: 0,
+    worstScore: 0,
+    winRate: 0,
+    desiredWinRate: 0,
+    prematureEndRate: 0,
+    recklessAmbushRate: 0,
+    timeoutRate: 0,
+    leaderDeathRate: 0,
+    worstLeaderMinHpRatio: 1,
+    avgLeaderMinHpRatio: 1,
+    avgAllyDeaths: 0,
+    avgEnemyKills: 0,
+    avgAllyDmg: 0,
+    avgEnemyDmg: 0,
+    avgExp: 0,
+    avgLevels: 0,
+    totalOverflows: 0,
+    ...overrides,
+  };
+}
+
 export function clonePlan(p: CandidatePlan): CandidatePlan {
   return {
     label: p.label,
     orders: p.orders.map((o) => ({ ...o })),
     actions: p.actions.map((a) => ({ ...a })),
     itemActions: p.itemActions.map((a) => ({ ...a })),
-    preMoves: p.preMoves.map((m) => ({ ...m })),
+    preMoves: p.preMoves.length ? p.preMoves.map((m) => ({ ...m })) : [],
   };
 }
 

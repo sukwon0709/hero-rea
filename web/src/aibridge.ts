@@ -43,7 +43,7 @@ import {
   BATTLE_PHASE_LABEL,
   compareRollout,
   DEFAULT_VERIFY_SEEDS,
-  planSignature,
+  planKey,
   planTurn,
   type CandidatePlan,
   type PlanResult,
@@ -593,7 +593,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       w.postMessage(req);
     });
 
-  const candidateKey = (c: CandidatePlan) => planSignature(c.orders, c.actions, c.itemActions, c.preMoves);
+  const candidateKey = planKey;
 
   const runLookahead = async (
     s: BattleState,
