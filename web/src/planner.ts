@@ -219,6 +219,7 @@ interface SimSnapshot {
   cmdDistMap: Int16Array | null;
   initCmdX: number;
   initCmdY: number;
+  bossDuelDist: number;
 }
 
 const DEFAULT_FAST_SEEDS = [11, 47, 97];
@@ -809,6 +810,20 @@ function buildSnapshot(
     initUrgencyWeight.set(slot, urg.weight);
   }
   const farmRes = computeFarmResources(s, mapTerrain);
+  let bossDuelDist = -1;
+  if (intel && !intel.routVictoryOnly) {
+    for (const ev of [...(intel.duels ?? []), ...(intel.adjEvents ?? [])]) {
+      if (!isBattleEndingEvent(ev, s, victorySlot)) continue;
+      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+      if (!rival) continue;
+      for (const u of s.ours) {
+        if (ev.actorOfficer !== 0x400 && ev.actorOfficer !== u.officer) continue;
+        if (ratio(u) < 0.45) continue;
+        const d = dist(u, rival);
+        if (bossDuelDist < 0 || d < bossDuelDist) bossDuelDist = d;
+      }
+    }
+  }
   const activeSlots: number[] = [];
   for (let i = 0; i < UNIT_SLOTS; i++) {
     if (units[i].status === Status.Field) activeSlots.push(i);
@@ -871,6 +886,7 @@ function buildSnapshot(
     cmdDistMap,
     initCmdX,
     initCmdY,
+    bossDuelDist,
   };
 }
 
@@ -1612,8 +1628,13 @@ function computeDynamicFinishTurns(
   bossHpRatio = 1,
   fighterCount = 0,
   hasFarmRes = false,
+  bossDuelDist = -1,
 ): number {
   if (onlyBossLeft && !hasAreaAmbush) {
+    if (bossDuelDist >= 0) {
+      const duelSteps = Math.ceil(bossDuelDist / 2.8) + 2;
+      return Math.max(3, Math.min(baseFinishTurns + 2, duelSteps));
+    }
     // Safe Full-Turn Drain (2099+): when ONLY the lone boss remains, no ambushes exist, the squad still has
     // active farming resources (군악대 / MP / chipper), and 3+ healthy fighters are already staged beside the boss,
     // tighten finishTurns to exact kill window + 1 buffer so the squad drains 3..5 extra full farming turns safely!
@@ -1629,8 +1650,15 @@ function computeDynamicFinishTurns(
   const avgSteps = Math.ceil(initAvgCmdDist / 2.2) + 4;
   const minSteps = Math.ceil(initMinCmdDist / 2.6) + 3;
   const extra = (bossOnRecovery ? 2 : 0) + (hasAreaAmbush ? 3 : 0);
-  const travelTurns = Math.max(avgSteps, minSteps) + extra;
-  const cap = turnLimit > 0 ? Math.max(baseFinishTurns + 1, Math.floor(turnLimit * 0.68)) : baseFinishTurns + 1;
+  let travelTurns = Math.max(avgSteps, minSteps) + extra;
+  // When a live duel actor can end the stage by stepping adjacent to the boss, finishing ignores boss HP
+  // and fortress regeneration — keep the finish window tight so the squad sweeps all other enemies first!
+  if (bossDuelDist >= 0) {
+    const duelFinishTurns = Math.ceil(bossDuelDist / 2.8) + 2 + (hasAreaAmbush ? 2 : 0);
+    travelTurns = Math.min(travelTurns, duelFinishTurns);
+  }
+  const capFrac = bossDuelDist >= 0 && turnLimit > 0 && turnLimit <= 20 ? 0.45 : 0.68;
+  const cap = turnLimit > 0 ? Math.max(baseFinishTurns + 1, Math.floor(turnLimit * capFrac)) : baseFinishTurns + 1;
   return Math.max(baseFinishTurns + 1, Math.min(18, cap, travelTurns));
 }
 
@@ -1734,6 +1762,7 @@ function runSingleRollout(
     snap.initCmdHpRatio,
     snap.initFighterCount,
     snapHasFarmRes,
+    snap.bossDuelDist,
   );
   const snapInFinish = !strategy.farming || snapRemaining <= snapDynamicFinish;
 
@@ -2360,6 +2389,7 @@ function runSingleRollout(
     snap.initCmdHpRatio,
     snap.initFighterCount,
     hasFarmResource,
+    snap.bossDuelDist,
   );
   const inFinish = !strategy.farming || remaining <= dynamicFinishTurns || !anyNeedExp;
   const finalCrunch = inFinish && snap.turnLimit > 0 && remaining <= 5;
@@ -2927,11 +2957,10 @@ function runSingleRollout(
   }
 
   const initHasBoss = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;
-  // Whole-team survival priority: never trade hero lives for 200 EXP or extra damage!
-  score -= allyDeaths * (finalCrunch ? 95_000 : 150_000);
-  // In single-boss finish crunch, relax wounded fear so fighters converge on the boss;
-  // on rout-only stages (!initHasBoss), keep fighters alive and reward EVERY enemy kill!
-  score -= woundedAllyPenalty * (finalCrunch ? (initHasBoss ? 0 : 0.25) : inFinish ? (initHasBoss ? 0.25 : 0.85) : 1.0);
+  // Whole-team survival priority: never trade hero lives (e.g. 관우) for an early boss kill or extra damage!
+  score -= allyDeaths * (finalCrunch ? 110_000 : 250_000);
+  // Keep wounded heroes protected outside finalCrunch so fighters heal/retreat instead of dying to counterattacks.
+  score -= woundedAllyPenalty * (finalCrunch ? (initHasBoss ? 0 : 0.25) : inFinish ? (initHasBoss ? 0.35 : 0.85) : 1.0);
   score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (initHasBoss ? (finalCrunch ? 200 : 800) : 6_500) : 7_500);
   const initNonBossCount = Math.max(0, snap.initEnemyCount - (initHasBoss ? 1 : 0));
   if (inFinish) {
@@ -3843,13 +3872,17 @@ function unitOrderChoices(
     const isMe = ev.actorOfficer === 0x400 || ev.actorOfficer === u.officer;
     const deferred = isEventDeferred(ev, s, victorySlot, inFinish, farming, isolateSleeping);
     if (isMe && !deferred) {
-      const adj = cells
-        .filter((c) => dist(c, rival) === 1)
-        .sort(
-          (a, b) =>
-            tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx) ||
-            Math.max(0, tmap.defAt(b.idx)) - Math.max(0, tmap.defAt(a.idx)),
-        )[0];
+      const endsNow = isBattleEndingEvent(ev, s, victorySlot);
+      const safeAdjPool = cells.filter(
+        (c) =>
+          dist(c, rival) === 1 &&
+          (inFinish || ev.unlocksMap || endsNow || tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.85),
+      );
+      const adj = safeAdjPool.sort(
+        (a, b) =>
+          tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx) ||
+          Math.max(0, tmap.defAt(b.idx)) - Math.max(0, tmap.defAt(a.idx)),
+      )[0];
       if (adj) {
         add({
           slot: u.slot,
@@ -3861,17 +3894,25 @@ function unitOrderChoices(
         });
       } else {
         const enemiesNearRival = s.enemies.filter((e) => e.slot !== rival.slot && dist(e, rival) <= 3).length;
-        const unsafeSoloDive = !inFinish && !ev.unlocksMap && enemiesNearRival >= 3 && ratio(u) < 0.78;
+        const unsafeSoloDive =
+          !inFinish && !ev.unlocksMap && (ratio(u) < 0.62 || (enemiesNearRival >= 3 && ratio(u) < 0.85));
         if (!unsafeSoloDive) {
           // Side-grunt-immune MODE_MOVE_ONLY sprint toward the duel rival so MAIN.EXE doesn't get distracted!
           const curDist = dist(u, rival);
-          const marchStep = cells
-            .filter((c) => dist(c, rival) < curDist)
-            .sort(
-              (a, b) =>
-                dist(a, rival) - dist(b, rival) ||
-                tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
-            )[0];
+          const closerCells = cells.filter((c) => dist(c, rival) < curDist);
+          const safeCloser =
+            inFinish || ev.unlocksMap
+              ? closerCells
+              : closerCells.filter(
+                  (c) =>
+                    tmap.attackersAt(c.x, c.y) <= 2 &&
+                    tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.7,
+                );
+          const marchStep = (safeCloser.length ? safeCloser : inFinish || ev.unlocksMap ? closerCells : []).sort(
+            (a, b) =>
+              dist(a, rival) - dist(b, rival) ||
+              tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
+          )[0];
           if (marchStep) {
             add({
               slot: u.slot,
@@ -4833,6 +4874,20 @@ function buildMacroPlans(
     (farmResMacro.hasBand && farmResMacro.bandPotential > 0) ||
     (s.ours.length >= 2 && farmResMacro.farmableMp >= 12) ||
     farmResMacro.chipFarmReady;
+  let bossDuelDistMacro = -1;
+  if (stageIntel && !stageIntel.routVictoryOnly) {
+    for (const ev of [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])]) {
+      if (!isBattleEndingEvent(ev, s, victorySlot)) continue;
+      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+      if (!rival) continue;
+      for (const u of s.ours) {
+        if (ev.actorOfficer !== 0x400 && ev.actorOfficer !== u.officer) continue;
+        if (ratio(u) < 0.45) continue;
+        const d = dist(u, rival);
+        if (bossDuelDistMacro < 0 || d < bossDuelDistMacro) bossDuelDistMacro = d;
+      }
+    }
+  }
   const dynFinishMacro = computeDynamicFinishTurns(
     cmd && s.ours.length ? s.ours.reduce((acc, u) => acc + dist(u, cmd), 0) / s.ours.length : 0,
     cmd && s.ours.length ? Math.min(...s.ours.map((u) => dist(u, cmd))) : 0,
@@ -4844,6 +4899,7 @@ function buildMacroPlans(
     cmd ? ratio(cmd) : 1,
     fighterCountMacro,
     hasFarmResMacro,
+    bossDuelDistMacro,
   );
   const vipUnitMacro = vipSlot !== NONE && vipSlot !== s.leader ? s.bySlot.get(vipSlot) : undefined;
   const squadHealthyForFarm =
@@ -5477,64 +5533,86 @@ function buildMacroPlans(
   const allProtectedRivalSlots = new Set<number>();
   if (allAdjTriggers.length) {
     const rivalSlots = new Set<number>();
-    const readyList: { actor: BattleUnit; rival: BattleUnit; label: string; unlocksMap: boolean; d: number }[] = [];
+    const readyList: { actor: BattleUnit; rival: BattleUnit; label: string; unlocksMap: boolean; endsBattle: boolean; d: number }[] = [];
     for (const ev of allAdjTriggers) {
       const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
       if (!rival) continue;
       // Protect EVERY active duel/adjEvent rival (not just the first per actor!) so teammates never kill the 2nd/3rd target!
-      if (!inFinish || ev.unlocksMap || isBattleEndingEvent(ev, s, victorySlot)) {
+      const evEnds = isBattleEndingEvent(ev, s, victorySlot);
+      if (!inFinish || ev.unlocksMap || evEnds) {
         allProtectedRivalSlots.add(rival.slot);
         rivalSlots.add(rival.slot);
       }
       if (isEventDeferred(ev, s, victorySlot, inFinish, Boolean(strategy.farming), isolateSleepingEarly)) continue;
-      if (safeFarmAtTurn0 && isBattleEndingEvent(ev, s, victorySlot)) continue;
+      if (safeFarmAtTurn0 && evEnds) continue;
       // During inFinish, steer battle-ending / commander duels AND map-unlock (drawbridge/gate) events
-      if (inFinish && !ev.unlocksMap && !isBattleEndingEvent(ev, s, victorySlot)) continue;
+      if (inFinish && !ev.unlocksMap && !evEnds) continue;
       const actor =
         ev.actorOfficer === 0x400
           ? s.ours.slice().sort((a, b) => dist(a, rival) - dist(b, rival))[0]
           : s.ours.find((u) => u.officer === ev.actorOfficer);
       if (actor) {
-        readyList.push({ actor, rival, label: ev.label, unlocksMap: Boolean(ev.unlocksMap), d: dist(actor, rival) });
+        readyList.push({ actor, rival, label: ev.label, unlocksMap: Boolean(ev.unlocksMap), endsBattle: evEnds, d: dist(actor, rival) });
       }
     }
     readyList.sort((a, b) => (b.unlocksMap ? 1 : 0) - (a.unlocksMap ? 1 : 0) || a.d - b.d);
-    const actorTarget = new Map<number, { rival: BattleUnit; label: string }>();
+    const actorTarget = new Map<number, { rival: BattleUnit; label: string; unlocksMap: boolean; endsBattle: boolean }>();
     for (const item of readyList) {
       if (!actorTarget.has(item.actor.slot)) {
-        actorTarget.set(item.actor.slot, { rival: item.rival, label: item.label });
+        actorTarget.set(item.actor.slot, { rival: item.rival, label: item.label, unlocksMap: item.unlocksMap, endsBattle: item.endsBattle });
       }
     }
     if (actorTarget.size > 0) {
       const nonRivals = s.enemies.filter((e) => !rivalSlots.has(e.slot));
+      const duelClaimed = new Set<number>();
       const duelOrders: Order[] = s.ours.map((u) => {
         if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
         const entry = actorTarget.get(u.slot);
         if (entry) {
-          const { rival, label } = entry;
-          const cells = reachableCells(u, s, terrain, occupied, new Set());
-          const adj = cells
-            .filter((c) => dist(c, rival) === 1)
-            .sort((a, b) => Math.max(0, tmap.defAt(b.idx)) - Math.max(0, tmap.defAt(a.idx)))[0];
-          if (adj) {
+          const { rival, label, unlocksMap, endsBattle } = entry;
+          if (!inFinish && !unlocksMap && !endsBattle && ratio(u) < 0.62) {
+            return retreatWounded(u, duelClaimed);
+          }
+          const cells = reachableCells(u, s, terrain, occupied, duelClaimed);
+          const safeAdj = cells
+            .filter(
+              (c) =>
+                dist(c, rival) === 1 &&
+                (inFinish || unlocksMap || endsBattle || tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.85),
+            )
+            .sort(
+              (a, b) =>
+                tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx) ||
+                Math.max(0, tmap.defAt(b.idx)) - Math.max(0, tmap.defAt(a.idx)),
+            )[0];
+          if (safeAdj) {
+            duelClaimed.add(safeAdj.idx);
             return {
               slot: u.slot,
               mode: MODE_MOVE_ONLY,
               target: NONE,
-              tx: adj.x,
-              ty: adj.y,
-              text: `${u.name}: ${label} 인접 돌입 (${adj.x},${adj.y})`,
+              tx: safeAdj.x,
+              ty: safeAdj.y,
+              text: `${u.name}: ${label} 인접 돌입 (${safeAdj.x},${safeAdj.y})`,
             };
           }
           const curDist = dist(u, rival);
-          const marchStep = cells
-            .filter((c) => dist(c, rival) < curDist)
-            .sort(
-              (a, b) =>
-                dist(a, rival) - dist(b, rival) ||
-                tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
-            )[0];
+          const closerCells = cells.filter((c) => dist(c, rival) < curDist);
+          const safeCloser =
+            inFinish || unlocksMap
+              ? closerCells
+              : closerCells.filter(
+                  (c) =>
+                    tmap.attackersAt(c.x, c.y) <= 2 &&
+                    tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.7,
+                );
+          const marchStep = (safeCloser.length ? safeCloser : inFinish || unlocksMap ? closerCells : []).sort(
+            (a, b) =>
+              dist(a, rival) - dist(b, rival) ||
+              tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
+          )[0];
           if (marchStep) {
+            duelClaimed.add(marchStep.idx);
             return {
               slot: u.slot,
               mode: MODE_MOVE_ONLY,
@@ -6109,6 +6187,7 @@ export function planTurn(
     snap.initCmdHpRatio,
     snap.initFighterCount,
     hasFarmResPlan,
+    snap.bossDuelDist,
   );
   const inFinish = !st.farming || remaining <= dynFinish || !s.ours.some(needsExp);
 

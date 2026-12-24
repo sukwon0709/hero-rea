@@ -269,8 +269,78 @@ function recordFlagUnlocksMap(stage: Stage, codeOffset: number, setFlags: number
 }
 
 /**
+ * Scans stage blocks 0..blockIndex for the latest BATTLE_SETUP command.
+ * In MAIN.EXE, DS:0xd4dc+0x3bc/+0x3be (victoryEnabled/victoryOfficer) and +0x3c0/+0x3c2 (defeatEnabled/defeatOfficer)
+ * are NOT saved in ESAVE*.R3S, so reloading a mid-battle save zeroes them in RAM. Reading BATTLE_SETUP directly
+ * from the stage script restores the exact true victory/defeat targets!
+ */
+function recoverBattleSetupTargets(
+  stage: Stage,
+  blockIndex: number,
+): {
+  found: boolean;
+  victoryEnabled: boolean;
+  victoryOfficer: number;
+  defeatEnabled: boolean;
+  defeatOfficer: number;
+} {
+  let found = false;
+  let victoryEnabled = false;
+  let victoryOfficer = 0;
+  let defeatEnabled = false;
+  let defeatOfficer = 0;
+  const maxBlock = Math.min(Math.max(0, blockIndex), stage.blocks.length - 1);
+  for (let bi = 0; bi <= maxBlock; bi++) {
+    const blk = stage.blocks[bi];
+    if (!blk || !blk.records.length) continue;
+    const blockEnd = bi + 1 < stage.blocks.length ? stage.blocks[bi + 1].offset : stage.data.length;
+    const minCode = Math.min(...blk.records.map((r) => r.code));
+    for (const [off, cmd] of stage.commands) {
+      if (off < minCode || off >= blockEnd) continue;
+      if (cmd.name === 'BATTLE_SETUP') {
+        found = true;
+        victoryEnabled = cmd.victoryEnabled !== 0;
+        victoryOfficer = cmd.victoryOfficer;
+        defeatEnabled = cmd.defeatEnabled !== 0;
+        defeatOfficer = cmd.defeatOfficer;
+      }
+    }
+  }
+  return { found, victoryEnabled, victoryOfficer, defeatEnabled, defeatOfficer };
+}
+
+/** Peeks immediate auto-trigger records (group 0, trigger 0/1) of a GOTO_BLOCK target block. */
+function peekGotoBlockTermination(
+  stage: Stage,
+  cmds: Command[],
+  enemyOfficers: Set<number>,
+  flags: Uint8Array,
+): { endsBattle: boolean; unlocksMap: boolean; removed: Set<number> } {
+  let endsBattle = false;
+  let unlocksMap = false;
+  const removed = new Set<number>();
+  for (const c of cmds) {
+    if (c.name !== 'GOTO_BLOCK') continue;
+    const targetBlk = stage.blocks[c.block];
+    if (!targetBlk || !targetBlk.records.length) continue;
+    const firstGroup = targetBlk.records[0].group;
+    for (const r of targetBlk.records) {
+      if (r.group !== firstGroup) break;
+      if (r.trigger !== 0 && r.trigger !== 1) continue;
+      const bCmds = walkReachableCommands(stage, r.code, flags);
+      if (!bCmds.length) continue;
+      const sub = inspectTerminationCommands(bCmds, enemyOfficers);
+      if (sub.endsBattle) endsBattle = true;
+      if (sub.unlocksMap) unlocksMap = true;
+      for (const off of sub.removed) removed.add(off);
+    }
+  }
+  return { endsBattle, unlocksMap, removed };
+}
+
+/**
  * Classifies whether a duel or adjacency event ends the battle, defeats the enemy commander,
- * unlocks map tiles (MAP_CHIP drawbridge/gate), or routs multiple enemies (including via chained trigger 12 or SET_FLAG records).
+ * unlocks map tiles (MAP_CHIP drawbridge/gate), or routs multiple enemies (including via chained trigger 12, SET_FLAG, or GOTO_BLOCK).
  */
 function analyzeEventTermination(
   cmds: Command[],
@@ -297,6 +367,11 @@ function analyzeEventTermination(
     }
   }
 
+  const gotoDirect = peekGotoBlockTermination(stage, cmds, enemyOfficers, nextFlags);
+  if (gotoDirect.endsBattle) endsBattle = true;
+  if (gotoDirect.unlocksMap) unlocksMap = true;
+  for (const off of gotoDirect.removed) removed.add(off);
+
   for (const r2 of recs) {
     if (!unlocksMap && setFlags.length > 0 && recordFlagUnlocksMap(stage, r2.code, setFlags)) {
       unlocksMap = true;
@@ -315,6 +390,10 @@ function analyzeEventTermination(
     if (sub.endsBattle) endsBattle = true;
     if (sub.unlocksMap) unlocksMap = true;
     for (const off of sub.removed) removed.add(off);
+    const gotoSub = peekGotoBlockTermination(stage, cmds2, enemyOfficers, nextFlags);
+    if (gotoSub.endsBattle) endsBattle = true;
+    if (gotoSub.unlocksMap) unlocksMap = true;
+    for (const off of gotoSub.removed) removed.add(off);
   }
 
   if (commanderOfficer !== null && removed.has(commanderOfficer)) endsBattle = true;
@@ -331,8 +410,23 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
   const ctx = s.scriptContext;
   if (!ctx && !stage) return null;
 
-  const victoryOfficer = ctx?.victoryEnabled ? ctx.victoryOfficer : null;
-  const defeatOfficer = ctx?.defeatEnabled ? ctx.defeatOfficer : null;
+  const setup = stage && ctx ? recoverBattleSetupTargets(stage, ctx.block) : {
+    found: false,
+    victoryEnabled: false,
+    victoryOfficer: 0,
+    defeatEnabled: false,
+    defeatOfficer: 0,
+  };
+  const victoryOfficer = ctx?.victoryEnabled
+    ? ctx.victoryOfficer
+    : setup.found && setup.victoryEnabled
+      ? setup.victoryOfficer
+      : null;
+  const defeatOfficer = ctx?.defeatEnabled
+    ? ctx.defeatOfficer
+    : setup.found && setup.defeatEnabled
+      ? setup.defeatOfficer
+      : null;
   const flags = ctx?.flags ?? new Uint8Array(32);
 
   const duels: DuelOpportunity[] = [];
@@ -347,22 +441,32 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
   const enemyOfficers = new Set(s.enemies.map((u) => u.officer));
   let inferredVictoryOfficer: number | null = victoryOfficer;
   let hasRoutVictoryTrigger = false;
+  let hasExitVictoryTrigger = false;
   const recs = stage && ctx ? activeGroupRecords(stage, ctx) : [];
   if (stage && ctx) {
     for (const r of recs) {
-      if (r.trigger !== 7 && r.trigger !== 12) continue;
+      if (r.trigger !== 6 && r.trigger !== 7 && r.trigger !== 11 && r.trigger !== 12) continue;
       const cmds = walkReachableCommands(stage, r.code, flags);
       const endIdx = cmds.findIndex((c) => c.name === 'BATTLE_END');
       const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
       const isVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
       if (!isVictory) continue;
       if (r.trigger === 7) hasRoutVictoryTrigger = true;
-      else if (r.trigger === 12 && inferredVictoryOfficer === null && enemyOfficers.has(r.p1)) {
+      else if ((r.trigger === 6 || r.trigger === 11) && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
+        hasExitVictoryTrigger = true;
+      } else if (r.trigger === 12 && inferredVictoryOfficer === null && enemyOfficers.has(r.p1)) {
         inferredVictoryOfficer = r.p1;
       }
     }
   }
-  const routVictoryOnly = inferredVictoryOfficer === null && hasRoutVictoryTrigger;
+  // Only classify as rout-only when we have positive evidence of no single victory officer:
+  // either BATTLE_SETUP explicitly has victoryEnabled=0, or a dual-victory exit stage lacks any victory officer.
+  // Never misclassify normal boss battles (whose ESAVE zeroed ctx+0x3bc/+0x3be) as rout-only!
+  const hasExplicitNoBossSetup = setup.found && !setup.victoryEnabled;
+  const routVictoryOnly =
+    inferredVictoryOfficer === null &&
+    hasRoutVictoryTrigger &&
+    (hasExplicitNoBossSetup || (!setup.found && hasExitVictoryTrigger));
   const commanderOfficer =
     inferredVictoryOfficer ?? (routVictoryOnly ? null : s.enemies.find((e) => e.slot === ENEMY_COMMANDER)?.officer ?? null);
 
@@ -668,8 +772,9 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
     for (const u of s.bySlot.values()) if (u.officer === offId) return u.name || `장수#${offId}`;
     return `장수#${offId}`;
   };
-  const victorySlot =
-    intel.victoryOfficer !== null
+  const victorySlot = intel.routVictoryOnly
+    ? 0xff
+    : intel.victoryOfficer !== null
       ? (s.enemies.find((e) => e.officer === intel.victoryOfficer)?.slot ?? ENEMY_COMMANDER)
       : ENEMY_COMMANDER;
   const otherEnemyCount = (enemyOfficer: number) => s.enemies.filter((e) => e.officer !== enemyOfficer).length;
