@@ -1345,6 +1345,185 @@ describe('multi-turn lookahead planner', () => {
     expect(liuOrder.tx === 8 && liuOrder.ty === 0).toBe(false);
     expect(res.best.winRate).toBeGreaterThan(0.5);
   });
+
+  it('never hugs an uncrossable riverbank staring at an unreachable exit and routes to a reachable secondary exit when one exists', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 13;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 12;
+    ds[0xe198] = 25;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b1;
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 8, 2, 1, 15, 2200, 7); // 유비 east of a full-height uncrossable river
+    putU(15, 10, 11, 8, 7, 16, 2600, 2); // enemy commander on the SAME east side of the river
+
+    const terrain = new Uint8Array(14 * 12);
+    // Full-height impassable river (terrain=9) at x=5, y=0..11 — exit (2,0) is completely unreachable!
+    for (let y = 0; y < 12; y++) terrain[y * 14 + 5] = 9;
+
+    const s = parseState(file)!;
+    // Case A: only exit (2,0) across the uncrossable river -> must NEVER hug riverbank or emit escape order!
+    const unreachableIntel = {
+      duels: [],
+      adjEvents: [],
+      treasures: [],
+      ambushes: [],
+      victoryOfficer: 10,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [{ officer: 0, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 0 }],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+    const resUnreach = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2, stageIntel: unreachableIntel });
+    const oUnreach = resUnreach.orders.find((o) => o.slot === 0)!;
+    expect(oUnreach.text).not.toContain('탈출');
+    expect(oUnreach.tx === 6 && oUnreach.ty === 0).toBe(false);
+
+    // Case B: exits[0] = (2,0) unreachable across river, exits[1] = (12,0) reachable on east bank -> routes east to (12,0)!
+    const multiExitIntel = {
+      ...unreachableIntel,
+      exits: [
+        { officer: 0, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 0 },
+        { officer: 0, x1: 12, y1: 0, x2: 12, y2: 0, teamBonusExp: 0 },
+      ],
+    };
+    const resMulti = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 3, stageIntel: multiExitIntel });
+    const oMulti = resMulti.orders.find((o) => o.slot === 0)!;
+    expect(oMulti.tx).toBeGreaterThan(8);
+    expect(resMulti.best.winRate).toBeGreaterThan(0.5);
+  });
+
+  it('marches stranded supply healers and band units toward a wounded leader and advancing squad instead of freezing in HOLD', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 14;
+    const ds = file.subarray(1);
+    ds[0xe194] = 20;
+    ds[0xe195] = 14;
+    ds[0xe198] = 18;
+    ds[0xe199] = 45;
+    ds[0x3ad5] = 0b1111; // slots 0, 1, 2, 3
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 80;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    // 유비 at (4,7) wounded at ~51% HP (maxHp at lv15 cls1 is ~2500 -> 1250 HP)
+    putU(0, 0, 4, 7, 1, 15, 1250, 10, 7);
+    // 관우 at (6,7) healthy frontliner
+    putU(1, 1, 6, 7, 6, 15, 2500, 10, 7);
+    // 손건 (CLASS_SUPPLY = 11) stranded 10 tiles east at (14,7) with MP=30
+    putU(2, 2, 14, 7, 11, 12, 1500, 30, 7);
+    // 미축 (CLASS_BAND = 12) stranded 10 tiles east at (15,7) with MP=30
+    putU(3, 3, 15, 7, 12, 12, 1500, 30, 7);
+    // Distant sleeping enemy boss far north-west at (2,1)
+    putU(15, 10, 2, 1, 7, 16, 2600, 0, 2);
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    s.learnTable[24 * 19 + 11] = 1; // 손건 knows #24 HP heal
+    s.learnTable[21 * 19 + 12] = 1; // 미축 knows #21 morale heal
+
+    const terrain = new Uint8Array(20 * 14);
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 400, maxDepth: 3 });
+    const oSupply = res.orders.find((o) => o.slot === 2)!;
+    const oBand = res.orders.find((o) => o.slot === 3)!;
+    // Both stranded supports must move west toward wounded 유비 / squad instead of sitting frozen at x=14/15!
+    expect(oSupply.tx).toBeLessThan(14);
+    expect(oBand.tx).toBeLessThan(15);
+  });
+
+  it('suppresses non-lethal #18 견제 morale-drop farming in finalCrunch (<=4 turns left) so fighters rush the boss', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 15;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 10;
+    ds[0xe198] = 42; // Turn 43/45 (2 turns remaining -> finalCrunch!)
+    ds[0xe199] = 45;
+    ds[0x3ad5] = 0b11; // slots 0, 1
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 96;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 2, 5, 1, 15, 2200, 0, 7); // 유비 safe
+    putU(1, 1, 6, 5, 6, 16, 2400, 20, 7); // 관우 cavalry with #18 견제
+    putU(15, 10, 10, 5, 7, 16, 650, 0, 2); // Enemy commander reachable within 1-2 turns
+    putU(16, 11, 6, 3, 1, 14, 1400, 0, 2); // Healthy high-morale (100) grunt in #18 range (dist 2)
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    s.learnTable[18 * 19 + 6] = 1; // 관우 knows #18 견제
+
+    const terrain = new Uint8Array(14 * 10);
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 3 });
+    // 관우 must NOT waste Turn 43 casting non-lethal #18 견제 on grunt (slot 16)!
+    expect(res.actions.some((a) => a.slot === 1 && a.tactic === 18)).toBe(false);
+    // And 관우 should push east toward the commander (slot 15)
+    const oGuan = res.orders.find((o) => o.slot === 1)!;
+    expect(oGuan.target === 15 || oGuan.tx > 6).toBe(true);
+  });
 });
 
 

@@ -468,4 +468,44 @@ describe('stageintel live script analyzer', () => {
     expect(intelT6.ambushes).toHaveLength(0);
     expect(hasImminentTurnAmbush(intelT6, sT6.turn, 5)).toBeNull();
   });
+
+  it('does not classify LEAVE_GROUP or CLEAR_CHARS in multi-phase battle duels as battle-ending', () => {
+    const stage = makeStage(
+      [
+        // Non-boss duel (e.g. 유비 <-> 후성) that uses CLEAR_CHARS + LEAVE_GROUP to transition to phase 2, NOT end the battle
+        { index: 0, trigger: 4, group: 0, resident: false, p1: 0, p2: 6, p3: 0, code: 100 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x32, name: 'DUEL', size: 6, a: 0, b: 6, outcome: 0 },
+            { op: 0x19, name: 'REMOVE', size: 3, officer: 6 },
+            { op: 0x1e, name: 'CLEAR_CHARS', size: 1 } as unknown as Command,
+            { op: 0x13, name: 'LEAVE_GROUP', size: 1 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const buf = makeDumpWithContext();
+    const ds = buf.subarray(1);
+    // Add non-boss sub-general officer 6 at slot 16
+    const r16 = 0xe2a2 + 16 * 14;
+    ds[r16] = 6;
+    ds[r16 + 3] = 7;
+    ds[r16 + 4] = 5;
+    ds[r16 + 5] = 0xff;
+    ds[r16 + 9] = 2;
+    ds[r16 + 0xb] = 1;
+    ds[r16 + 0xc] = 100;
+
+    const s = parseState(buf)!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.duels).toHaveLength(1);
+    expect(intel.duels[0].endsBattle).toBe(false);
+    expect(isEventDeferred(intel.duels[0], s, 15, false, true, false)).toBe(false);
+    expect(describeStageIntel(intel, s).join('\n')).toContain('접근·유도 우선');
+  });
 });

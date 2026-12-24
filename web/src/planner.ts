@@ -205,6 +205,10 @@ interface SimSnapshot {
   activeSlots: number[];
   exitDistMap: Int16Array | null;
   exitRunnerMove: number;
+  exitTarget: { x: number; y: number } | null;
+  cmdDistMap: Int16Array | null;
+  initCmdX: number;
+  initCmdY: number;
 }
 
 const DEFAULT_FAST_SEEDS = [11, 47, 97];
@@ -223,7 +227,7 @@ function dist(a: { x: number; y: number }, b: { x: number; y: number }): number 
 }
 
 /**
- * Reverse-Dijkstra minimum walkable move-cost from every cell to the exit zone for `cls`.
+ * Reverse-Dijkstra minimum walkable move-cost from every cell to all eligible exit zones for `cls`.
  * Eliminates Manhattan cul-de-sac traps (e.g. walls, rivers, or mountains between runner and exit).
  */
 function computeExitDistMap(
@@ -231,21 +235,23 @@ function computeExitDistMap(
   h: number,
   terrain: Uint8Array,
   cls: number,
-  ex: { x1: number; y1: number; x2: number; y2: number },
+  exits: { x1: number; y1: number; x2: number; y2: number }[],
 ): Int16Array {
   const distMap = new Int16Array(w * h).fill(EXIT_UNREACHABLE);
   const mt = CLASS_MOVE_TYPE[cls] ?? 0;
   const qx: number[] = [];
   const qy: number[] = [];
   const qc: number[] = [];
-  for (let y = Math.max(0, ex.y1); y <= Math.min(h - 1, ex.y2); y++) {
-    for (let x = Math.max(0, ex.x1); x <= Math.min(w - 1, ex.x2); x++) {
-      const idx = y * w + x;
-      if (moveCost(mt, terrain[idx]) === 0xff) continue;
-      distMap[idx] = 0;
-      qx.push(x);
-      qy.push(y);
-      qc.push(0);
+  for (const ex of exits) {
+    for (let y = Math.max(0, ex.y1); y <= Math.min(h - 1, ex.y2); y++) {
+      for (let x = Math.max(0, ex.x1); x <= Math.min(w - 1, ex.x2); x++) {
+        const idx = y * w + x;
+        if (moveCost(mt, terrain[idx]) === 0xff || distMap[idx] === 0) continue;
+        distMap[idx] = 0;
+        qx.push(x);
+        qy.push(y);
+        qc.push(0);
+      }
     }
   }
   let head = 0;
@@ -284,12 +290,128 @@ function computeExitDistMap(
   return distMap;
 }
 
+/** Follows downhill gradient of `distMap` from `(sx, sy)` to find the exact nearest reachable walkable exit tile. */
+function pickWalkableExitGoal(
+  w: number,
+  h: number,
+  distMap: Int16Array,
+  sx: number,
+  sy: number,
+): { x: number; y: number } | null {
+  let x = sx;
+  let y = sy;
+  let cur = distMap[y * w + x];
+  if (cur >= EXIT_UNREACHABLE) return null;
+  for (let step = 0; step < w * h && cur > 0; step++) {
+    let bx = x;
+    let by = y;
+    let bc = cur;
+    for (let d = 0; d < 4; d++) {
+      const nx = x + (d === 1 ? 1 : d === 3 ? -1 : 0);
+      const ny = y + (d === 2 ? 1 : d === 0 ? -1 : 0);
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const nc = distMap[ny * w + nx];
+      if (nc < bc) {
+        bc = nc;
+        bx = nx;
+        by = ny;
+      }
+    }
+    if (bc >= cur) break;
+    x = bx;
+    y = by;
+    cur = bc;
+  }
+  return cur === 0 ? { x, y } : null;
+}
+
 function ratio(u: Pick<BattleUnit, 'troops' | 'maxTroops'>): number {
   return u.maxTroops ? u.troops / u.maxTroops : 1;
 }
 
 function needsExp(u: Pick<BattleUnit, 'level' | 'intel'>): boolean {
   return u.level < 99 && !hasMpOverflowRisk(u);
+}
+
+/** Finds the highest-priority wounded ally needing HP healing (leader/VIP < 85% first, then any ally < 70%). */
+function findPriorityWoundedAlly(s: BattleState, vipSlot: number, excludeSlot = NONE): BattleUnit | null {
+  const leader = s.bySlot.get(s.leader);
+  const vip = vipSlot !== NONE && vipSlot !== s.leader ? s.bySlot.get(vipSlot) : undefined;
+  let prio: BattleUnit | null = null;
+  for (const p of [leader, vip]) {
+    if (!p || p.slot === excludeSlot || ratio(p) >= 0.85) continue;
+    if (!prio || ratio(p) < ratio(prio)) prio = p;
+  }
+  if (prio) return prio;
+  let hurt: BattleUnit | null = null;
+  for (const a of s.ours) {
+    if (a.slot === excludeSlot || ratio(a) >= 0.7) continue;
+    if (!hurt || ratio(a) < ratio(hurt)) hurt = a;
+  }
+  return hurt;
+}
+
+/** Computes the centroid of active combat allies (or all allies if none) so 군악대/수송대 stay with the advancing squad. */
+function squadRearCentroid(s: BattleState, excludeSlot = NONE): { x: number; y: number } | null {
+  const fighters = s.ours.filter((u) => u.slot !== excludeSlot && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY);
+  const pool = fighters.length > 0 ? fighters : s.ours.filter((u) => u.slot !== excludeSlot);
+  if (!pool.length) return null;
+  let sx = 0;
+  let sy = 0;
+  for (const u of pool) {
+    sx += u.x;
+    sy += u.y;
+  }
+  return { x: Math.round(sx / pool.length), y: Math.round(sy / pool.length) };
+}
+
+/** True when `u` currently has enough MP to cast a single-target HP heal (#24..#29). */
+function canCastHpHeal(u: Pick<BattleUnit, 'cls' | 'level' | 'mp'>, learnTable: Uint8Array): boolean {
+  if (u.mp < 4) return false;
+  return castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, learnTable).some(
+    (t) => t >= 24 && t <= 29,
+  );
+}
+
+/** Picks the safest reachable cell that moves a support unit closer to `goal` without stepping into enemy threat ranges. */
+function pickSafeSupportStep(
+  u: BattleUnit,
+  goal: { x: number; y: number },
+  s: BattleState,
+  terrain: Uint8Array,
+  occupied: Set<number>,
+  claimed: Set<number>,
+  tmap?: TacticalMap,
+): { x: number; y: number; idx: number } | null {
+  const cells = reachableCells(u, s, terrain, occupied, claimed);
+  if (!cells.length) return null;
+  const threatsAt = (x: number, y: number) => {
+    if (tmap) return tmap.attackersAt(x, y);
+    let cnt = 0;
+    for (const e of s.enemies) {
+      const mv = e.mode === MODE_HOLD ? 0 : (CLASS_MOVE[e.cls] ?? 4);
+      const r = Math.max(classReach(e.cls), e.cls === CLASS_SORCERER && e.mp >= 4 ? 3 : 0);
+      if (r > 0 && Math.abs(x - e.x) + Math.abs(y - e.y) <= mv + r) cnt++;
+    }
+    return cnt;
+  };
+  const curThreat = threatsAt(u.x, u.y);
+  const curD = dist(u, goal);
+  let best: { x: number; y: number; idx: number } | null = null;
+  let bestScore = -Infinity;
+  for (const c of cells) {
+    const th = threatsAt(c.x, c.y);
+    if (th > curThreat) continue;
+    const d = dist(c, goal);
+    if (d >= curD && th >= curThreat) continue;
+    const def = Math.max(0, terrainDefence(terrain[c.idx]) === 0xff ? 0 : terrainDefence(terrain[c.idx]));
+    const sc = -th * 120 - d * 18 + def * 0.4;
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = c;
+    }
+  }
+  return best;
 }
 
 /**
@@ -505,12 +627,27 @@ function buildSnapshot(
 
   let exitDistMap: Int16Array | null = null;
   let exitRunnerMove = 4;
+  let exitTarget: { x: number; y: number } | null = null;
   if (intel && intel.exits.length > 0) {
     const ex = intel.exits[0];
     const runner = s.ours.find((u) => u.officer === ex.officer) ?? s.ours.find((u) => u.slot === s.leader) ?? s.ours[0];
     if (runner) {
-      exitDistMap = computeExitDistMap(w, h, mapTerrain, runner.cls, ex);
+      const eligibleExits = intel.exits.filter((e) => e.officer === runner.officer || e.officer === 0x400);
+      exitDistMap = computeExitDistMap(w, h, mapTerrain, runner.cls, eligibleExits.length ? eligibleExits : intel.exits);
       exitRunnerMove = CLASS_MOVE[runner.cls] ?? 4;
+      exitTarget = pickWalkableExitGoal(w, h, exitDistMap, runner.x, runner.y);
+    }
+  }
+
+  let cmdDistMap: Int16Array | null = null;
+  const initCmdX = cmdUnit ? cmdUnit.x : -1;
+  const initCmdY = cmdUnit ? cmdUnit.y : -1;
+  if (cmdUnit) {
+    const rawCmdMap = computeExitDistMap(w, h, mapTerrain, 0, [
+      { x1: cmdUnit.x, y1: cmdUnit.y, x2: cmdUnit.x, y2: cmdUnit.y },
+    ]);
+    if (rawCmdMap[cmdUnit.y * w + cmdUnit.x] < EXIT_UNREACHABLE) {
+      cmdDistMap = rawCmdMap;
     }
   }
 
@@ -571,6 +708,10 @@ function buildSnapshot(
     activeSlots,
     exitDistMap,
     exitRunnerMove,
+    exitTarget,
+    cmdDistMap,
+    initCmdX,
+    initCmdY,
   };
 }
 
@@ -669,6 +810,7 @@ function rolloutStepOrders(
   escapeMode = false,
   vipSlot: number = NONE,
   safeFarmEligible = false,
+  exitTarget: { x: number; y: number } | null = null,
 ): Order[] {
   const base = decide(bs, terrain, strategy);
   const mobile = bs.enemies.filter((e) => !isSleepingEnemy(e));
@@ -681,8 +823,8 @@ function rolloutStepOrders(
 
   // Helper: on escape-only stages, steer runner AND escorts together toward exit (fighting only direct corridor blockers!)
   const applyEscapeOrders = (ex: { officer: number; x1: number; y1: number; x2: number; y2: number }) => {
-    const cx = Math.floor((ex.x1 + ex.x2) / 2);
-    const cy = Math.floor((ex.y1 + ex.y2) / 2);
+    const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const cy = exitTarget ? exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
     const runner = bs.ours.find((u) => u.officer === ex.officer) ?? bs.ours.find((u) => u.slot === bs.leader);
     if (runner) {
       bySlot.set(runner.slot, {
@@ -774,6 +916,11 @@ function rolloutStepOrders(
       const eventActorUnit = bossEventActorSlot !== NONE ? bs.bySlot.get(bossEventActorSlot) : null;
       const preserveForEvent = Boolean(eventActorUnit && dist(eventActorUnit, cmd) <= 4 && ratio(cmd) <= 0.45);
       const otherFoes = bs.enemies.filter((e) => e.slot !== cmd.slot);
+      const remainingRoll = bs.turnLimit > 0 ? bs.turnLimit - (bs.turn + 1) : Infinity;
+      const finLeaderMinHp = remainingRoll <= 4 ? 0.45 : 0.55;
+      const finOccupied = new Set([...bs.bySlot.values()].map((x) => x.y * bs.width + x.x));
+      const finClaimed = new Set<number>();
+      const finCentroid = squadRearCentroid(bs);
       for (const u of bs.ours) {
         if (u.slot === exitRunnerSlot) continue;
         if (hasMpOverflowRisk(u)) continue;
@@ -788,10 +935,35 @@ function rolloutStepOrders(
           });
           continue;
         }
-        // Keep 유비 & VIP safe when hurt, and avoid suicide-charging frail support units into melee
-        if ((u.slot === bs.leader || u.slot === vipSlot) && ratio(u) < 0.65) continue;
+        // Keep 유비 & VIP safe when hurt, and steer frail supports to heal wounded allies / trail squad rather than melee-charging the boss!
+        if ((u.slot === bs.leader || u.slot === vipSlot) && ratio(u) < finLeaderMinHp) continue;
         const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
-        if (isSupport && ratio(u) < 0.5) continue;
+        if (isSupport) {
+          const hurt = u.cls === CLASS_SUPPLY && canCastHpHeal(u, bs.learnTable) ? findPriorityWoundedAlly(bs, vipSlot, u.slot) : null;
+          if (hurt) {
+            if (dist(u, hurt) > 2) {
+              const step = pickSafeSupportStep(u, hurt, bs, terrain, finOccupied, finClaimed);
+              if (step) {
+                finClaimed.add(step.idx);
+                bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 치유 합류 이동 (${step.x},${step.y})` });
+                continue;
+              }
+            } else {
+              bySlot.set(u.slot, { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 치유 대기` });
+              continue;
+            }
+          }
+          if (finCentroid && dist(u, finCentroid) > 3) {
+            const step = pickSafeSupportStep(u, finCentroid, bs, terrain, finOccupied, finClaimed);
+            if (step) {
+              finClaimed.add(step.idx);
+              bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 본대 지원 합류 (${step.x},${step.y})` });
+              continue;
+            }
+          }
+          bySlot.set(u.slot, { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` });
+          continue;
+        }
         if (preserveForEvent) {
           if (otherFoes.length > 0) {
             const foe = otherFoes.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
@@ -991,15 +1163,58 @@ function rolloutStepOrders(
     }
     return bs.ours.map((u) => bySlot.get(u.slot)!);
   }
-  // Keep frail non-combat supports (군악대/수송대) out of melee suicide in future rollout plies!
-  for (const u of bs.ours) {
-    if (u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY) continue;
-    const o = bySlot.get(u.slot);
-    if (o && (o.mode === MODE_ATTACK || (o.mode === MODE_MOVE && o.target !== NONE))) {
-      o.mode = MODE_HOLD;
-      o.target = NONE;
-      o.tx = u.x;
-      o.ty = u.y;
+  // Steer frail non-combat supports (군악대/수송대) safely toward wounded allies / squad rear instead of freezing them 12 tiles away or charging melee!
+  const hasSupport = bs.ours.some((u) => u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY);
+  if (hasSupport) {
+    const supOccupied = new Set([...bs.bySlot.values()].map((x) => x.y * bs.width + x.x));
+    const supClaimed = new Set<number>();
+    const supCentroid = squadRearCentroid(bs);
+    for (const u of bs.ours) {
+      if (u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY) continue;
+      if (hasMpOverflowRisk(u)) continue;
+      const hurt = u.cls === CLASS_SUPPLY && canCastHpHeal(u, bs.learnTable) ? findPriorityWoundedAlly(bs, vipSlot, u.slot) : null;
+      if (hurt) {
+        if (dist(u, hurt) > 2) {
+          const step = pickSafeSupportStep(u, hurt, bs, terrain, supOccupied, supClaimed);
+          if (step) {
+            supClaimed.add(step.idx);
+            bySlot.set(u.slot, {
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: step.x,
+              ty: step.y,
+              text: `${u.name}: 치유 합류 이동 (${step.x},${step.y})`,
+            });
+            continue;
+          }
+        } else {
+          bySlot.set(u.slot, { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 치유 대기` });
+          continue;
+        }
+      }
+      if (supCentroid && dist(u, supCentroid) > 3) {
+        const step = pickSafeSupportStep(u, supCentroid, bs, terrain, supOccupied, supClaimed);
+        if (step) {
+          supClaimed.add(step.idx);
+          bySlot.set(u.slot, {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: step.x,
+            ty: step.y,
+            text: `${u.name}: 본대 지원 합류 (${step.x},${step.y})`,
+          });
+          continue;
+        }
+      }
+      const o = bySlot.get(u.slot);
+      if (o && (o.mode === MODE_ATTACK || (o.mode === MODE_MOVE && o.target !== NONE))) {
+        o.mode = MODE_HOLD;
+        o.target = NONE;
+        o.tx = u.x;
+        o.ty = u.y;
+      }
     }
   }
   if (!intel && !hasMixed && !(strategy.farming && nonBoss.length > 0)) return bs.ours.map((u) => bySlot.get(u.slot)!);
@@ -1070,11 +1285,12 @@ function rolloutStepOrders(
   // 2) Continue steering active READY duelists & special adjacency officers toward their targets
   //    (NEVER rush deferred battle-ending/commander/multi-rout duels while other enemies remain,
   //     and never dive a wounded duelist alone into a surrounded enemy pack!)
-  if (leaderHealthy) {
+  const leaderAliveSafe = (!leader || ratio(leader) >= 0.42) && (!vip || ratio(vip) >= 0.42);
+  if (leaderAliveSafe) {
     const safeDuelDive = (actor: BattleUnit, rival: BattleUnit): boolean => {
-      if (ratio(actor) < 0.55) return false;
       const nearbyEnemies = bs.enemies.filter((e) => e.slot !== rival.slot && dist(e, rival) <= 3).length;
-      if (nearbyEnemies >= 3 && ratio(actor) < 0.78) return false;
+      const minHp = nearbyEnemies <= 1 ? 0.45 : nearbyEnemies >= 3 ? 0.78 : 0.55;
+      if (ratio(actor) < minHp) return false;
       return true;
     };
     const duels = intel.duels ?? [];
@@ -1623,10 +1839,10 @@ function runSingleRollout(
   };
 
   let ply0EscapeIntent = false;
-  if (snapInFinish && intel && intel.exits.length > 0) {
+  if (snapInFinish && intel && intel.exits.length > 0 && (!snap.exitDistMap || snap.exitTarget !== null)) {
     const ex = intel.exits[0];
-    const ecx = Math.floor((ex.x1 + ex.x2) / 2);
-    const ecy = Math.floor((ex.y1 + ex.y2) / 2);
+    const ecx = snap.exitTarget ? snap.exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const ecy = snap.exitTarget ? snap.exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
     const runnerSlot =
       snap.playerSlots.find((ps) => units[ps].status === Status.Field && snap.officerIds[units[ps].officer] === ex.officer) ??
       (hasLeader ? snap.leader : NONE);
@@ -1685,6 +1901,7 @@ function runSingleRollout(
         ply0EscapeIntent,
         snap.vipSlot,
         snapSafeFarmEligible,
+        snap.exitTarget,
       );
       actions = decideActions(bs, strategy, orders, snap.vipSlot);
       itemActions = decideItemActions(bs, orders, actions, snap.vipSlot);
@@ -2016,6 +2233,7 @@ function runSingleRollout(
     const endOnlyStatic = !tmap.hasMobileEnemies && endBs.enemies.length > 0;
     const endCmd = endBs.enemies.find((e) => e.slot === snap.victorySlot) ?? endBs.enemies[0];
     const band = endBs.ours.find((u) => u.cls === CLASS_BAND);
+    const endCentroid = squadRearCentroid(endBs);
     let bandNeighbors = 0;
     for (const u of endBs.ours) {
       const idx = u.y * snap.width + u.x;
@@ -2037,7 +2255,7 @@ function runSingleRollout(
       // NEVER reward units for camping far away on forests/forts during inFinish or against distant static defenders!
       const nearFight = ed <= 6;
       const farStaticCamp = (endOnlyStatic || inFinish) && !safeFarmingWindow && !nearFight && ratio(u) >= 0.8;
-      const finishFarCamp = inFinish && cmdDist > 2 && (!isLeader || ratio(u) >= 0.6);
+      const finishFarCamp = inFinish && cmdDist > 2 && (!isLeader || ratio(u) >= 0.45);
       if (!farStaticCamp && !finishFarCamp) {
         posScore += ((nearFight ? tAdv * 28 : def * 24) + clsAff * (nearFight ? 28 : 16)) * wMul;
       }
@@ -2047,9 +2265,32 @@ function runSingleRollout(
         RECOVERY.has(t) &&
         (ratio(u) < 0.85 || (nearFight && !inFinish) || (!endOnlyStatic && !snap.staticDefenders && !inFinish))
       ) {
-        posScore += (ratio(u) < 0.85 ? 900 : 350) * wMul;
+        const safeWoundedLeaderRecover = (isLeader || isVip) && ratio(u) < 0.85 && ed >= 4;
+        posScore += (safeWoundedLeaderRecover ? 2_200 : ratio(u) < 0.85 ? 900 : 350) * wMul;
       }
       posScore -= haz * (finalCrunch ? 20 : 55) * wMul;
+
+      // Active support escort & healer-to-wounded proximity:
+      // Prevents 수송대/군악대 from stranding 12 tiles away while 유비 or fighters stay wounded for 20+ turns!
+      const nearConfusedPriority =
+        endBs.ours.some(
+          (a) =>
+            (a.slot === snap.leader || a.slot === snap.vipSlot) &&
+            (a.flags & UnitFlag.Confused) !== 0 &&
+            dist(u, a) <= 2,
+        );
+      if ((u.cls === CLASS_SUPPLY || (u.cls !== CLASS_BAND && canCastHpHeal(u, snap.learn))) && u.mp >= 4 && !nearConfusedPriority) {
+        const hurtTgt = findPriorityWoundedAlly(endBs, snap.vipSlot, u.slot);
+        if (hurtTgt) {
+          const isPrio = hurtTgt.slot === snap.leader || hurtTgt.slot === snap.vipSlot;
+          const excess = Math.max(0, dist(u, hurtTgt) - 2);
+          posScore -= excess * (isPrio ? 1_600 : 750);
+        }
+      }
+      if (u.cls === CLASS_BAND && !safeFarmingWindow && endCentroid && !nearConfusedPriority) {
+        const excess = Math.max(0, dist(u, endCentroid) - 3);
+        posScore -= excess * 650;
+      }
 
       // Gang-up / focus-fire prevention (beyond-horizon Turn 5 wipeout protection)
       if (!finalCrunch && atk >= 2 && ratio(u) < 0.85) posScore -= atk * (inFinish ? 350 : 1_100) * wMul;
@@ -2152,24 +2393,40 @@ function runSingleRollout(
         (!strategy.farming || inFinish || endEnemyCount > fp.spareEnemies || snap.initCmdDist >= 8 || snap.hasAreaAmbush);
       if (shouldAdvance && endBs.ours.length && endBs.enemies.length) {
         const movers = endBs.ours.filter(
-          (u) => !hasMpOverflowRisk(u) && !((u.slot === snap.leader || u.slot === snap.vipSlot) && ratio(u) < (inFinish ? 0.55 : 0.65)),
+          (u) =>
+            !hasMpOverflowRisk(u) &&
+            !((u.slot === snap.leader || u.slot === snap.vipSlot) && ratio(u) < (finalCrunch ? 0.4 : inFinish ? 0.55 : 0.65)),
         );
         const ref = movers.length ? movers : endBs.ours;
         const nearDists = ref.map((u) => minEnemyDist(endBs, u));
         const cmdDists = endCmd ? ref.map((u) => dist(u, endCmd)) : nearDists;
+        const useWalkableCmd = Boolean(
+          endCmd && snap.cmdDistMap && Math.abs(endCmd.x - snap.initCmdX) + Math.abs(endCmd.y - snap.initCmdY) <= 1,
+        );
+        const cmdDistOf = (u: { x: number; y: number }): number => {
+          if (!endCmd) return 0;
+          if (useWalkableCmd && snap.cmdDistMap) {
+            const c = snap.cmdDistMap[u.y * snap.width + u.x];
+            if (c < EXIT_UNREACHABLE) return c;
+          }
+          return dist(u, endCmd);
+        };
+        const walkCmdDists = endCmd ? ref.map(cmdDistOf) : nearDists;
         const endSumNearDist = nearDists.reduce((a, b) => a + b, 0);
         const endSumCmdDist = cmdDists.reduce((a, b) => a + b, 0);
+        const endSumWalkCmdDist = walkCmdDists.reduce((a, b) => a + b, 0);
         const endAvgNearDist = endSumNearDist / ref.length;
         const endAvgCmdDist = endSumCmdDist / ref.length;
         const endMinCmdDist = Math.min(...cmdDists);
+        const endMinWalkCmdDist = Math.min(...walkCmdDists);
         const distShrank = Math.max(snap.initNearDist - endAvgNearDist, snap.initCmdDist - endAvgCmdDist);
 
         // Use PER-UNIT SUM distance (not average!) in finish & static-breach phases so large 8..15-unit armies
         // never let half the squad camp on forests while only 2 units march!
         if (inFinish && endCmd) {
           progressScore =
-            -endSumCmdDist * (finalCrunch ? 1_100 : 800) -
-            endMinCmdDist * 1_600 +
+            -endSumWalkCmdDist * (finalCrunch ? 1_100 : 800) -
+            endMinWalkCmdDist * 1_600 +
             (1 - ratio(endCmd)) * (finalCrunch ? 170_000 : 110_000) +
             bossDmg * (finalCrunch ? 36 : 22);
           // Dual-victory emergency fallback: when the boss is unreachable OR still healthy as we reach
@@ -2185,17 +2442,22 @@ function runSingleRollout(
               endBs.ours[0];
             if (runner) {
               const rawExitCost = snap.exitDistMap ? snap.exitDistMap[runner.y * snap.width + runner.x] : EXIT_UNREACHABLE;
-              const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
-              const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
-              const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
-              const bossTooSlow =
-                endMinCmdDist > remaining * 2.5 + 1 ||
-                (remaining <= Math.max(4, escapeTurnsNeeded + 1) && ratio(endCmd) > 0.4) ||
-                (remaining <= 3 && ratio(endCmd) > 0.2);
-              if (bossTooSlow) {
-                // Cancel runner's own pull toward the boss so runner sprints cleanly around obstacles to exit!
-                const runnerCmdWeight = ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 800) : 0;
-                progressScore += dist(runner, endCmd) * runnerCmdWeight - exitDist * 3_500;
+              const reachableExit = !snap.exitDistMap || rawExitCost < EXIT_UNREACHABLE;
+              if (reachableExit) {
+                const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
+                const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
+                const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
+                const exitFeasible = escapeTurnsNeeded <= remaining + 1;
+                const bossTooSlow =
+                  exitFeasible &&
+                  (endMinWalkCmdDist > remaining * 2.5 + 1 ||
+                    (remaining <= Math.min(7, Math.max(4, escapeTurnsNeeded + 1)) && ratio(endCmd) > 0.45 && endMinWalkCmdDist >= 3) ||
+                    (remaining <= 3 && ratio(endCmd) > 0.25));
+                if (bossTooSlow) {
+                  // Cancel runner's own pull toward the boss so runner sprints cleanly around obstacles to exit!
+                  const runnerCmdWeight = ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 800) : 0;
+                  progressScore += cmdDistOf(runner) * runnerCmdWeight - exitDist * 3_500;
+                }
               }
             }
           }
@@ -2349,13 +2611,13 @@ function runSingleRollout(
   score -= allyDeaths * (finalCrunch ? 95_000 : 150_000);
   // In finish breakthrough (and especially final 4 turns), never let low-HP fear pull fighters 15 tiles away from the boss!
   score -= woundedAllyPenalty * (finalCrunch ? 0 : inFinish ? 0.25 : 1.0);
-  score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (finalCrunch ? 1_500 : 3_000) : 7_500);
+  score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (finalCrunch ? 300 : 3_000) : 7_500);
   const initHasBoss = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;
   const initNonBossCount = Math.max(0, snap.initEnemyCount - (initHasBoss ? 1 : 0));
   if (inFinish) {
-    // Boss damage is already rewarded heavily in progressScore (+22..+36/HP); keep non-boss damage low so
+    // Boss damage is already rewarded heavily in progressScore (+22..+36/HP); keep non-boss damage minimal so
     // the squad never gets distracted killing archers/guards instead of finishing the enemy commander!
-    score += nonBossDmg * (finalCrunch ? 1.0 : 2.5) + bossDmg * 8.0 - allyDmg * (finalCrunch ? 1.5 : 3.5);
+    score += nonBossDmg * (finalCrunch ? 0.2 : 2.5) + bossDmg * 8.0 - allyDmg * (finalCrunch ? 1.5 : 3.5);
   } else if (safeFarmingWindow) {
     score -= allyDmg * 10.5;
   } else if (strategy.farming && initNonBossCount >= 1) {
@@ -2375,8 +2637,8 @@ function runSingleRollout(
   // MP conservation: breaks ties cleanly in favor of 0-MP melee kills while never blocking high-value 소용돌이/heals!
   score -= mpSpent * (safeFarmingWindow ? 10 : 35);
 
-  const expWeight = safeFarmingWindow ? 185 : strategy.farming && !inFinish ? 140 : finalCrunch ? 10 : 25;
-  const lvWeight = safeFarmingWindow ? 6_000 : strategy.farming && !inFinish ? 5_200 : finalCrunch ? 400 : 900;
+  const expWeight = safeFarmingWindow ? 185 : strategy.farming && !inFinish ? 140 : finalCrunch ? 2 : 25;
+  const lvWeight = safeFarmingWindow ? 6_000 : strategy.farming && !inFinish ? 5_200 : finalCrunch ? 100 : 900;
   score += weightedExpGained * expWeight + levelsGained * lvWeight;
   score += posScore + progressScore - stallPenalty - itemsCost;
 
@@ -2567,6 +2829,7 @@ function unitTacticChoices(
   terrain: Uint8Array | null = null,
   items?: ItemLookup,
   vipSlot: number = NONE,
+  finalCrunch: boolean = false,
 ): (TacticAction | null)[] {
   const out: (TacticAction | null)[] = [null];
   if (order.mode === MODE_MOVE_ONLY || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) return out;
@@ -2678,6 +2941,7 @@ function unitTacticChoices(
   // 2b) Morale-drop tactics (#18 견제 / #19 도발 / #20 위압) — used by cavalry, infantry, bandits & casters:
   //     Always grants +8 EXP, drops enemy morale (can rout low-morale foes cleanly in active combat),
   //     and during late-battle safe farming guards e.morale > 45 so we never accidentally rout the last spared enemy!
+  //     In finalCrunch (<=4 turns left), combat units ONLY cast morale-drop when it instantly routs a target!
   const moraleDrops = avail.filter((t) => t >= 18 && t <= 20).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
   if (moraleDrops.length && !meleeKillHere) {
     const myReach = classReach(u.cls);
@@ -2702,6 +2966,7 @@ function unitTacticChoices(
         });
       if (targets.length) {
         const tgt = targets[0];
+        if (finalCrunch && !isSupport && tgt.morale > routThresh) continue;
         // During active combat, only offer morale drop if it can rout cleanly, targets an out-of-melee-reach enemy,
         // or the caster is a support/caster or farming (avoid cluttering frontline melee turn when standing adjacent)
         if (!inActiveFight || tgt.morale <= routThresh || dist(u, tgt) > myReach || strategy.farming) {
@@ -2719,11 +2984,10 @@ function unitTacticChoices(
   }
 
   // 3) Guaranteed +8 EXP area heal / +12 support heal when farming:
-  //    During active combat, never let frontline melee heroes (관우/장비) skip their attack/kill to cast +8 EXP 격려!
+  //    During active combat (or finalCrunch), never let frontline melee heroes (관우/장비) skip their attack/kill to cast +8 EXP 격려!
   const allowFrontlineMoraleFarm =
     isSupport ||
-    !inActiveFight ||
-    (!meleeKillHere && (u.cls === CLASS_SORCERER || minEnemyDist(s, u) > 2));
+    (!finalCrunch && (!inActiveFight || (!meleeKillHere && (u.cls === CLASS_SORCERER || minEnemyDist(s, u) > 2))));
   if (strategy.farming && needsExp(u)) {
     const areaHeals = avail.filter((t) => t >= 30 && t <= 35).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
     if (areaHeals.length && allowFrontlineMoraleFarm) {
@@ -3082,6 +3346,7 @@ function unitOrderChoices(
   farming: boolean = true,
   vipSlot: number = NONE,
   exitDistMap: Int16Array | null = null,
+  exitTarget: { x: number; y: number } | null = null,
 ): Order[] {
   const choices: Order[] = [];
   const seen = new Set<string>();
@@ -3103,13 +3368,14 @@ function unitOrderChoices(
   if ((stageIntel?.preferredVictory === 'exit' || inFinish) && stageIntel && stageIntel.exits.length > 0) {
     const ex = stageIntel.exits[0];
     const isRunner = ex.officer === u.officer || (ex.officer === 0x400 && u.slot === s.leader);
-    const cx = Math.floor((ex.x1 + ex.x2) / 2);
-    const cy = Math.floor((ex.y1 + ex.y2) / 2);
+    const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const cy = exitTarget ? exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
     const exitCostAt = (x: number, y: number, idx: number) => {
       if (exitDistMap && exitDistMap[idx] < EXIT_UNREACHABLE) return exitDistMap[idx];
       return dist({ x, y }, { x: cx, y: cy });
     };
-    if (isRunner && cells.length) {
+    const runnerUnreachable = Boolean(exitDistMap && exitDistMap[u.y * s.width + u.x] >= EXIT_UNREACHABLE);
+    if (isRunner && cells.length && !runnerUnreachable) {
       const exitBest = cells
         .slice()
         .sort(
@@ -3280,6 +3546,41 @@ function unitOrderChoices(
         ty: stepAway.y,
         text: `${u.name}: 보스 보존 이동 (${stepAway.x},${stepAway.y})`,
       });
+    }
+  }
+
+  // Active healer & band escort movement candidates:
+  // Prevents 수송대/군악대 from camping 12 tiles away while 유비 or fighters are wounded or advancing!
+  if ((u.cls === CLASS_SUPPLY || (u.cls !== CLASS_BAND && canCastHpHeal(u, s.learnTable))) && u.mp >= 4) {
+    const hurtTgt = findPriorityWoundedAlly(s, vipSlot, u.slot);
+    if (hurtTgt && dist(u, hurtTgt) > 2) {
+      const healStep = pickSafeSupportStep(u, hurtTgt, s, terrain, occupied, emptyClaimed, tmap);
+      if (healStep) {
+        add({
+          slot: u.slot,
+          mode: MODE_MOVE_ONLY,
+          target: NONE,
+          tx: healStep.x,
+          ty: healStep.y,
+          text: `${u.name}: 치유 합류 이동 (${healStep.x},${healStep.y})`,
+        });
+      }
+    }
+  }
+  if (u.cls === CLASS_BAND) {
+    const centroid = squadRearCentroid(s, u.slot);
+    if (centroid && dist(u, centroid) > 3) {
+      const bandStep = pickSafeSupportStep(u, centroid, s, terrain, occupied, emptyClaimed, tmap);
+      if (bandStep) {
+        add({
+          slot: u.slot,
+          mode: MODE_MOVE_ONLY,
+          target: NONE,
+          tx: bandStep.x,
+          ty: bandStep.y,
+          text: `${u.name}: 군악대 합류 이동 (${bandStep.x},${bandStep.y})`,
+        });
+      }
     }
   }
 
@@ -3718,6 +4019,7 @@ function buildMacroPlans(
   victorySlot: number = ENEMY_COMMANDER,
   vipSlot: number = NONE,
   exitDistMap: Int16Array | null = null,
+  exitTarget: { x: number; y: number } | null = null,
 ): CandidatePlan[] {
   const plans: CandidatePlan[] = [];
   const seen = new Set<string>();
@@ -3932,7 +4234,25 @@ function buildMacroPlans(
         };
       }
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
-      if (!inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY)) {
+      if (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) {
+        const hurt = u.cls === CLASS_SUPPLY && canCastHpHeal(u, s.learnTable) ? findPriorityWoundedAlly(s, vipSlot, u.slot) : null;
+        if (hurt && dist(u, hurt) > 2) {
+          const step = pickSafeSupportStep(u, hurt, s, terrain, occupied, evadeClaimed, tmap);
+          if (step) {
+            evadeClaimed.add(step.idx);
+            return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 치유 합류 이동 (${step.x},${step.y})` };
+          }
+        }
+        if (u.cls === CLASS_BAND) {
+          const centroid = squadRearCentroid(s, u.slot);
+          if (centroid && dist(u, centroid) > 3) {
+            const step = pickSafeSupportStep(u, centroid, s, terrain, occupied, evadeClaimed, tmap);
+            if (step) {
+              evadeClaimed.add(step.idx);
+              return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 군악대 합류 이동 (${step.x},${step.y})` };
+            }
+          }
+        }
         return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
       }
       if (!inFinish && ratio(u) < 0.48) return baseOrders.find((o) => o.slot === u.slot)!;
@@ -4669,13 +4989,13 @@ function buildMacroPlans(
   // 12) Escape-only stage escort plan OR emergency escape fallback during inFinish on dual-victory stages
   if ((stageIntel?.preferredVictory === 'exit' || inFinish) && stageIntel && stageIntel.exits.length > 0) {
     const ex = stageIntel.exits[0];
-    const cx = Math.floor((ex.x1 + ex.x2) / 2);
-    const cy = Math.floor((ex.y1 + ex.y2) / 2);
+    const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const cy = exitTarget ? exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
     const runner =
       s.ours.find((u) => u.officer === ex.officer) ??
       s.ours.find((u) => u.slot === s.leader) ??
       s.ours[0];
-    if (runner) {
+    if (runner && (!exitDistMap || exitDistMap[runner.y * s.width + runner.x] < EXIT_UNREACHABLE)) {
       const exitCostAt = (x: number, y: number, idx: number) => {
         if (exitDistMap && exitDistMap[idx] < EXIT_UNREACHABLE) return exitDistMap[idx];
         return dist({ x, y }, { x: cx, y: cy });
@@ -4750,11 +5070,32 @@ function buildMacroPlans(
 
   // 12b) All-out boss convergence during inFinish (ensures ALL fighters sprint to the boss while protecting frail support!)
   if (inFinish && cmd && !hasHealthyBossEventActor) {
+    const remMacro = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+    const allOutLeaderMinHp = remMacro <= 4 ? 0.42 : 0.55;
+    const allOutClaimed = new Set<number>();
+    const allOutCentroid = squadRearCentroid(s);
     const allOutOrders: Order[] = s.ours.map((u) => {
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
-      if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < 0.55) return baseOrders.find((o) => o.slot === u.slot)!;
+      if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < allOutLeaderMinHp) return baseOrders.find((o) => o.slot === u.slot)!;
       const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
-      if (isSupport && ratio(u) < 0.55) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (isSupport) {
+        const hurt = u.cls === CLASS_SUPPLY && canCastHpHeal(u, s.learnTable) ? findPriorityWoundedAlly(s, vipSlot, u.slot) : null;
+        if (hurt && dist(u, hurt) > 2) {
+          const step = pickSafeSupportStep(u, hurt, s, terrain, occupied, allOutClaimed, tmap);
+          if (step) {
+            allOutClaimed.add(step.idx);
+            return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 치유 합류 이동 (${step.x},${step.y})` };
+          }
+        }
+        if (allOutCentroid && dist(u, allOutCentroid) > 3) {
+          const step = pickSafeSupportStep(u, allOutCentroid, s, terrain, occupied, allOutClaimed, tmap);
+          if (step) {
+            allOutClaimed.add(step.idx);
+            return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 본대 지원 합류 (${step.x},${step.y})` };
+          }
+        }
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+      }
       return {
         slot: u.slot,
         mode: MODE_MOVE,
@@ -5190,6 +5531,7 @@ export function planTurn(
     snap.victorySlot,
     snap.vipSlot,
     snap.exitDistMap,
+    snap.exitTarget,
   );
   const scored: { plan: CandidatePlan; eval: RolloutSummary; sig: string }[] = [];
   const seenSig = new Set<string>();
@@ -5284,6 +5626,7 @@ export function planTurn(
           Boolean(st.farming),
           snap.vipSlot,
           snap.exitDistMap,
+          snap.exitTarget,
         );
         for (const ch of choices) {
           if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
@@ -5307,7 +5650,8 @@ export function planTurn(
           curPlan.orders[idx].mode === MODE_MOVE_ONLY
             ? { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 현위치 책략 시전` }
             : curPlan.orders[idx];
-        const tacChoices = unitTacticChoices(s, u, standOrder, st, snap.terrain, snap.items, snap.vipSlot);
+        const finalCrunchPlan = inFinish && (s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity) <= 4;
+        const tacChoices = unitTacticChoices(s, u, standOrder, st, snap.terrain, snap.items, snap.vipSlot, finalCrunchPlan);
         if (tacChoices.length > 1) {
           for (const tac of tacChoices) {
             if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
@@ -5378,11 +5722,13 @@ export function planTurn(
       Boolean(st.farming),
       snap.vipSlot,
       snap.exitDistMap,
+      snap.exitTarget,
     );
     for (const o of orderChoices.slice(1, maxMoves)) {
       moves.push({ order: o, tactic: o.mode === MODE_MOVE_ONLY ? null : curTac, item: curItem, preMove: null });
     }
-    const tacChoices = unitTacticChoices(s, u, curOrder, st, snap.terrain, snap.items, snap.vipSlot);
+    const finalCrunchPair = inFinish && (s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity) <= 4;
+    const tacChoices = unitTacticChoices(s, u, curOrder, st, snap.terrain, snap.items, snap.vipSlot, finalCrunchPair);
     for (const t of tacChoices.slice(1, 3)) {
       if (t) moves.push({ order: curOrder, tactic: t, item: null, preMove: null });
     }
