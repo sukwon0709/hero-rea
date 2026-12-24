@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildTacticalMap, EVOLVED_STRATEGY, FARMING_STRATEGY, MODE_ATTACK, MODE_HOLD, MODE_MOVE, MODE_MOVE_ONLY, MODE_WAIT, parseState, STATE_SIZE } from '../src/commander';
 import { DEFAULT_BENCHMARKS, simulateBattle, TACTICAL_BENCHMARKS } from '../src/evolver';
-import { DEFAULT_VERIFY_SEEDS, evaluatePlanCandidates, planTurn } from '../src/planner';
+import { DEFAULT_VERIFY_SEEDS, evaluatePlanCandidates, planSignature, planTurn } from '../src/planner';
 import { CLASS_COUNT } from '../src/engine/battle/types';
 import type { StageIntel } from '../src/stageintel';
 
@@ -2203,6 +2203,107 @@ describe('multi-turn lookahead planner', () => {
     expect(adjToBoss).toBe(false);
     expect(guanOrder.target).not.toBe(15);
     expect(res.reason).toContain('[일기토 예약]');
+  });
+
+  it('produces permutation-invariant canonical planSignature across orders, tactics, and items', () => {
+    const oA = { slot: 0, mode: MODE_HOLD, target: 255, tx: 4, ty: 5, text: 'a' };
+    const oB = { slot: 2, mode: MODE_ATTACK, target: 15, tx: 6, ty: 7, text: 'b' };
+    const tA = { slot: 0, tactic: 21, target: 2, expectedExp: 12, text: 'ta' };
+    const tB = { slot: 2, tactic: 24, target: 0, expectedExp: 12, text: 'tb' };
+    const iA = { slot: 0, itemId: 10, itemIdx: 0, target: 0, healHp: 400, text: 'ia' };
+    const iB = { slot: 2, itemId: 10, itemIdx: 1, target: 2, healHp: 400, text: 'ib' };
+
+    const sig1 = planSignature([oA, oB], [tA, tB], [iA, iB]);
+    const sig2 = planSignature([oB, oA], [tB, tA], [iB, iA]);
+    expect(sig1).toBe(sig2);
+
+    const oBDiff = { ...oB, tx: 7 };
+    expect(planSignature([oA, oBDiff], [tA, tB], [iA, iB])).not.toBe(sig1);
+  });
+
+  it('penalizes 2-attacker lethal burst exposure on leader even at 100% HP beyond rollout horizon', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    ds[0xe194] = 18;
+    ds[0xe195] = 12;
+    ds[0xe198] = 1;
+    ds[0xe199] = 24;
+    ds[0xe19a] = 0; // clear weather
+    ds[0x3ad5] = 0b1; // only slot 0 (유비)
+
+    // Slot 0: 유비 at (6, 6), Lv.3 infantry (HP=500, healthy >80% HP, yet 2-shot lethal vs two Lv.25 cavalry!)
+    const r0 = 0xe2a2;
+    ds[r0] = 1;
+    ds[r0 + 3] = 6;
+    ds[r0 + 4] = 6;
+    ds[r0 + 5] = 0xff;
+    ds[r0 + 9] = 2;
+    ds[r0 + 0xc] = 100;
+    const o1 = 0x7a94 + 1 * 0x2c;
+    ds[o1 + 0x18] = 55;
+    ds[o1 + 0x19] = 55;
+    ds[o1 + 0x1a] = 55;
+    ds[o1 + 0x1e] = 500 & 0xff;
+    ds[o1 + 0x1f] = 500 >> 8;
+    ds[o1 + 0x20] = 1;
+    ds[o1 + 0x21] = 3;
+    for (let k = 0; k < 8; k++) ds[o1 + 0x23 + k] = 0xff;
+
+    // Two heavy Lv.25 mobile cavalry enemies (slots 15, 16) at (16, 5) and (16, 7):
+    // Turn 1: they march 6 tiles to (10,5)/(10,7) — still 2 tiles away from (8,6), so NO Turn-1 hit;
+    // End of Turn 1 (horizon): BOTH threaten (8,6) next turn for >= 100% of 유비's HP, while (2,6) is safe!
+    for (const [slot, off, x, y] of [
+      [15, 20, 16, 5],
+      [16, 21, 16, 7],
+    ] as const) {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = 1; // AttackNearest (mobile!)
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 95;
+      ds[o + 0x19] = 98;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = 2000 & 0xff;
+      ds[o + 0x1f] = 2000 >> 8;
+      ds[o + 0x20] = 6; // cavalry (move 6)
+      ds[o + 0x21] = 25;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    }
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(18 * 12).fill(0);
+    const [exposed, safe] = evaluatePlanCandidates(
+      s,
+      terrain,
+      EVOLVED_STRATEGY,
+      [
+        {
+          label: 'exposed',
+          orders: [{ slot: 0, mode: MODE_MOVE_ONLY, target: 255, tx: 8, ty: 6, text: 'forward' }],
+          actions: [],
+          itemActions: [],
+          preMoves: [],
+        },
+        {
+          label: 'safe',
+          orders: [{ slot: 0, mode: MODE_MOVE_ONLY, target: 255, tx: 2, ty: 6, text: 'back' }],
+          actions: [],
+          itemActions: [],
+          preMoves: [],
+        },
+      ],
+      1,
+      [101],
+    );
+    // Neither plan takes damage on Turn 1, yet the -28,000 exact-physics 2-attacker burst penalty
+    // makes the safe retreat strictly outscore the forward tile despite forward-progress bonuses!
+    expect(exposed.avgAllyDmg).toBe(0);
+    expect(safe.score).toBeGreaterThan(exposed.score);
   });
 });
 

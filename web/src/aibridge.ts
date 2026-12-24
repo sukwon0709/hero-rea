@@ -41,6 +41,7 @@ import { parseBakData } from './formats/tables';
 import type { GameFiles } from './gamefiles';
 import {
   DEFAULT_VERIFY_SEEDS,
+  planSignature,
   planTurn,
   type CandidatePlan,
   type PlanResult,
@@ -590,14 +591,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       w.postMessage(req);
     });
 
-  const candidateKey = (c: CandidatePlan) =>
-    c.orders.map((o) => `${o.slot}:${o.mode}:${o.target}:${o.tx},${o.ty}`).join(';') +
-    '|' +
-    c.actions.map((a) => `${a.slot}#${a.tactic}>${a.target}`).join(',') +
-    '|' +
-    c.itemActions.map((ia) => `${ia.slot}@${ia.itemIdx}:${ia.itemId}>${ia.target}`).join(',') +
-    '|' +
-    c.preMoves.map((m) => `${m.slot}>${m.x},${m.y}`).join(',');
+  const candidateKey = (c: CandidatePlan) => planSignature(c.orders, c.actions, c.itemActions, c.preMoves);
 
   const runLookahead = async (
     s: BattleState,

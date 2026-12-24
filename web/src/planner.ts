@@ -344,6 +344,29 @@ function needsExp(u: Pick<BattleUnit, 'level' | 'intel'>): boolean {
   return u.level < 99 && !hasMpOverflowRisk(u);
 }
 
+/** True when our squad has collapsed into an outnumbered crisis where emergency escape takes priority. */
+function isCombatCrisis(allyCount: number, enemyCount: number): boolean {
+  return (allyCount <= 3 && enemyCount >= allyCount + 2) || (allyCount <= 2 && enemyCount >= 2);
+}
+
+/** Shortest Manhattan distance from any healthy battle-ending duel/adjacency actor to its target (-1 if none). */
+function computeBossDuelDist(s: BattleState, intel: StageIntel | null | undefined, victorySlot: number): number {
+  if (!intel || intel.routVictoryOnly) return -1;
+  let best = -1;
+  for (const ev of [...(intel.duels ?? []), ...(intel.adjEvents ?? [])]) {
+    if (!isBattleEndingEvent(ev, s, victorySlot)) continue;
+    const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+    if (!rival) continue;
+    for (const u of s.ours) {
+      if (ev.actorOfficer !== 0x400 && ev.actorOfficer !== u.officer) continue;
+      if (ratio(u) < 0.45) continue;
+      const d = dist(u, rival);
+      if (best < 0 || d < best) best = d;
+    }
+  }
+  return best;
+}
+
 /** Finds the highest-priority wounded ally needing HP healing (leader/VIP < 85% first, then any ally < 70%). */
 function findPriorityWoundedAlly(s: BattleState, vipSlot: number, excludeSlot = NONE): BattleUnit | null {
   const leader = s.bySlot.get(s.leader);
@@ -810,20 +833,7 @@ function buildSnapshot(
     initUrgencyWeight.set(slot, urg.weight);
   }
   const farmRes = computeFarmResources(s, mapTerrain);
-  let bossDuelDist = -1;
-  if (intel && !intel.routVictoryOnly) {
-    for (const ev of [...(intel.duels ?? []), ...(intel.adjEvents ?? [])]) {
-      if (!isBattleEndingEvent(ev, s, victorySlot)) continue;
-      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
-      if (!rival) continue;
-      for (const u of s.ours) {
-        if (ev.actorOfficer !== 0x400 && ev.actorOfficer !== u.officer) continue;
-        if (ratio(u) < 0.45) continue;
-        const d = dist(u, rival);
-        if (bossDuelDist < 0 || d < bossDuelDist) bossDuelDist = d;
-      }
-    }
-  }
+  const bossDuelDist = computeBossDuelDist(s, intel, victorySlot);
   const activeSlots: number[] = [];
   for (let i = 0; i < UNIT_SLOTS; i++) {
     if (units[i].status === Status.Field) activeSlots.push(i);
@@ -1990,8 +2000,7 @@ function runSingleRollout(
     //    Always wins on escape-only stages; on dual-victory stages, avoid premature exit while healthy & farming,
     //    but allow emergency escape victory during snapInFinish or severe squad crisis so we NEVER lose by timeout!
     const snapCombatCrisis =
-      (snap.initPlayerCount <= 3 && snap.initEnemyCount >= snap.initPlayerCount + 2) ||
-      (snap.initPlayerCount <= 2 && snap.initEnemyCount >= 2);
+      isCombatCrisis(snap.initPlayerCount, snap.initEnemyCount);
     if (intel.exits.length > 0 && isInExitZone(intel, actorOffId, u.x, u.y)) {
       if (intel.preferredVictory === 'exit' || snapInFinish || snapCombatCrisis) {
         won = true;
@@ -2103,8 +2112,7 @@ function runSingleRollout(
 
   const allowEmergencyEscapeRoll =
     snapInFinish ||
-    (snap.initPlayerCount <= 3 && snap.initEnemyCount >= snap.initPlayerCount + 2) ||
-    (snap.initPlayerCount <= 2 && snap.initEnemyCount >= 2);
+    isCombatCrisis(snap.initPlayerCount, snap.initEnemyCount);
   let ply0EscapeIntent = false;
   if (allowEmergencyEscapeRoll && intel && intel.exits.length > 0 && (!snap.exitDistMap || snap.exitTarget !== null)) {
     const ex = intel.exits[0];
@@ -2611,10 +2619,15 @@ function runSingleRollout(
       if (atk >= 3 && keepFocusGuard) posScore -= (atk - 2) * 2_400 * wMul;
       if (!finalCrunch && keepFocusGuard && atk >= 3 && ratio(u) < 0.62) posScore -= (atk - 1) * 2_800 * wMul;
       if ((isLeader || isVip) && atk >= 1 && ratio(u) < 0.72) posScore -= atk * 2_400;
-      // Leader/VIP 1-turn burst immunity: even at 100% HP, standing in range of 3+ enemies or caster+melee overlap is lethal!
+      // Leader/VIP 1-turn burst immunity: use exact incomingDamageAt physics so 2+ strong cavalry or
+      // rain-boosted casters that can 1-turn-kill 유비/VIP beyond the horizon are penalized cleanly!
       if ((isLeader || isVip) && !finalCrunch) {
         if (atk >= 3) posScore -= (atk - 2) * 8_500;
         if (atk >= 2 && haz >= 20) posScore -= atk * 4_000;
+        if (atk >= 2) {
+          const inc = tmap.incomingDamageAt(u, u.x, u.y, idx);
+          if (inc >= u.troops * 0.95) posScore -= 28_000;
+        }
       }
       if (isSupport && atk >= 1 && !finalCrunch) posScore -= atk * 2_200;
 
@@ -2792,9 +2805,7 @@ function runSingleRollout(
               const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
               const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
               const exitFeasible = escapeTurnsNeeded <= remaining + 4;
-              const squadCollapsed =
-                (endPlayerCount <= 3 && endEnemyCount >= endPlayerCount + 2) ||
-                (endPlayerCount <= 2 && endEnemyCount >= 2);
+              const squadCollapsed = isCombatCrisis(endPlayerCount, endEnemyCount);
               const combatTooSlow = endCmd
                 ? endMinWalkCmdDist > remaining * 2.5 + 1 ||
                   (remaining <= Math.max(4, escapeTurnsNeeded + 1) && ratio(endCmd) > 0.45) ||
@@ -2863,7 +2874,7 @@ function runSingleRollout(
       const pu = units[slot];
       if (pu.status !== Status.Field) continue;
       if ((pu.flags & UnitFlag.Confused) !== 0) {
-        score -= slot === snap.leader || slot === snap.vipSlot ? 12_000 : 2_600;
+        score -= slot === snap.leader || slot === snap.vipSlot ? 24_000 : 2_600;
       }
     }
   }
@@ -3123,7 +3134,7 @@ export function evaluatePlanCandidates(
   return candidates.map((c) => evaluateCandidate(snap, c, st, depth, seeds));
 }
 
-function planSignature(
+export function planSignature(
   orders: Order[],
   actions: TacticAction[],
   itemActions: ItemAction[] = [],
@@ -3134,8 +3145,16 @@ function planSignature(
     .sort((a, b) => a.slot - b.slot)
     .map((o) => `${o.slot}:${o.mode}:${o.target}:${o.tx},${o.ty}`)
     .join(';');
-  const aKey = actions.map((a) => `${a.slot}#${a.tactic}>${a.target}`).join(',');
-  const iKey = itemActions.map((a) => `${a.slot}@${a.itemIdx}:${a.itemId}>${a.target}`).join(',');
+  const aKey = actions
+    .slice()
+    .sort((a, b) => a.slot - b.slot)
+    .map((a) => `${a.slot}#${a.tactic}>${a.target}`)
+    .join(',');
+  const iKey = itemActions
+    .slice()
+    .sort((a, b) => a.slot - b.slot)
+    .map((a) => `${a.slot}@${a.itemIdx}:${a.itemId}>${a.target}`)
+    .join(',');
   const mKey = preMoves
     .slice()
     .sort((a, b) => a.slot - b.slot)
@@ -3765,9 +3784,7 @@ function unitOrderChoices(
   const emptyClaimed = new Set<number>();
   const cells = reachableCells(u, s, terrain, occupied, emptyClaimed);
 
-  const combatCrisis =
-    (s.ours.length <= 3 && s.enemies.length >= s.ours.length + 2) ||
-    (s.ours.length <= 2 && s.enemies.length >= 2);
+  const combatCrisis = isCombatCrisis(s.ours.length, s.enemies.length);
 
   // 0) Exit objective choices (always on escape-only stages, AND as emergency fallback in inFinish or squad crisis on dual-victory stages!)
   if ((stageIntel?.preferredVictory === 'exit' || inFinish || combatCrisis) && stageIntel && stageIntel.exits.length > 0) {
@@ -4755,9 +4772,7 @@ function buildMacroPlans(
     push('전원 유인 대기', baitOrders);
   }
 
-  const combatCrisisMacro =
-    (s.ours.length <= 3 && s.enemies.length >= s.ours.length + 2) ||
-    (s.ours.length <= 2 && s.enemies.length >= 2);
+  const combatCrisisMacro = isCombatCrisis(s.ours.length, s.enemies.length);
 
   // 5) Leader safe retreat + frontline attack nearest
   if (leader && s.ours.some((u) => u.slot === leader.slot)) {
@@ -4874,20 +4889,7 @@ function buildMacroPlans(
     (farmResMacro.hasBand && farmResMacro.bandPotential > 0) ||
     (s.ours.length >= 2 && farmResMacro.farmableMp >= 12) ||
     farmResMacro.chipFarmReady;
-  let bossDuelDistMacro = -1;
-  if (stageIntel && !stageIntel.routVictoryOnly) {
-    for (const ev of [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])]) {
-      if (!isBattleEndingEvent(ev, s, victorySlot)) continue;
-      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
-      if (!rival) continue;
-      for (const u of s.ours) {
-        if (ev.actorOfficer !== 0x400 && ev.actorOfficer !== u.officer) continue;
-        if (ratio(u) < 0.45) continue;
-        const d = dist(u, rival);
-        if (bossDuelDistMacro < 0 || d < bossDuelDistMacro) bossDuelDistMacro = d;
-      }
-    }
-  }
+  const bossDuelDistMacro = computeBossDuelDist(s, stageIntel, victorySlot);
   const dynFinishMacro = computeDynamicFinishTurns(
     cmd && s.ours.length ? s.ours.reduce((acc, u) => acc + dist(u, cmd), 0) / s.ours.length : 0,
     cmd && s.ours.length ? Math.min(...s.ours.map((u) => dist(u, cmd))) : 0,
@@ -5502,7 +5504,9 @@ function buildMacroPlans(
         return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 고방어 지형 사수` };
       }
       claimed.add(best.idx);
-      const useMoveOnly = isRear || dist(best, closest) > dist(u, closest);
+      const movingAwayFromAll =
+        coverPool.every((e) => dist(best, e) >= dist(u, e)) && dist(best, closest) > dist(u, closest);
+      const useMoveOnly = isRear || movingAwayFromAll;
       return {
         slot: u.slot,
         mode: useMoveOnly ? MODE_MOVE_ONLY : MODE_MOVE,
@@ -6281,11 +6285,19 @@ export function planTurn(
   record(basePlan, baseEval1);
 
   const stageADeadline = t0 + Math.max(45, budgetMs * 0.55);
+  const seenMacroSig = new Set<string>([
+    planSignature(basePlan.orders, basePlan.actions, basePlan.itemActions, basePlan.preMoves),
+  ]);
+  let evaluatedMacros = 0;
   for (let mi = 0; mi < macros.length; mi++) {
     const p = macros[mi];
-    if (nowMs() >= deadline || (mi >= 8 && nowMs() >= stageADeadline)) break;
+    const mSig = planSignature(p.orders, p.actions, p.itemActions, p.preMoves);
+    if (seenMacroSig.has(mSig)) continue;
+    seenMacroSig.add(mSig);
+    if (nowMs() >= deadline || (evaluatedMacros >= 8 && nowMs() >= stageADeadline)) break;
     const ev = evalMemo(p, 1, fastSeeds);
     record(p, ev);
+    evaluatedMacros++;
   }
   scored.sort((a, b) => b.eval.score - a.eval.score);
 
@@ -6322,17 +6334,100 @@ export function planTurn(
     return minEnemyDist(s, a) - minEnemyDist(s, b);
   });
 
-  // Collision-safe PreMove occupied helper
-  const occupiedWithPreMoves = (plan: CandidatePlan, excludeSlot: number): Set<number> => {
-    const occ = new Set<number>(occupied);
-    for (const pm of plan.preMoves) {
-      if (pm.slot === excludeSlot) continue;
-      occ.add(pm.y * s.width + pm.x);
+  // Precompute per-unit order & item candidates ONCE per planTurn (eliminates 80%+ redundant reachableCells/tmap scans across sweeps, pairs & LNS!)
+  const cachedOrderChoices = new Map<number, Order[]>();
+  const cachedItemChoices = new Map<number, (ItemAction | null)[]>();
+  const orderKey = (o: Order) => `${o.mode}:${o.target}:${o.tx},${o.ty}`;
+  const getOrderChoices = (u: BattleUnit, curOrder: Order): Order[] => {
+    let baseList = cachedOrderChoices.get(u.slot);
+    if (!baseList) {
+      baseList = unitOrderChoices(
+        s,
+        u,
+        snap.terrain,
+        tmap,
+        curOrder,
+        occupied,
+        snap.stageIntel,
+        snap.victorySlot,
+        inFinish,
+        Boolean(st.farming),
+        snap.vipSlot,
+        snap.exitDistMap,
+        snap.exitTarget,
+        snap.cmdDistMap,
+      );
+      cachedOrderChoices.set(u.slot, baseList);
+      return baseList;
     }
-    return occ;
+    const curKey = orderKey(curOrder);
+    if (baseList.length > 0 && orderKey(baseList[0]) === curKey) return baseList;
+    const out: Order[] = [curOrder];
+    for (const o of baseList) {
+      if (orderKey(o) !== curKey) out.push(o);
+    }
+    return out;
+  };
+  const getItemChoices = (u: BattleUnit): (ItemAction | null)[] => {
+    let list = cachedItemChoices.get(u.slot);
+    if (!list) {
+      list = unitItemChoices(s, u, snap.vipSlot, tmap, snap.terrain, Boolean(st.farming), inFinish);
+      cachedItemChoices.set(u.slot, list);
+    }
+    return list;
   };
 
-  // Coordinate ascent helper at a given depth/seeds (orders + tactics + items + Move-then-Heal/Item)
+  // Guaranteed-diversity promotion for Depth 2/3/4: keeps top-score candidates AND reserves 1 slot for the
+  // safest zero-death leader/VIP plan whenever the top plan shows any leader/VIP risk, so Depth-1 myopic
+  // plans never crowd out safe retreats before Depth 2/3 can spot multi-turn lethal traps!
+  const selectDiverseTopK = <T extends { plan: CandidatePlan; eval: RolloutSummary }>(
+    pool: T[],
+    k: number,
+  ): T[] => {
+    const out: T[] = [];
+    const used = new Set<string>();
+    const addItem = (item: T | undefined) => {
+      if (!item) return;
+      const sig = planSignature(item.plan.orders, item.plan.actions, item.plan.itemActions, item.plan.preMoves);
+      if (used.has(sig)) return;
+      used.add(sig);
+      out.push(item);
+    };
+    const top = pool[0];
+    const topLeaderAtRisk = Boolean(top && (top.eval.leaderDeathRate > 0 || top.eval.worstLeaderMinHpRatio < 0.55));
+    const needsSafetyReserve = k >= 4 && topLeaderAtRisk;
+    const coreCount = needsSafetyReserve ? k - 1 : k;
+    for (const item of pool) {
+      if (out.length >= coreCount) break;
+      addItem(item);
+    }
+    if (needsSafetyReserve) {
+      let safest: T | undefined;
+      let safestKey = -Infinity;
+      for (const item of pool) {
+        if (item.eval.leaderDeathRate > 0) continue;
+        const sig = planSignature(item.plan.orders, item.plan.actions, item.plan.itemActions, item.plan.preMoves);
+        if (used.has(sig)) continue;
+        // When leader is at risk, prioritize leader survival first; otherwise promote the best low-damage defensive plan
+        // so Depth-1-myopic aggressive plans cannot crowd out high-DEF positional plays before Depth 2!
+        const key = topLeaderAtRisk
+          ? item.eval.worstLeaderMinHpRatio * 100_000 - item.eval.avgAllyDeaths * 120_000 - item.eval.avgAllyDmg * 4 + item.eval.score * 0.1
+          : item.eval.worstLeaderMinHpRatio * 40_000 - item.eval.avgAllyDeaths * 80_000 - item.eval.avgAllyDmg * 12 + item.eval.score * 0.4;
+        if (key > safestKey) {
+          safestKey = key;
+          safest = item;
+        }
+      }
+      addItem(safest);
+    }
+    for (const item of pool) {
+      if (out.length >= k) break;
+      addItem(item);
+    }
+    return out;
+  };
+
+  // Coordinate ascent helper at a given depth/seeds (orders + tactics + items)
   const refinePlan = (
     start: { plan: CandidatePlan; eval: RolloutSummary },
     depth: number,
@@ -6351,22 +6446,7 @@ export function planTurn(
         const idx = curPlan.orders.findIndex((o) => o.slot === u.slot);
         if (idx < 0) continue;
 
-        const choices = unitOrderChoices(
-          s,
-          u,
-          snap.terrain,
-          tmap,
-          curPlan.orders[idx],
-          occupied,
-          snap.stageIntel,
-          snap.victorySlot,
-          inFinish,
-          Boolean(st.farming),
-          snap.vipSlot,
-          snap.exitDistMap,
-          snap.exitTarget,
-          snap.cmdDistMap,
-        );
+        const choices = getOrderChoices(u, curPlan.orders[idx]);
         for (const ch of choices) {
           if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
           const trial = clonePlan(curPlan);
@@ -6376,11 +6456,19 @@ export function planTurn(
             trial.preMoves = trial.preMoves.filter((m) => m.slot !== u.slot);
           }
           const ev = evalMemo(trial, depth, seeds, curEval.leaderDeathRate === 0);
-          if (ev.score > curEval.score + 5) {
+          const passiveToActiveTie =
+            (curPlan.orders[idx].mode === MODE_HOLD || curPlan.orders[idx].mode === MODE_MOVE_ONLY) &&
+            (ch.mode === MODE_MOVE || ch.mode === MODE_ATTACK) &&
+            u.slot !== s.leader &&
+            u.slot !== snap.vipSlot &&
+            u.cls !== CLASS_BAND &&
+            u.cls !== CLASS_SUPPLY &&
+            ratio(u) >= 0.45 &&
+            ev.score >= curEval.score;
+          if (ev.score > curEval.score + 5 || passiveToActiveTie) {
             curPlan = trial;
             curEval = ev;
             improved = true;
-            if (depth === 1) record(curPlan, curEval);
           }
         }
 
@@ -6406,13 +6494,12 @@ export function planTurn(
               curPlan = trial;
               curEval = ev;
               improved = true;
-              if (depth === 1) record(curPlan, curEval);
             }
           }
         }
 
         // Standing healing & non-lethal tactic-book item choices (never emit RAM-teleport preMoves that desync VRAM sprite layers!)
-        const itemChoices = unitItemChoices(s, u, snap.vipSlot, tmap, snap.terrain, Boolean(st.farming), inFinish);
+        const itemChoices = getItemChoices(u);
         if (itemChoices.length > 1) {
           for (const ia of itemChoices) {
             if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
@@ -6428,7 +6515,6 @@ export function planTurn(
               curPlan = trial;
               curEval = ev;
               improved = true;
-              if (depth === 1) record(curPlan, curEval);
             }
           }
         }
@@ -6447,22 +6533,7 @@ export function planTurn(
     const curTac = plan.actions.find((a) => a.slot === u.slot) ?? null;
     const curItem = plan.itemActions.find((ia) => ia.slot === u.slot) ?? null;
     const moves: UnitMove[] = [{ order: curOrder, tactic: curTac, item: curItem, preMove: null }];
-    const orderChoices = unitOrderChoices(
-      s,
-      u,
-      snap.terrain,
-      tmap,
-      curOrder,
-      occupied,
-      snap.stageIntel,
-      snap.victorySlot,
-      inFinish,
-      Boolean(st.farming),
-      snap.vipSlot,
-      snap.exitDistMap,
-      snap.exitTarget,
-      snap.cmdDistMap,
-    );
+    const orderChoices = getOrderChoices(u, curOrder);
     for (const o of orderChoices.slice(1, maxMoves)) {
       moves.push({ order: o, tactic: o.mode === MODE_MOVE_ONLY ? null : curTac, item: curItem, preMove: null });
     }
@@ -6470,7 +6541,7 @@ export function planTurn(
     for (const t of tacChoices.slice(1, 3)) {
       if (t) moves.push({ order: curOrder, tactic: t, item: null, preMove: null });
     }
-    const itemChoices = unitItemChoices(s, u, snap.vipSlot, tmap, snap.terrain, Boolean(st.farming), inFinish);
+    const itemChoices = getItemChoices(u);
     for (const ia of itemChoices.slice(1, 2)) {
       if (ia) moves.push({ order: curOrder, tactic: null, item: ia, preMove: null });
     }
@@ -6661,7 +6732,7 @@ export function planTurn(
 
   // Stage C: Iterative Deepening -> Depth 2 (4 ply = 2 full turns)
   if (maxDepth >= 2 && nowMs() < deadline - 25) {
-    const topK = scored.slice(0, budgetMs >= 8000 ? 8 : 6);
+    const topK = selectDiverseTopK(scored, budgetMs >= 8000 ? 8 : 6);
     const baseSig = planSignature(basePlan.orders, basePlan.actions, basePlan.itemActions, basePlan.preMoves);
     if (!topK.some((e) => e.sig === baseSig)) {
       topK.push({ plan: basePlan, eval: baseEval1, sig: baseSig });
@@ -6679,7 +6750,7 @@ export function planTurn(
       bestEval = d2Results[0].eval;
       baselineEval = evalMemo(basePlan, 2, deepSeeds);
       finalists.length = 0;
-      for (const r of d2Results.slice(0, 4)) pushFinalist(r.plan, r.eval);
+      for (const r of selectDiverseTopK(d2Results, 4)) pushFinalist(r.plan, r.eval);
 
       const stageD2Share = maxDepth >= 4 ? 0.48 : 0.72;
       const stageD2Deadline = t0 + budgetMs * stageD2Share;
@@ -6692,7 +6763,12 @@ export function planTurn(
           budgetMs >= 5000 ? t0 + budgetMs * (stageD2Share - 0.08) : stageD2Deadline,
           1,
         );
-        if (refined2.eval.score > bestEval.score) {
+        if (
+          refined2.eval.score > bestEval.score ||
+          (refined2.eval.score === bestEval.score &&
+            planSignature(refined2.plan.orders, refined2.plan.actions, refined2.plan.itemActions, refined2.plan.preMoves) !==
+              planSignature(bestPlan.orders, bestPlan.actions, bestPlan.itemActions, bestPlan.preMoves))
+        ) {
           bestPlan = refined2.plan;
           bestEval = refined2.eval;
           d2Results.unshift(refined2);
@@ -6718,7 +6794,7 @@ export function planTurn(
 
       // Stage D: Iterative Deepening -> Depth 3 (6 ply = 3 full turns)
       if (maxDepth >= 3 && nowMs() < deadline - 40) {
-        const topD3 = d2Results.slice(0, budgetMs >= 8000 ? 5 : 4);
+        const topD3 = selectDiverseTopK(d2Results, budgetMs >= 8000 ? 5 : 4);
         const d3Results: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
         for (const item of topD3) {
           if (nowMs() >= deadline) break;
@@ -6731,7 +6807,7 @@ export function planTurn(
           bestPlan = d3Results[0].plan;
           bestEval = d3Results[0].eval;
           finalists.length = 0;
-          for (const r of d3Results.slice(0, 4)) pushFinalist(r.plan, r.eval);
+          for (const r of selectDiverseTopK(d3Results, 4)) pushFinalist(r.plan, r.eval);
           const stageD3Deadline = maxDepth >= 4 ? t0 + budgetMs * 0.68 : deadline - 35;
           if (nowMs() < stageD3Deadline) {
             const refined3 = refinePlan(
@@ -6755,7 +6831,7 @@ export function planTurn(
 
           // Stage E: Iterative Deepening -> Depth 4 (8 ply = 4 full turns, up to 7-seed ultra verification)
           if (maxDepth >= 4 && nowMs() < deadline - 80) {
-            const topD4 = d3Results.slice(0, budgetMs >= 12000 ? 5 : 4);
+            const topD4 = selectDiverseTopK(d3Results, budgetMs >= 12000 ? 5 : 4);
             const d4Results: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
             for (const item of topD4) {
               if (nowMs() >= deadline - 25) break;
@@ -6768,7 +6844,7 @@ export function planTurn(
               bestPlan = d4Results[0].plan;
               bestEval = d4Results[0].eval;
               finalists.length = 0;
-              for (const r of d4Results.slice(0, 4)) pushFinalist(r.plan, r.eval);
+              for (const r of selectDiverseTopK(d4Results, 4)) pushFinalist(r.plan, r.eval);
 
               const stageD4AscentEnd = budgetMs >= 8000 ? t0 + budgetMs * 0.8 : deadline - 45;
               if (nowMs() < stageD4AscentEnd) {
