@@ -460,11 +460,11 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       if (r.trigger === 7 || (r.trigger === 12 && victoryOfficer !== null && r.p1 === victoryOfficer)) {
         hasTargetDefeatedVictory = true;
         if (bonusExp > combatVictoryBonusExp) combatVictoryBonusExp = bonusExp;
-      } else if (r.trigger === 6) {
+      } else if (r.trigger === 6 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
         const x = r.p2 & 0xff;
         const y = (r.p2 >> 8) & 0xff;
         exits.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, teamBonusExp: bonusExp });
-      } else if (r.trigger === 11) {
+      } else if (r.trigger === 11 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
         const x1 = r.p2 & 0xff;
         const y1 = (r.p2 >> 8) & 0xff;
         const x2 = r.p3 & 0xff;
