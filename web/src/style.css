@@ -1,41 +1,645 @@
 :root {
-  --bg: #f4f1ea; --fg: #1d1b16; --muted: #6b665a; --accent: #8a2c1d; --panel: #fffdf8; --border: #d9d2c3;
+  --bg: #f4f1ea;
+  --fg: #1d1b16;
+  --muted: #6b665a;
+  --accent: #8a2c1d;
+  --accent-soft: rgba(138, 44, 29, 0.1);
+  --accent-border: rgba(138, 44, 29, 0.35);
+  --panel: #fffdf8;
+  --surface: #ece6d8;
+  --border: #d9d2c3;
+  --shadow: 0 8px 24px rgba(29, 27, 22, 0.08);
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --bg: #16140f; --fg: #ece6d8; --muted: #a39c8b; --accent: #e07a5f; --panel: #201d17; --border: #3a352b; }
+  :root:not([data-theme="light"]) {
+    --bg: #16140f;
+    --fg: #ece6d8;
+    --muted: #a39c8b;
+    --accent: #e07a5f;
+    --accent-soft: rgba(224, 122, 95, 0.14);
+    --accent-border: rgba(224, 122, 95, 0.42);
+    --panel: #201d17;
+    --surface: #2a251d;
+    --border: #3a352b;
+    --shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+  }
 }
+
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
 a { color: var(--accent); }
 header { display: flex; gap: 16px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 header span { color: var(--muted); flex: 1; }
-button, .btn { font: inherit; padding: 6px 14px; border: 1px solid var(--border); background: var(--panel); color: var(--fg); border-radius: 6px; cursor: pointer; display: inline-block; }
+button, .btn {
+  font: inherit;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--fg);
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-block;
+}
 .btn:hover, button:hover { border-color: var(--accent); }
-.picker { max-width: 560px; margin: 48px auto; padding: 24px; border: 2px dashed var(--border); border-radius: 12px; background: var(--panel); text-align: center; }
+.picker {
+  max-width: 560px;
+  margin: 48px auto;
+  padding: 28px 24px;
+  border: 2px dashed var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  text-align: center;
+  box-shadow: var(--shadow);
+}
+.picker h2 { margin: 0 0 8px; font-size: 18px; }
+.picker p { color: var(--muted); margin: 0 0 16px; }
+.picker .ui-btn, .picker .btn { margin: 0 4px; }
 .picker.drag { border-color: var(--accent); }
-.picker .error { color: var(--accent); min-height: 1.5em; }
-body.play #dos { width: 100%; height: calc(100vh - 92px); }
-.codehelp { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 16px; border-bottom: 1px solid var(--border); font-size: 14px; }
-.codehelp .keys button { padding: 2px 8px; margin-right: 2px; }
-.codehelp .picked { font-size: 18px; letter-spacing: 2px; min-width: 3em; }
-.codehelp .code { font-size: 18px; color: var(--accent); min-width: 4em; }
-.autohelp { padding: 6px 16px; border-bottom: 1px solid var(--border); font-size: 14px; }
+.picker .error { color: var(--accent); min-height: 1.5em; margin-top: 12px; margin-bottom: 0; }
+
 main { max-width: 860px; margin: 0 auto; padding: 24px 16px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
 .card { border: 1px solid var(--border); background: var(--panel); border-radius: 10px; padding: 16px; text-decoration: none; color: var(--fg); }
 .card h3 { margin: 0 0 6px; color: var(--accent); }
 canvas.game { image-rendering: pixelated; background: #000; max-width: 100%; }
 
-.customai { padding: 6px 16px; border-bottom: 1px solid var(--border); font-size: 14px; }
-.customai label { margin-right: 8px; }
-.customai .ailog { max-height: 160px; overflow-y: auto; font-size: 13px; white-space: pre-wrap; }
-.customai .ailog > div { padding: 2px 0; border-top: 1px solid var(--border); }
-.customai .aiprompts { margin: 4px 0; }
-.customai .aiprompt { width: 100%; box-sizing: border-box; margin-top: 4px; font: inherit; }
-.customai .airow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
-.customai .aikey { flex: 1 1 220px; min-width: 0; font: inherit; }
-.customai .aigens, .customai .aibudget { font: inherit; padding: 4px 8px; border: 1px solid var(--border); background: var(--panel); color: var(--fg); border-radius: 6px; margin-right: 6px; }
-.customai .aistatus { font-size: 13px; margin-top: 2px; }
-.customai .aijson { font-size: 12px; max-height: 160px; overflow: auto; margin: 2px 0; }
-.customai .aisettings { font: inherit; font-size: 13px; white-space: pre-wrap; margin: 2px 0; }
+/* ── Classic Play Page Shell ─────────────────────────────────────────────── */
+body.play {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+}
+body.play #dos {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: auto;
+  background: #000;
+}
+body.play [hidden] { display: none !important; }
+
+/* Unified buttons & selects (immune to js-dos DaisyUI/Tailwind preflight) */
+body.play .ui-btn,
+body.play .ui-select,
+body.play .ui-tab {
+  font: 500 13px/1.25 inherit;
+  letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+body.play .ui-btn:hover,
+body.play .ui-select:hover,
+body.play .ui-tab:hover {
+  border-color: var(--accent-border);
+  background: var(--surface);
+}
+body.play .ui-btn:focus-visible,
+body.play .ui-select:focus-visible,
+body.play .ui-tab:focus-visible,
+body.play summary:focus-visible,
+body.play textarea:focus-visible,
+body.play input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+body.play .ui-btn:disabled,
+body.play .ui-select:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+body.play .ui-btn-sm {
+  height: 27px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  border-radius: 6px;
+}
+body.play .ui-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+body.play .ui-btn-ghost:hover {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--fg);
+}
+body.play .ui-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+body.play .ui-btn-primary:hover {
+  filter: brightness(1.08);
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+body.play .ui-btn-danger {
+  background: #b8332a;
+  border-color: #b8332a;
+  color: #fff;
+}
+body.play .ui-btn.is-active,
+body.play .ui-tab.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+body.play .ui-select {
+  appearance: auto;
+  padding: 0 8px;
+  font-weight: 500;
+}
+body.play .ui-select-sm {
+  height: 27px;
+  font-size: 12.5px;
+  border-radius: 6px;
+}
+
+/* Header */
+body.play .play-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 14px;
+  min-height: 42px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+body.play .header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+body.play .brand {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--fg);
+  text-decoration: none;
+  white-space: nowrap;
+}
+body.play .brand:hover { color: var(--accent); }
+body.play .mode-tag {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+body.play .header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Startup Code Helper Bar */
+body.play .codehelp {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 14px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+body.play .codehelp-label {
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+body.play .codehelp-label b { color: var(--fg); font-weight: 600; }
+body.play .codehelp .keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+body.play .codehelp .keys button {
+  font: 600 13px/1 inherit;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+body.play .codehelp .keys button:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+body.play .codehelp-out {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  height: 26px;
+}
+body.play .codehelp .picked {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 2px;
+  min-width: 3.4em;
+  text-align: center;
+}
+body.play .codehelp .arrow { color: var(--muted); font-size: 12px; }
+body.play .codehelp .code {
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  min-width: 2.8em;
+}
+body.play .codehelp .codeclose { margin-left: auto; }
+
+/* Unified AI Control Bar */
+body.play .customai {
+  position: relative;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 5;
+}
+body.play .ai-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  min-height: 42px;
+  flex-wrap: wrap;
+}
+body.play .ai-primary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+body.play .ai-subcontrols {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  transition: opacity 150ms ease;
+}
+body.play .customai[data-ai-off="1"] .ai-subcontrols {
+  opacity: 0.48;
+}
+
+/* Tactile toggle switch for 커스텀 AI */
+body.play .ai-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  cursor: pointer;
+  user-select: none;
+  padding: 0 4px 0 0;
+}
+body.play .ai-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+body.play .ai-switch .switch-track {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: var(--border);
+  transition: background-color 160ms ease;
+  flex-shrink: 0;
+}
+body.play .ai-switch .switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 160ms ease;
+}
+body.play .ai-switch input:checked + .switch-track {
+  background: var(--accent);
+}
+body.play .ai-switch input:checked + .switch-track::after {
+  transform: translateX(15px);
+}
+body.play .ai-switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+body.play .ai-switch .switch-label {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--fg);
+}
+
+/* Toggle chip for 선견 수읽기 */
+body.play .ai-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  margin: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+body.play .ai-chip input {
+  accent-color: var(--accent);
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+body.play .ai-chip:has(input:checked) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--fg);
+}
+
+/* Labeled select fields (수읽기 / 속도) */
+body.play .ai-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+}
+body.play .ai-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+body.play .ai-field .ui-select {
+  height: 28px;
+  font-size: 12.5px;
+}
+
+/* Live planning indicator */
+body.play .ailive {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+body.play .ailive:empty { display: none; }
+body.play .ailive.is-busy {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* Right-side Drawer Tabs */
+body.play .ai-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+body.play .ui-tab {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+body.play .ui-tab-icon {
+  width: 28px;
+  padding: 0;
+  font-weight: 700;
+  color: var(--muted);
+}
+body.play .aistrategy-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 1px 6px;
+  border-radius: 999px;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.play .ailog-count {
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--surface);
+  color: var(--fg);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+body.play .ui-tab.is-active .ailog-count {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* Collapsible Drawer Panels */
+body.play .ai-drawer {
+  padding: 12px 14px;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.03);
+  max-height: 44vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+body.play .drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+body.play .drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+body.play .drawer-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+body.play .drawer-summary {
+  font-size: 12.5px;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+body.play .drawer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+body.play .airow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+body.play .ai-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  margin: 0 2px;
+}
+body.play .aiprompt {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--fg);
+  font: 13px/1.45 inherit;
+  resize: vertical;
+  min-height: 52px;
+}
+body.play .aikey {
+  flex: 1 1 240px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--fg);
+  font: 12.5px/1 inherit;
+}
+body.play .aistatus {
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--fg);
+}
+body.play .aistatus:empty { display: none; }
+
+body.play .aidetails summary,
+body.play .aidetails-sub summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+  padding: 2px 0;
+  list-style-position: inside;
+}
+body.play .aidetails summary:hover,
+body.play .aidetails-sub summary:hover { color: var(--fg); }
+body.play .aisettings,
+body.play .aijson {
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 4px 0 0;
+  max-height: 150px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+/* Command Log Drawer */
+body.play .ailog {
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Apple SD Gothic Neo", monospace;
+  white-space: pre-wrap;
+}
+body.play .ailog:empty::before {
+  content: "아직 기록이 없습니다. 전투 중 자동전투를 켜면 턴별 수읽기와 명령이 여기에 표시됩니다.";
+  display: block;
+  padding: 16px 12px;
+  color: var(--muted);
+  font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+  text-align: center;
+}
+body.play .ailog > div {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+}
+body.play .ailog > div:first-child {
+  border-top: none;
+}
+
+/* Help Drawer */
+body.play .help-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+body.play .help-list b { color: var(--fg); font-weight: 600; }
+
+@media (max-width: 780px) {
+  body.play .play-header,
+  body.play .ai-toolbar,
+  body.play .codehelp { padding: 6px 10px; }
+  body.play .mode-tag { display: none; }
+  body.play .ai-tabs { margin-left: 0; }
+}

@@ -150,24 +150,55 @@ function setupCodeHelper(files: GameFiles) {
     picked.length = 0;
     render();
   };
-  panel.hidden = false;
+  const toggleBtn = document.getElementById('codetoggle') as HTMLButtonElement | null;
+  const closeBtn = panel.querySelector<HTMLButtonElement>('.codeclose');
+  const setOpen = (open: boolean) => {
+    panel.hidden = !open;
+    if (toggleBtn) {
+      toggleBtn.hidden = false;
+      toggleBtn.setAttribute('aria-pressed', String(open));
+      toggleBtn.classList.toggle('is-active', open);
+    }
+  };
+  if (toggleBtn) toggleBtn.onclick = () => setOpen(panel.hidden);
+  if (closeBtn) closeBtn.onclick = () => setOpen(false);
+  setOpen(true);
   render();
 }
 
 async function main() {
   const picker = document.getElementById('picker')!;
+  const base = import.meta.env.BASE_URL;
+  if (import.meta.env.DEV && new URLSearchParams(location.search).has('preview')) {
+    picker.hidden = true;
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = `${base}js-dos/js-dos.css`;
+    document.head.insertBefore(css, document.head.firstChild);
+    // Synthetic MAIN.EXE header with a valid 1000-entry code table at 0xA997 so setupCodeHelper runs identically.
+    const fakeMain = new Uint8Array(0xa997 + 2000);
+    for (let i = 0; i < 1000; i++) {
+      const code = (i * 7 + 123) % 1000;
+      fakeMain[0xa997 + 2 * i] = code & 0xff;
+      fakeMain[0xa997 + 2 * i + 1] = code >> 8;
+    }
+    const fakeFiles: GameFiles = new Map([['MAIN.EXE', fakeMain]]);
+    setupCodeHelper(fakeFiles);
+    startBridge(document.getElementById('customai')!, fakeFiles, () => null);
+    document.getElementById('dos')!.hidden = false;
+    return;
+  }
   const files = await getGameFiles(picker);
 
-  const base = import.meta.env.BASE_URL;
   const css = document.createElement('link');
   css.rel = 'stylesheet';
   css.href = `${base}js-dos/js-dos.css`;
-  document.head.appendChild(css);
+  // Insert BEFORE style.css so js-dos's bundled Tailwind/DaisyUI preflight never overrides our page UI.
+  document.head.insertBefore(css, document.head.firstChild);
   await loadScript(`${base}js-dos/js-dos.js`);
 
   setupCodeHelper(files);
   const patched = canPatchAutoBattle(files.get('MAIN.EXE')!);
-  document.getElementById('autohelp')!.hidden = !patched;
   const el = document.getElementById('dos')!;
   el.hidden = false;
   let ci: CommandInterface | null = null;
