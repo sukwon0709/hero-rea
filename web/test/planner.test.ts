@@ -1158,6 +1158,132 @@ describe('multi-turn lookahead planner', () => {
     expect(resFin.reason).toContain('[돌파]');
     expect(resFin.best.winRate).toBeGreaterThan(0.5);
   });
+
+  it('uses cavalry #18 견제 for +8 EXP farming when enemy morale > 45 and guards against routing low-morale spared enemies', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 11;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 10;
+    ds[0xe198] = 5;
+    ds[0xe199] = 26;
+    ds[0x3ad5] = 0b111; // slots 0..2
+
+    const putU = (
+      slot: number,
+      off: number,
+      x: number,
+      y: number,
+      cls: number,
+      lvl: number,
+      hp: number,
+      mp: number,
+      mode: number,
+      morale = 100,
+    ) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = morale;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 82;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    // Leader at (5,4), 군악대 at (6,4), Cavalry at (7,4) diagonally adjacent (3x3 range of #18 견제, non-melee) to static boss at (8,5)
+    putU(0, 1, 5, 4, 1, 15, 2200, 20, 7, 100);
+    putU(1, 2, 6, 4, 12, 15, 1600, 30, 7, 100);
+    putU(2, 3, 7, 4, 6, 15, 2100, 20, 7, 100); // cavalry
+    putU(15, 10, 8, 5, 0, 15, 2200, 0, 2, 100); // static boss on fortress, morale 100
+
+    const terrain = new Uint8Array(14 * 10);
+    terrain[5 * 14 + 8] = 13; // fortress under boss
+
+    const sHigh = parseState(file)!;
+    sHigh.learnTable.fill(0xff);
+    sHigh.learnTable[18 * 19 + 6] = 1; // cavalry 견제 (#18)
+    sHigh.learnTable[21 * 19 + 6] = 5; // cavalry 격려 (#21)
+    sHigh.learnTable[30 * 19 + 12] = 1; // 군악대 area heal (#30)
+
+    const resHigh = planTurn(sHigh, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2 });
+    const cavCastHigh = resHigh.actions.find((a) => a.slot === 2);
+    expect(cavCastHigh?.tactic).toBe(18);
+    expect(resHigh.best.winRate).toBe(0);
+
+    // Now drop boss morale to 20 (would rout if hit by #18 견제!) -> cavalry must NOT cast #18 on the spared boss!
+    ds[0xe2a2 + 15 * 14 + 0xc] = 20;
+    const sLow = parseState(file)!;
+    sLow.learnTable.fill(0xff);
+    sLow.learnTable[18 * 19 + 6] = 1;
+    sLow.learnTable[21 * 19 + 6] = 5;
+    sLow.learnTable[30 * 19 + 12] = 1;
+
+    const resLow = planTurn(sLow, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2 });
+    const cavCastLow = resLow.actions.find((a) => a.slot === 2 && a.tactic === 18);
+    expect(cavCastLow).toBeUndefined();
+  });
+
+  it('farms safe non-lethal chip-damage EXP on a fortress-regenerating static boss even with 0 MP and no 군악대', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 11;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 10;
+    ds[0xe198] = 5;
+    ds[0xe199] = 26;
+    ds[0x3ad5] = 0b11; // slots 0..1
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 1, 4, 5, 1, 16, 2300, 0, 7); // leader, 0 MP
+    putU(1, 2, 6, 5, 6, 12, 1900, 0, 7); // under-leveled cavalry, 0 MP
+    putU(15, 10, 8, 5, 0, 18, 2500, 0, 2); // full-HP static boss on fortress
+
+    const terrain = new Uint8Array(14 * 10);
+    terrain[5 * 14 + 8] = 13; // fortress under boss
+
+    const sChip = parseState(file)!;
+    sChip.learnTable.fill(0xff);
+
+    const res = planTurn(sChip, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2 });
+    expect(res.best.leaderDeathRate).toBe(0);
+    expect(res.best.avgAllyDeaths).toBe(0);
+    expect(res.best.winRate).toBe(0);
+    expect(res.best.avgExp).toBeGreaterThan(0);
+  });
 });
+
 
 
