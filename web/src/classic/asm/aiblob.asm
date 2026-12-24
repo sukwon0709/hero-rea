@@ -34,6 +34,7 @@ UNITBYTES   equ 14 * 15
 OFFICERS    equ 0x7a94
 OFF_SIZE    equ 0x2c
 OFF_CNT     equ 384
+BOPT        equ 0x7a84             ; battleOptions word: bits 0..3 speed (4=5속), 0x10 closeup off, 0x1000 skip enemy walk
 ACT_OFF     equ 1 + UNITBYTES      ; offset 211 in buf
 MAX_ACT     equ 15
 ACT_REC     equ 12
@@ -45,9 +46,14 @@ MAX_PKT     equ 1 + UNITBYTES + ACT_MAXB + ITEM_MAXB
 TIMEOUT     equ 655                ; timer ticks (18.2/s -> ~36s, supports up to 30s lookahead)
 
 entry:
+    mov [cs:dgroup_seg], ds
     test byte [0x3a3c], 1
-    jz .ret
+    jnz .ai_on
+    call restore_bopt              ; manual play: immediately restore original DS:0x7a84
+    retf
+.ai_on:
     call init_speed
+    call apply_bopt
     cmp byte [bp-3], 0
     jne .ret
     push si
@@ -164,23 +170,16 @@ entry:
     cmp al, 15
     jae .skip_act
     ; verify targetSlot < 45 and target status == Field before spending MP
-    xor dx, dx
-    mov dl, [cs:si + 3]            ; targetSlot
-    cmp dl, 45
+    mov al, [cs:si + 3]            ; targetSlot
+    cmp al, 45
     jae .skip_act
-    push ax                        ; save casterSlot
-    mov ax, dx
-    mov cl, 14
-    mul cl
-    add ax, UNITS
+    call unit_ptr
     mov bx, ax                     ; BX = &units[targetSlot]
-    pop ax                         ; restore casterSlot
     cmp byte [bx + 9], 2
     jne .skip_act
     ; verify caster status == Field, not Confused/Acted, and MP >= mpCost
-    mov cl, 14
-    mul cl
-    add ax, UNITS
+    mov al, [cs:si]                ; casterSlot
+    call unit_ptr
     mov di, ax                     ; DI = &units[casterSlot]
     cmp byte [di + 9], 2
     jne .skip_act
@@ -197,15 +196,8 @@ entry:
     mov dl, [cs:si + 2]            ; expAdd
     or dl, dl
     jz .apply_act
-    mov ax, [di]                   ; u16 caster officer id
-    cmp ax, OFF_CNT
-    jae .apply_act
-    push dx
-    mov cx, OFF_SIZE
-    mul cx
-    pop dx
-    add ax, OFFICERS
-    mov bx, ax                     ; BX = &officers[caster]
+    call off_ptr
+    jc .apply_act
     cmp byte [bx + 0x21], 99       ; level >= 99 -> no EXP
     jae .apply_act
     mov al, [bx + 0x22]            ; curExp
@@ -221,54 +213,18 @@ entry:
     cmp byte [cs:act_ok], 1
     jne .skip_act
 .apply_act:
-    xor ax, ax
     mov al, [cs:si + 3]            ; targetSlot
     cmp al, 45
     jae .skip_act
-    push ax                        ; save targetSlot for side check
-    mov cl, 14
-    mul cl
-    add ax, UNITS
+    mov dl, al                     ; DL = targetSlot
+    call unit_ptr
     mov di, ax                     ; DI = &units[targetSlot]
-    pop dx                         ; DL = targetSlot
     cmp byte [di + 9], 2
     jne .skip_act
     cmp dl, 15
     jae .act_enemy_only
     ; --- Ally target (slot < 15): ONLY positive heals/cures allowed (zero friendly-fire!) ---
-    mov ax, [di]                   ; u16 target officer id
-    cmp ax, OFF_CNT
-    jae .act_ally_morale
-    mov cx, OFF_SIZE
-    mul cx
-    add ax, OFFICERS
-    mov bx, ax                     ; BX = &officers[target]
-    mov dx, [cs:si + 4]            ; hpAdd
-    or dx, dx
-    jz .act_ally_morale
-    mov cx, [cs:si + 6]            ; maxHp
-    mov ax, [bx + 0x1e]
-    add ax, dx
-    jc .act_hp_cap
-    cmp ax, cx
-    jbe .act_hp_store
-.act_hp_cap:
-    mov ax, cx
-.act_hp_store:
-    mov [bx + 0x1e], ax
-.act_ally_morale:
-    mov al, [cs:si + 8]            ; moraleAdd
-    or al, al
-    jz .act_ally_clr
-    add al, [di + 0x0c]
-    jc .act_m_cap
-    cmp al, 100
-    jbe .act_m_store
-.act_m_cap:
-    mov al, 100
-.act_m_store:
-    mov [di + 0x0c], al
-.act_ally_clr:
+    call apply_hp_morale
     mov al, [cs:si + 11]           ; flagClr (e.g. 0x02 = cure Confused)
     or al, al
     jz .skip_act
@@ -314,7 +270,6 @@ entry:
 .item_loop:
     push cx
     push si
-    xor ax, ax
     mov al, [cs:si]                ; userSlot (0..14) or 0xfe (area continuation)
     cmp al, 0xfe
     je .item_cont
@@ -322,23 +277,16 @@ entry:
     cmp al, 15
     jae .skip_item
     ; verify targetSlot < 15 and target status == Field (2) before consuming item
-    xor dx, dx
-    mov dl, [cs:si + 3]            ; targetSlot
-    cmp dl, 15
+    mov al, [cs:si + 3]            ; targetSlot
+    cmp al, 15
     jae .skip_item
-    push ax                        ; save userSlot
-    mov ax, dx
-    mov cl, 14
-    mul cl
-    add ax, UNITS
+    call unit_ptr
     mov bx, ax                     ; BX = &units[targetSlot]
-    pop ax                         ; restore userSlot
     cmp byte [bx + 9], 2
     jne .skip_item
     ; check user status == Field (2) and neither Confused (0x02) nor Acted (0x80)
-    mov cl, 14
-    mul cl
-    add ax, UNITS
+    mov al, [cs:si]                ; userSlot
+    call unit_ptr
     mov di, ax                     ; DI = &units[userSlot]
     cmp byte [di + 9], 2
     jne .skip_item
@@ -349,16 +297,10 @@ entry:
     mov dl, [cs:si + 1]            ; itemIdx
     cmp dl, 8
     jae .skip_item
-    mov ax, [di]                   ; u16 user officer id
-    cmp ax, OFF_CNT
-    jae .skip_item
-    mov cx, OFF_SIZE
-    push dx                        ; mul cx clobbers DX
-    mul cx
-    pop dx
-    add ax, OFFICERS + 0x23
-    add ax, dx
-    mov bx, ax                     ; BX = &officers[user].items[itemIdx]
+    call off_ptr
+    jc .skip_item
+    add bx, 0x23
+    add bx, dx                     ; BX = &officers[user].items[itemIdx]
     mov al, [cs:si + 2]            ; expected itemId
     cmp byte [bx], al
     jne .skip_item
@@ -371,50 +313,14 @@ entry:
     cmp byte [cs:item_ok], 1
     jne .skip_item
 .apply_heal:
-    xor ax, ax
     mov al, [cs:si + 3]            ; targetSlot
     cmp al, 15
     jae .skip_item
-    mov cl, 14
-    mul cl
-    add ax, UNITS
+    call unit_ptr
     mov di, ax                     ; DI = &units[targetSlot]
     cmp byte [di + 9], 2
     jne .skip_item
-    mov ax, [di]                   ; u16 target officer id
-    cmp ax, OFF_CNT
-    jae .skip_item
-    mov cx, OFF_SIZE
-    mul cx
-    add ax, OFFICERS
-    mov bx, ax                     ; BX = &officers[target]
-    ; add hpAdd clamped to maxHp
-    mov dx, [cs:si + 4]            ; hpAdd
-    or dx, dx
-    jz .do_morale
-    mov cx, [cs:si + 6]            ; maxHp
-    mov ax, [bx + 0x1e]            ; curHp
-    add ax, dx
-    jc .hp_cap
-    cmp ax, cx
-    jbe .hp_store
-.hp_cap:
-    mov ax, cx
-.hp_store:
-    mov [bx + 0x1e], ax
-.do_morale:
-    mov al, [cs:si + 8]            ; moraleAdd
-    or al, al
-    jz .do_cure
-    add al, [di + 0x0c]            ; curMorale + moraleAdd
-    jc .morale_cap
-    cmp al, 100
-    jbe .morale_store
-.morale_cap:
-    mov al, 100
-.morale_store:
-    mov [di + 0x0c], al
-.do_cure:
+    call apply_hp_morale
     test byte [cs:si + 9], 1       ; bit 0 = clear Confused
     jz .skip_item
     and byte [di + 0x0a], 0xfd
@@ -444,6 +350,63 @@ entry:
 .ret:
     retf
 
+; Helper: AL = unit slot -> AX = UNITS + AL * 14. Preserves BX, CX, DX, SI, DI, DS, ES.
+unit_ptr:
+    mov ah, 14
+    mul ah
+    add ax, UNITS
+    ret
+
+; Helper: DI = &units[slot], DS = DGROUP -> BX = &officers[id] (CF=1 if id >= OFF_CNT).
+; Preserves CX, DX, SI, DI, DS, ES.
+off_ptr:
+    mov ax, [di]
+    cmp ax, OFF_CNT
+    jae .op_bad
+    push dx
+    mov bx, OFF_SIZE
+    mul bx
+    pop dx
+    add ax, OFFICERS
+    mov bx, ax
+    clc
+    ret
+.op_bad:
+    stc
+    ret
+
+; Helper: applies clamped u16 hpAdd ([cs:si+4]/[cs:si+6]) and u8 moraleAdd ([cs:si+8]) to target DI.
+apply_hp_morale:
+    call off_ptr
+    jc .ahm_mor
+    mov dx, [cs:si + 4]            ; hpAdd
+    or dx, dx
+    jz .ahm_mor
+    mov cx, [cs:si + 6]            ; maxHp
+    mov ax, [bx + 0x1e]
+    add ax, dx
+    jc .ahm_hcap
+    cmp ax, cx
+    jbe .ahm_hsto
+.ahm_hcap:
+    mov ax, cx
+.ahm_hsto:
+    mov [bx + 0x1e], ax
+.ahm_mor:
+    mov al, [cs:si + 8]            ; moraleAdd
+    or al, al
+    jz .ahm_ret
+    add al, [di + 0x0c]
+    jc .ahm_mcap
+    cmp al, 100
+    jbe .ahm_msto
+.ahm_mcap:
+    mov al, 100
+.ahm_msto:
+    mov [di + 0x0c], al
+.ahm_ret:
+    ret
+
 ; Reads AIORDER.BIN into buf. CF set (and buf = 0xff) when it cannot be opened, else CX = bytes read.
 ; Keeps DS; uses AX, BX, DX.
 read_orders:
@@ -471,7 +434,7 @@ read_orders:
     pop ds
     ret
 
-; Installs INT 66h F0h/F1h speed-up wrapper once and reads 1-byte AISPEED (1..5; 1 = normal).
+; Installs INT 66h F0h/F1h + GRPDRV AH=1Ah speed-up wrappers once and reads 1-byte AISPEED (1..10; 1 = normal).
 ; Keeps DS, SI, DI, ES; uses AX, BX, CX, DX.
 init_speed:
     mov [cs:dgroup_seg], ds
@@ -483,7 +446,7 @@ init_speed:
     int 0x21
     mov ax, es
     or ax, bx
-    jz .no_hook                    ; no sound/timer driver installed
+    jz .try_grp                    ; no sound/timer driver installed
     mov [cs:orig66_off], bx
     mov [cs:orig66_seg], es
     push ds
@@ -493,7 +456,29 @@ init_speed:
     mov dx, int66_hook
     int 0x21
     pop ds
-.no_hook:
+.try_grp:
+    mov ax, 0x3518                 ; DOS get INT 18h vector (GRPDRV base) -> ES:BX
+    int 0x21
+    mov ax, es
+    or ax, bx
+    jz .no_grp
+    cmp byte [es:bx + 5], 0xea     ; vector + 5 must be jmp far <off>:<seg>
+    jne .no_grp
+    cmp word [es:bx + 10], 0x5247  ; 'GR' of "GRAPHIC DRIVER"
+    jne .no_grp
+    cmp word [es:bx + 12], 0x5041  ; 'AP' of "GRAPHIC DRIVER"
+    jne .no_grp
+    cli
+    mov [cs:grp_vec_off], bx
+    mov [cs:grp_vec_seg], es
+    mov ax, [es:bx + 6]
+    mov [cs:orig_grp_off], ax
+    mov ax, [es:bx + 8]
+    mov [cs:orig_grp_seg], ax
+    mov word [es:bx + 6], grp_hook
+    mov [es:bx + 8], cs
+    sti
+.no_grp:
     pop es
 .read_spd:
     push ds
@@ -512,7 +497,7 @@ init_speed:
     int 0x21
     cmp byte [speed_mul], 1
     jb .spd_clamp
-    cmp byte [speed_mul], 8
+    cmp byte [speed_mul], 10
     jbe .spd_out
 .spd_clamp:
     mov byte [speed_mul], 1
@@ -520,26 +505,53 @@ init_speed:
     pop ds
     ret
 
-; INT 66h wrapper: divides game wait countdowns (AH=F0h/F1h, AL!=0, BX=ticks) by speed_mul
-; with a fractional remainder accumulator ONLY while AI auto-battle (DS:0x3a3c bit 0) is active.
-; BGM/SFX (all other AH) and manual play (bit 0 == 0) chain untouched at normal 1x speed.
-int66_hook:
-    cmp ah, 0xf0
-    je .is_timer
-    cmp ah, 0xf1
-    jne .chain
-.is_timer:
-    test al, al                    ; AL == 0 reads remaining countdown; AL != 0 sets BX ticks
-    jz .chain
-    test bx, bx
-    jz .chain
+; Boosts in-game battleOptions (DS:0x7a84) during AI turbo and restores original options on 1x or manual play:
+;   speed_mul >= 2 -> move speed 5속 (low nibble = 4)
+;   speed_mul >= 3 -> closeup scenes OFF (bits 4..7 = 0x10)
+;   speed_mul >= 5 -> skip enemy walking animation (bit 12 = 0x1000)
+apply_bopt:
     cmp byte [cs:speed_mul], 1
-    jbe .chain
+    jbe restore_bopt
+    cmp byte [cs:bopt_saved], 0
+    jne .have_orig
+    mov ax, [BOPT]
+    mov [cs:orig_bopt], ax
+    mov byte [cs:bopt_saved], 1
+.have_orig:
+    mov ax, [cs:orig_bopt]
+    and al, 0xf0
+    or al, 0x04                    ; 5속 (2 sub-steps/tile)
+    cmp byte [cs:speed_mul], 3
+    jb .store_bopt
+    and al, 0x0f
+    or al, 0x10                    ; 전투 화면 안 본다
+    cmp byte [cs:speed_mul], 5
+    jb .store_bopt
+    or ah, 0x10                    ; 적의 이동 안 본다
+.store_bopt:
+    mov [BOPT], ax
+    ret
+
+restore_bopt:
+    cmp byte [cs:bopt_saved], 0
+    je .rb_ret
+    mov ax, [cs:orig_bopt]
+    mov [BOPT], ax
+    mov byte [cs:bopt_saved], 0
+.rb_ret:
+    ret
+
+; Scales BX by [cs:speed_mul] using fractional remainder word at [cs:si] ONLY while AI auto-battle is on.
+scale_bx:
+    test bx, bx
+    jz .sb_ret
+    cmp byte [cs:speed_mul], 1
+    jbe .sb_ret
     push ds
     mov ds, [cs:dgroup_seg]
-    test byte [0x3a3c], 1          ; active ONLY during AI 자동전투!
+    test byte [0x3a3c], 1
     pop ds
-    jz .chain
+    jz .sb_ret
     push ax
     push cx
     push dx
@@ -547,29 +559,115 @@ int66_hook:
     xor ch, ch
     mov cl, [cs:speed_mul]
     mov ax, bx
-    add ax, [cs:spd_rem]
+    add ax, [cs:si]
     adc dx, 0
     div cx                         ; AX = (BX + rem) / speed_mul, DX = new rem
-    mov [cs:spd_rem], dx
+    mov [cs:si], dx
     mov bx, ax
     pop dx
     pop cx
     pop ax
+.sb_ret:
+    ret
+
+; INT 66h wrapper: divides game wait countdowns (AH=F0h/F1h, AL!=0, BX=ticks) by speed_mul
+; ONLY while AI auto-battle (DS:0x3a3c bit 0) is active, and immediately restores DS:0x7a84 on exit.
+int66_hook:
+    cmp byte [cs:bopt_saved], 0
+    je .chk_timer
+    push ds
+    mov ds, [cs:dgroup_seg]
+    test byte [0x3a3c], 1
+    jnz .ai_on_66
+    push ax
+    call restore_bopt
+    pop ax
+.ai_on_66:
+    pop ds
+.chk_timer:
+    cmp ah, 0xf0
+    je .is_timer
+    cmp ah, 0xf1
+    jne .chain
+.is_timer:
+    test al, al                    ; AL == 0 reads remaining countdown; AL != 0 sets BX ticks
+    jz .chain
+    push si
+    mov si, spd_rem
+    call scale_bx
+    pop si
 .chain:
     jmp far [cs:orig66_off]
 
-seq:        db 0
-tick:       dw 0
-item_off:   dw 0
-act_ok:     db 0
-item_ok:    db 0
-hooked:     db 0
-speed_mul:  db 1
-dgroup_seg: dw 0
-orig66_off: dw 0
-orig66_seg: dw 0
-spd_rem:    dw 0
-sname:      db 'AISTATE.BIN', 0
-oname:      db 'AIORDER.BIN', 0
-spname:     db 'AISPEED', 0
-buf:        times MAX_PKT + 1 db 0
+; GRPDRV wrapper (patched at INT 18h vector + 5):
+;   - AH = 01h (MAIN.EXE terminate): cleanly unhooks GRPDRV + INT 66h & restores DS:0x7a84!
+;   - AH = 1Ah (wait BX vertical retraces): scales BX by speed_mul during AI auto-battle,
+;     skipping vblank completely (retf) when quotient is 0 so unit movement runs at true 3x..10x speed!
+grp_hook:
+    cmp ah, 0x01
+    je .grp_term
+    cmp ah, 0x1a
+    jne .grp_chain
+    test bx, bx
+    jz .grp_chain
+    push si
+    mov si, grp_rem
+    call scale_bx
+    pop si
+    test bx, bx
+    jnz .grp_chain
+    retf                           ; skip vertical retrace wait completely!
+.grp_term:
+    push ax
+    push bx
+    push dx
+    push ds
+    push es
+    mov ds, [cs:dgroup_seg]
+    call restore_bopt
+    cli
+    mov ax, [cs:orig_grp_off]
+    mov dx, [cs:orig_grp_seg]
+    les bx, [cs:grp_vec_off]
+    mov [es:bx + 6], ax
+    mov [es:bx + 8], dx
+    sti
+    mov dx, [cs:orig66_off]
+    mov ax, [cs:orig66_seg]
+    or ax, dx
+    jz .no_un66
+    mov ds, [cs:orig66_seg]
+    mov ax, 0x2566
+    int 0x21
+.no_un66:
+    mov byte [cs:hooked], 0
+    pop es
+    pop ds
+    pop dx
+    pop bx
+    pop ax
+.grp_chain:
+    jmp far [cs:orig_grp_off]
+
+seq:         db 0
+tick:        dw 0
+item_off:    dw 0
+act_ok:      db 0
+item_ok:     db 0
+hooked:      db 0
+speed_mul:   db 1
+bopt_saved:  db 0
+orig_bopt:   dw 0
+dgroup_seg:  dw 0
+orig66_off:  dw 0
+orig66_seg:  dw 0
+spd_rem:     dw 0
+grp_vec_off: dw 0
+grp_vec_seg: dw 0
+orig_grp_off: dw 0
+orig_grp_seg: dw 0
+grp_rem:     dw 0
+sname:       db 'AISTATE.BIN', 0
+oname:       db 'AIORDER.BIN', 0
+spname:      db 'AISPEED', 0
+buf:         times MAX_PKT + 1 db 0

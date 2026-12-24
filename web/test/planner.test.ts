@@ -67,9 +67,13 @@ function makeFullDump() {
 
 describe('multi-turn lookahead planner', () => {
   it('parses full combat stats (lead, force, items, closeup, live itemTable) from AISTATE.BIN', () => {
-    const s = parseState(makeFullDump())!;
+    const dumpOff = makeFullDump();
+    const s = parseState(dumpOff)!;
     expect(s.weather).toBe(4);
-    expect(s.closeup).toBe(true);
+    expect(s.closeup).toBe(false); // DS:0x7a84 = 0x10 -> close-ups OFF per MAIN.EXE 1cb6:defe
+    const dumpOn = makeFullDump();
+    dumpOn[1 + 0x7a84] = 0x04; // 5속 + close-ups ON (bits 4..7 == 0)
+    expect(parseState(dumpOn)!.closeup).toBe(true);
     expect(s.itemTable?.[5]).toEqual({ value: 2, type: 4 });
     const liu = s.bySlot.get(0)!;
     expect(liu.lead).toBe(91);

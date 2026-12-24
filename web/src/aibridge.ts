@@ -63,7 +63,7 @@ const STRATEGY_KEY = 'hero-custom-ai-strategy';
 const MEMORY_KEY = 'hero-custom-ai-memory';
 const PROMPT_KEY = 'hero-custom-ai-prompt';
 const API_KEY = 'hero-anthropic-api-key';
-const POLL_MS = 200;
+const POLL_MS = 50;
 const LOG_LINES = 40;
 const DEFAULT_BUDGET_MS = 29000;
 const DEFAULT_SPEED_MUL = 3;
@@ -96,7 +96,7 @@ const loadBudget = () => {
 const saveBudget = (ms: number) => save(BUDGET_KEY, String(ms));
 const loadSpeed = () => {
   const v = Number(load(SPEED_KEY));
-  return Number.isInteger(v) && v >= 1 && v <= 8 ? v : DEFAULT_SPEED_MUL;
+  return Number.isInteger(v) && v >= 1 && v <= 10 ? v : DEFAULT_SPEED_MUL;
 };
 const saveSpeed = (mul: number) => save(SPEED_KEY, String(mul));
 
@@ -237,11 +237,23 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     speedSelect.value = String(speedMul);
     speedSelect.onchange = async () => {
       const v = Number(speedSelect.value);
-      speedMul = Number.isInteger(v) && v >= 1 && v <= 8 ? v : DEFAULT_SPEED_MUL;
+      speedMul = Number.isInteger(v) && v >= 1 && v <= 10 ? v : DEFAULT_SPEED_MUL;
       saveSpeed(speedMul);
       const ci = getCi();
       if (ci) await ci.fsWriteFile(SPEED_FILE, Uint8Array.of(speedMul));
-      write(speedMul > 1 ? `AI 전투 전용 속도: ${speedMul}배속 (수동/스토리 1배속 유지)` : 'AI 전투 속도: 보통 (1배속)');
+      const detail =
+        speedMul >= 5
+          ? '5속·전투화면/적이동 생략·수직귀선 가속'
+          : speedMul >= 3
+            ? '5속·전투화면 생략·수직귀선 가속'
+            : speedMul >= 2
+              ? '5속·수직귀선 가속'
+              : '';
+      write(
+        speedMul > 1
+          ? `AI 전투 전용 속도: ${speedMul}배속 (${detail} · 수동/스토리 1배속 자동 복원)`
+          : 'AI 전투 속도: 보통 (1배속 · 원래 게임 설정 복원)',
+      );
     };
   }
   panel.hidden = false;
@@ -436,7 +448,16 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     stageIntel: StageIntel | null,
   ): Promise<PlanResult | null> => {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const safeBudget = Math.min(budgetMs, 29000);
+    let minPairDist = Infinity;
+    for (const u of s.ours) {
+      for (const e of s.enemies) {
+        const d = Math.abs(u.x - e.x) + Math.abs(u.y - e.y);
+        if (d < minPairDist) minPairDist = d;
+      }
+    }
+    const remTurns = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+    const quietNonContact = (s.enemies.length === 0 || minPairDist >= 10) && remTurns > 8;
+    const safeBudget = quietNonContact ? Math.min(budgetMs, 3500) : Math.min(budgetMs, 29000);
     const maxDepth = safeBudget >= 8000 ? 4 : 3;
     const items = s.itemTable ?? getFallbackItems();
     const wantWorkers = safeBudget >= 3000 ? desiredWorkers() : Math.min(1, desiredWorkers());
