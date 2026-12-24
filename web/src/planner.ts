@@ -205,6 +205,7 @@ interface SimSnapshot {
   activeSlots: number[];
   exitDistMap: Int16Array | null;
   exitRunnerMove: number;
+  exitTarget: { x: number; y: number } | null;
 }
 
 const DEFAULT_FAST_SEEDS = [11, 47, 97];
@@ -223,7 +224,7 @@ function dist(a: { x: number; y: number }, b: { x: number; y: number }): number 
 }
 
 /**
- * Reverse-Dijkstra minimum walkable move-cost from every cell to the exit zone for `cls`.
+ * Reverse-Dijkstra minimum walkable move-cost from every cell to all eligible exit zones for `cls`.
  * Eliminates Manhattan cul-de-sac traps (e.g. walls, rivers, or mountains between runner and exit).
  */
 function computeExitDistMap(
@@ -231,21 +232,23 @@ function computeExitDistMap(
   h: number,
   terrain: Uint8Array,
   cls: number,
-  ex: { x1: number; y1: number; x2: number; y2: number },
+  exits: { x1: number; y1: number; x2: number; y2: number }[],
 ): Int16Array {
   const distMap = new Int16Array(w * h).fill(EXIT_UNREACHABLE);
   const mt = CLASS_MOVE_TYPE[cls] ?? 0;
   const qx: number[] = [];
   const qy: number[] = [];
   const qc: number[] = [];
-  for (let y = Math.max(0, ex.y1); y <= Math.min(h - 1, ex.y2); y++) {
-    for (let x = Math.max(0, ex.x1); x <= Math.min(w - 1, ex.x2); x++) {
-      const idx = y * w + x;
-      if (moveCost(mt, terrain[idx]) === 0xff) continue;
-      distMap[idx] = 0;
-      qx.push(x);
-      qy.push(y);
-      qc.push(0);
+  for (const ex of exits) {
+    for (let y = Math.max(0, ex.y1); y <= Math.min(h - 1, ex.y2); y++) {
+      for (let x = Math.max(0, ex.x1); x <= Math.min(w - 1, ex.x2); x++) {
+        const idx = y * w + x;
+        if (moveCost(mt, terrain[idx]) === 0xff || distMap[idx] === 0) continue;
+        distMap[idx] = 0;
+        qx.push(x);
+        qy.push(y);
+        qc.push(0);
+      }
     }
   }
   let head = 0;
@@ -282,6 +285,41 @@ function computeExitDistMap(
     }
   }
   return distMap;
+}
+
+/** Follows downhill gradient of `distMap` from `(sx, sy)` to find the exact nearest reachable walkable exit tile. */
+function pickWalkableExitGoal(
+  w: number,
+  h: number,
+  distMap: Int16Array,
+  sx: number,
+  sy: number,
+): { x: number; y: number } | null {
+  let x = sx;
+  let y = sy;
+  let cur = distMap[y * w + x];
+  if (cur >= EXIT_UNREACHABLE) return null;
+  for (let step = 0; step < w * h && cur > 0; step++) {
+    let bx = x;
+    let by = y;
+    let bc = cur;
+    for (let d = 0; d < 4; d++) {
+      const nx = x + (d === 1 ? 1 : d === 3 ? -1 : 0);
+      const ny = y + (d === 2 ? 1 : d === 0 ? -1 : 0);
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const nc = distMap[ny * w + nx];
+      if (nc < bc) {
+        bc = nc;
+        bx = nx;
+        by = ny;
+      }
+    }
+    if (bc >= cur) break;
+    x = bx;
+    y = by;
+    cur = bc;
+  }
+  return cur === 0 ? { x, y } : null;
 }
 
 function ratio(u: Pick<BattleUnit, 'troops' | 'maxTroops'>): number {
@@ -505,12 +543,15 @@ function buildSnapshot(
 
   let exitDistMap: Int16Array | null = null;
   let exitRunnerMove = 4;
+  let exitTarget: { x: number; y: number } | null = null;
   if (intel && intel.exits.length > 0) {
     const ex = intel.exits[0];
     const runner = s.ours.find((u) => u.officer === ex.officer) ?? s.ours.find((u) => u.slot === s.leader) ?? s.ours[0];
     if (runner) {
-      exitDistMap = computeExitDistMap(w, h, mapTerrain, runner.cls, ex);
+      const eligibleExits = intel.exits.filter((e) => e.officer === runner.officer || e.officer === 0x400);
+      exitDistMap = computeExitDistMap(w, h, mapTerrain, runner.cls, eligibleExits.length ? eligibleExits : intel.exits);
       exitRunnerMove = CLASS_MOVE[runner.cls] ?? 4;
+      exitTarget = pickWalkableExitGoal(w, h, exitDistMap, runner.x, runner.y);
     }
   }
 
@@ -571,6 +612,7 @@ function buildSnapshot(
     activeSlots,
     exitDistMap,
     exitRunnerMove,
+    exitTarget,
   };
 }
 
@@ -669,6 +711,7 @@ function rolloutStepOrders(
   escapeMode = false,
   vipSlot: number = NONE,
   safeFarmEligible = false,
+  exitTarget: { x: number; y: number } | null = null,
 ): Order[] {
   const base = decide(bs, terrain, strategy);
   const mobile = bs.enemies.filter((e) => !isSleepingEnemy(e));
@@ -681,8 +724,8 @@ function rolloutStepOrders(
 
   // Helper: on escape-only stages, steer runner AND escorts together toward exit (fighting only direct corridor blockers!)
   const applyEscapeOrders = (ex: { officer: number; x1: number; y1: number; x2: number; y2: number }) => {
-    const cx = Math.floor((ex.x1 + ex.x2) / 2);
-    const cy = Math.floor((ex.y1 + ex.y2) / 2);
+    const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const cy = exitTarget ? exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
     const runner = bs.ours.find((u) => u.officer === ex.officer) ?? bs.ours.find((u) => u.slot === bs.leader);
     if (runner) {
       bySlot.set(runner.slot, {
@@ -1623,10 +1666,10 @@ function runSingleRollout(
   };
 
   let ply0EscapeIntent = false;
-  if (snapInFinish && intel && intel.exits.length > 0) {
+  if (snapInFinish && intel && intel.exits.length > 0 && (!snap.exitDistMap || snap.exitTarget !== null)) {
     const ex = intel.exits[0];
-    const ecx = Math.floor((ex.x1 + ex.x2) / 2);
-    const ecy = Math.floor((ex.y1 + ex.y2) / 2);
+    const ecx = snap.exitTarget ? snap.exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const ecy = snap.exitTarget ? snap.exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
     const runnerSlot =
       snap.playerSlots.find((ps) => units[ps].status === Status.Field && snap.officerIds[units[ps].officer] === ex.officer) ??
       (hasLeader ? snap.leader : NONE);
@@ -1685,6 +1728,7 @@ function runSingleRollout(
         ply0EscapeIntent,
         snap.vipSlot,
         snapSafeFarmEligible,
+        snap.exitTarget,
       );
       actions = decideActions(bs, strategy, orders, snap.vipSlot);
       itemActions = decideItemActions(bs, orders, actions, snap.vipSlot);
@@ -2185,17 +2229,22 @@ function runSingleRollout(
               endBs.ours[0];
             if (runner) {
               const rawExitCost = snap.exitDistMap ? snap.exitDistMap[runner.y * snap.width + runner.x] : EXIT_UNREACHABLE;
-              const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
-              const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
-              const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
-              const bossTooSlow =
-                endMinCmdDist > remaining * 2.5 + 1 ||
-                (remaining <= Math.max(4, escapeTurnsNeeded + 1) && ratio(endCmd) > 0.4) ||
-                (remaining <= 3 && ratio(endCmd) > 0.2);
-              if (bossTooSlow) {
-                // Cancel runner's own pull toward the boss so runner sprints cleanly around obstacles to exit!
-                const runnerCmdWeight = ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 800) : 0;
-                progressScore += dist(runner, endCmd) * runnerCmdWeight - exitDist * 3_500;
+              const reachableExit = !snap.exitDistMap || rawExitCost < EXIT_UNREACHABLE;
+              if (reachableExit) {
+                const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
+                const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
+                const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
+                const exitFeasible = escapeTurnsNeeded <= remaining + 1;
+                const bossTooSlow =
+                  exitFeasible &&
+                  (endMinCmdDist > remaining * 2.5 + 1 ||
+                    (remaining <= Math.min(7, Math.max(4, escapeTurnsNeeded + 1)) && ratio(endCmd) > 0.45 && endMinCmdDist >= 3) ||
+                    (remaining <= 3 && ratio(endCmd) > 0.25));
+                if (bossTooSlow) {
+                  // Cancel runner's own pull toward the boss so runner sprints cleanly around obstacles to exit!
+                  const runnerCmdWeight = ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 800) : 0;
+                  progressScore += dist(runner, endCmd) * runnerCmdWeight - exitDist * 3_500;
+                }
               }
             }
           }
@@ -3082,6 +3131,7 @@ function unitOrderChoices(
   farming: boolean = true,
   vipSlot: number = NONE,
   exitDistMap: Int16Array | null = null,
+  exitTarget: { x: number; y: number } | null = null,
 ): Order[] {
   const choices: Order[] = [];
   const seen = new Set<string>();
@@ -3103,13 +3153,14 @@ function unitOrderChoices(
   if ((stageIntel?.preferredVictory === 'exit' || inFinish) && stageIntel && stageIntel.exits.length > 0) {
     const ex = stageIntel.exits[0];
     const isRunner = ex.officer === u.officer || (ex.officer === 0x400 && u.slot === s.leader);
-    const cx = Math.floor((ex.x1 + ex.x2) / 2);
-    const cy = Math.floor((ex.y1 + ex.y2) / 2);
+    const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const cy = exitTarget ? exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
     const exitCostAt = (x: number, y: number, idx: number) => {
       if (exitDistMap && exitDistMap[idx] < EXIT_UNREACHABLE) return exitDistMap[idx];
       return dist({ x, y }, { x: cx, y: cy });
     };
-    if (isRunner && cells.length) {
+    const runnerUnreachable = Boolean(exitDistMap && exitDistMap[u.y * s.width + u.x] >= EXIT_UNREACHABLE);
+    if (isRunner && cells.length && !runnerUnreachable) {
       const exitBest = cells
         .slice()
         .sort(
@@ -3718,6 +3769,7 @@ function buildMacroPlans(
   victorySlot: number = ENEMY_COMMANDER,
   vipSlot: number = NONE,
   exitDistMap: Int16Array | null = null,
+  exitTarget: { x: number; y: number } | null = null,
 ): CandidatePlan[] {
   const plans: CandidatePlan[] = [];
   const seen = new Set<string>();
@@ -4669,13 +4721,13 @@ function buildMacroPlans(
   // 12) Escape-only stage escort plan OR emergency escape fallback during inFinish on dual-victory stages
   if ((stageIntel?.preferredVictory === 'exit' || inFinish) && stageIntel && stageIntel.exits.length > 0) {
     const ex = stageIntel.exits[0];
-    const cx = Math.floor((ex.x1 + ex.x2) / 2);
-    const cy = Math.floor((ex.y1 + ex.y2) / 2);
+    const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const cy = exitTarget ? exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
     const runner =
       s.ours.find((u) => u.officer === ex.officer) ??
       s.ours.find((u) => u.slot === s.leader) ??
       s.ours[0];
-    if (runner) {
+    if (runner && (!exitDistMap || exitDistMap[runner.y * s.width + runner.x] < EXIT_UNREACHABLE)) {
       const exitCostAt = (x: number, y: number, idx: number) => {
         if (exitDistMap && exitDistMap[idx] < EXIT_UNREACHABLE) return exitDistMap[idx];
         return dist({ x, y }, { x: cx, y: cy });
@@ -5190,6 +5242,7 @@ export function planTurn(
     snap.victorySlot,
     snap.vipSlot,
     snap.exitDistMap,
+    snap.exitTarget,
   );
   const scored: { plan: CandidatePlan; eval: RolloutSummary; sig: string }[] = [];
   const seenSig = new Set<string>();
@@ -5284,6 +5337,7 @@ export function planTurn(
           Boolean(st.farming),
           snap.vipSlot,
           snap.exitDistMap,
+          snap.exitTarget,
         );
         for (const ch of choices) {
           if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
@@ -5378,6 +5432,7 @@ export function planTurn(
       Boolean(st.farming),
       snap.vipSlot,
       snap.exitDistMap,
+      snap.exitTarget,
     );
     for (const o of orderChoices.slice(1, maxMoves)) {
       moves.push({ order: o, tactic: o.mode === MODE_MOVE_ONLY ? null : curTac, item: curItem, preMove: null });

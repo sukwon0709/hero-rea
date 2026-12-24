@@ -460,11 +460,11 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       if (r.trigger === 7 || (r.trigger === 12 && victoryOfficer !== null && r.p1 === victoryOfficer)) {
         hasTargetDefeatedVictory = true;
         if (bonusExp > combatVictoryBonusExp) combatVictoryBonusExp = bonusExp;
-      } else if (r.trigger === 6) {
+      } else if (r.trigger === 6 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
         const x = r.p2 & 0xff;
         const y = (r.p2 >> 8) & 0xff;
         exits.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, teamBonusExp: bonusExp });
-      } else if (r.trigger === 11) {
+      } else if (r.trigger === 11 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
         const x1 = r.p2 & 0xff;
         const y1 = (r.p2 >> 8) & 0xff;
         const x2 = r.p3 & 0xff;
@@ -632,14 +632,17 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
       lines.push(`적 증원 예고: ${am.turn}턴 적 증원 ~${am.spawnCount}부대`);
     }
   }
+  const fmtExit = (ex: ExitObjective) =>
+    ex.x1 === ex.x2 && ex.y1 === ex.y2 ? `(${ex.x1},${ex.y1})` : `(${ex.x1},${ex.y1})~(${ex.x2},${ex.y2})`;
   if (intel.exits.length > 0 && intel.hasCombatVictory) {
-    const ex = intel.exits[0];
+    const label = intel.exits.map(fmtExit).join('/');
     lines.push(
-      `복수 승리조건: 조기 탈출(${ex.x1},${ex.y1}) 회피 → 전원 생존·적 소탕·팀 경험치(+${intel.combatVictoryBonusExp || '승리보너스'}) 우선`,
+      `복수 승리조건: 조기 탈출${label} 회피 → 전원 생존·적 소탕·팀 경험치(+${intel.combatVictoryBonusExp || '승리보너스'}) 우선`,
     );
   } else if (intel.exits.length > 0 && !intel.hasCombatVictory) {
     const ex = intel.exits[0];
-    lines.push(`탈출 승리 스테이지: ${nameOf(ex.officer)} → (${ex.x1},${ex.y1}) 호위 돌파`);
+    const label = intel.exits.map(fmtExit).join('/');
+    lines.push(`탈출 승리 스테이지: ${nameOf(ex.officer)} → ${label} 호위 돌파`);
   }
   if (intel.defeatOfficer !== null && intel.defeatOfficer !== 0) {
     const vip = [...s.bySlot.values()].find((u) => u.officer === intel.defeatOfficer);

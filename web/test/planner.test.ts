@@ -1345,6 +1345,78 @@ describe('multi-turn lookahead planner', () => {
     expect(liuOrder.tx === 8 && liuOrder.ty === 0).toBe(false);
     expect(res.best.winRate).toBeGreaterThan(0.5);
   });
+
+  it('never hugs an uncrossable riverbank staring at an unreachable exit and routes to a reachable secondary exit when one exists', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 13;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 12;
+    ds[0xe198] = 25;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b1;
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 8, 2, 1, 15, 2200, 7); // 유비 east of a full-height uncrossable river
+    putU(15, 10, 11, 8, 7, 16, 2600, 2); // enemy commander on the SAME east side of the river
+
+    const terrain = new Uint8Array(14 * 12);
+    // Full-height impassable river (terrain=9) at x=5, y=0..11 — exit (2,0) is completely unreachable!
+    for (let y = 0; y < 12; y++) terrain[y * 14 + 5] = 9;
+
+    const s = parseState(file)!;
+    // Case A: only exit (2,0) across the uncrossable river -> must NEVER hug riverbank or emit escape order!
+    const unreachableIntel = {
+      duels: [],
+      adjEvents: [],
+      treasures: [],
+      ambushes: [],
+      victoryOfficer: 10,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [{ officer: 0, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 0 }],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+    const resUnreach = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2, stageIntel: unreachableIntel });
+    const oUnreach = resUnreach.orders.find((o) => o.slot === 0)!;
+    expect(oUnreach.text).not.toContain('탈출');
+    expect(oUnreach.tx === 6 && oUnreach.ty === 0).toBe(false);
+
+    // Case B: exits[0] = (2,0) unreachable across river, exits[1] = (12,0) reachable on east bank -> routes east to (12,0)!
+    const multiExitIntel = {
+      ...unreachableIntel,
+      exits: [
+        { officer: 0, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 0 },
+        { officer: 0, x1: 12, y1: 0, x2: 12, y2: 0, teamBonusExp: 0 },
+      ],
+    };
+    const resMulti = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 3, stageIntel: multiExitIntel });
+    const oMulti = resMulti.orders.find((o) => o.slot === 0)!;
+    expect(oMulti.tx).toBeGreaterThan(8);
+    expect(resMulti.best.winRate).toBeGreaterThan(0.5);
+  });
 });
 
 
