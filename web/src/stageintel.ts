@@ -223,9 +223,7 @@ function inspectTerminationCommands(
         c.name === 'BATTLE_END' ||
         c.name === 'GOTO_BLOCK' ||
         c.name === 'NEXT_CHAPTER' ||
-        c.name === 'ENDING' ||
-        c.name === 'CLEAR_CHARS' ||
-        c.name === 'LEAVE_GROUP',
+        c.name === 'ENDING',
     );
   const removed = new Set<number>();
   for (const c of cmds) {
