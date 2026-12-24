@@ -240,5 +240,17 @@ describe('recursive strategy evolver', () => {
     r = adaptFromTurn(makeDump(0, 20, 0, 3, 4, 900), st, mem);
     expect(r.strategy.farmingParams!.finishTurns).toBe(4);
     expect(r.memory.timeouts).toBe(1);
+
+    // Repeated ally retreats must NEVER push retreatAt past 50% (prevents paralyzing fighters at 74% HP)
+    let stCap = { ...FARMING_STRATEGY, retreatAt: 0.48, leaderRetreatAt: 0.72 };
+    let memCap = createLearningMemory();
+    r = adaptFromTurn(makeDump(0, 20, 0, 5, 3, 900), stCap, memCap);
+    stCap = r.strategy; memCap = r.memory;
+    for (let t = 1; t <= 4; t++) {
+      r = adaptFromTurn(makeDump(t, 20, t * 20, 5 - t, 3, 900), stCap, memCap);
+      stCap = r.strategy; memCap = r.memory;
+    }
+    expect(stCap.retreatAt).toBeLessThanOrEqual(0.5);
+    expect(stCap.leaderRetreatAt).toBeLessThanOrEqual(0.75);
   });
 });

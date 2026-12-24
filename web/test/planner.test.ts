@@ -110,7 +110,7 @@ describe('multi-turn lookahead planner', () => {
 
   it('clears the rainy tactic_marsh scenario with 유비 alive via multi-turn lookahead', () => {
     const marsh = DEFAULT_BENCHMARKS.find((b) => b.id === 'tactic_marsh')!;
-    const m = simulateBattle(marsh, FARMING_STRATEGY, 7, (bs, terrain, st) => {
+    const m = simulateBattle(marsh, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
       const p = planTurn(bs, terrain, st, { budgetMs: 220, maxDepth: 2 });
       return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
@@ -1282,6 +1282,68 @@ describe('multi-turn lookahead planner', () => {
     expect(res.best.avgAllyDeaths).toBe(0);
     expect(res.best.winRate).toBe(0);
     expect(res.best.avgExp).toBeGreaterThan(0);
+  });
+
+  it('detours around impassable rivers/walls to reach an emergency exit instead of stalling in a Manhattan cul-de-sac', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 12;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 12;
+    ds[0xe198] = 26; // turn 27/30 (3 turns left — too far to kill boss, MUST detour around wall to (2,0)!)
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b1; // 유비 at slot 0
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 8, 0, 1, 15, 2200, 7); // 유비 trapped at (8,0) east of a vertical wall
+    putU(15, 10, 13, 11, 7, 16, 2600, 2); // full-HP enemy commander far south-east
+
+    const terrain = new Uint8Array(14 * 12);
+    // Vertical impassable wall (terrain=12) at x=5, y=0..2 — forces detour south through y=3 (temporarily INCREASING Manhattan dist to (2,0)!)
+    terrain[0 * 14 + 5] = 12;
+    terrain[1 * 14 + 5] = 12;
+    terrain[2 * 14 + 5] = 12;
+
+    const s = parseState(file)!;
+    const stageIntel = {
+      duels: [],
+      adjEvents: [],
+      treasures: [],
+      ambushes: [],
+      victoryOfficer: 10,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      exits: [{ officer: 0, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 0 }],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 350, maxDepth: 4, stageIntel });
+    const liuOrder = res.orders.find((o) => o.slot === 0)!;
+    // Must NOT stay frozen at (8,0); must detour around the wall (ty > 0 or direct exit target (2,0)) and win via exit!
+    expect(liuOrder.tx === 8 && liuOrder.ty === 0).toBe(false);
+    expect(res.best.winRate).toBeGreaterThan(0.5);
   });
 });
 

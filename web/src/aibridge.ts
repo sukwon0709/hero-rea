@@ -278,6 +278,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
 
   let activeBattleKey = '';
   const visitedTreasures = new Set<string>();
+  const visitedAmbushes = new Set<string>();
 
   const getStageIntel = (s: BattleState): StageIntel | null => {
     const ctx = s.scriptContext;
@@ -286,6 +287,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     if (bKey !== activeBattleKey || s.turn === 0) {
       activeBattleKey = bKey;
       visitedTreasures.clear();
+      visitedAmbushes.clear();
     }
     let stages = chapterCache.get(ctx.chapter);
     if (stages === undefined) {
@@ -299,27 +301,63 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     }
     const stage = stages?.[ctx.stage] ?? null;
     const intel = analyzeStageIntel(s, stage);
-    if (!intel || !intel.treasures?.length) return intel;
+    if (!intel) return null;
 
     // Mark any treasure zone already occupied by an eligible ally as collected so one-shot events
     // without IF-flag guards never magnetize units back to an empty square for the rest of the battle!
-    for (const tr of intel.treasures) {
-      const k = `${tr.officer}:${tr.x1},${tr.y1},${tr.x2},${tr.y2}`;
-      if (visitedTreasures.has(k)) continue;
-      const stepped = s.ours.some(
-        (u) =>
-          (tr.officer === 0x400 || u.officer === tr.officer) &&
-          u.x >= tr.x1 &&
-          u.x <= tr.x2 &&
-          u.y >= tr.y1 &&
-          u.y <= tr.y2,
+    let treasuresChanged = false;
+    let remainingTreasures = intel.treasures;
+    if (intel.treasures?.length) {
+      for (const tr of intel.treasures) {
+        const k = `${tr.officer}:${tr.x1},${tr.y1},${tr.x2},${tr.y2}`;
+        if (visitedTreasures.has(k)) continue;
+        const stepped = s.ours.some(
+          (u) =>
+            (tr.officer === 0x400 || u.officer === tr.officer) &&
+            u.x >= tr.x1 &&
+            u.x <= tr.x2 &&
+            u.y >= tr.y1 &&
+            u.y <= tr.y2,
+        );
+        if (stepped) visitedTreasures.add(k);
+      }
+      remainingTreasures = intel.treasures.filter(
+        (tr) => !visitedTreasures.has(`${tr.officer}:${tr.x1},${tr.y1},${tr.x2},${tr.y2}`),
       );
-      if (stepped) visitedTreasures.add(k);
+      treasuresChanged = remainingTreasures.length !== intel.treasures.length;
     }
-    const remainingTreasures = intel.treasures.filter(
-      (tr) => !visitedTreasures.has(`${tr.officer}:${tr.x1},${tr.y1},${tr.x2},${tr.y2}`),
-    );
-    return remainingTreasures.length === intel.treasures.length ? intel : { ...intel, treasures: remainingTreasures };
+
+    // Mark any area ambush zone already stepped into by an eligible ally as sprung so one-shot
+    // trigger-11 events without IF-flag guards never apply phantom -45k ambush penalties for all 30 turns!
+    let ambushesChanged = false;
+    let remainingAmbushes = intel.ambushes;
+    if (intel.ambushes?.length) {
+      for (const am of intel.ambushes) {
+        if (am.kind !== 'area') continue;
+        const k = `area:${am.officer}:${am.x1},${am.y1},${am.x2},${am.y2}`;
+        if (visitedAmbushes.has(k)) continue;
+        const stepped = s.ours.some(
+          (u) =>
+            (am.officer === 0x400 || u.officer === am.officer) &&
+            u.x >= am.x1 &&
+            u.x <= am.x2 &&
+            u.y >= am.y1 &&
+            u.y <= am.y2,
+        );
+        if (stepped) visitedAmbushes.add(k);
+      }
+      remainingAmbushes = intel.ambushes.filter(
+        (am) => am.kind !== 'area' || !visitedAmbushes.has(`area:${am.officer}:${am.x1},${am.y1},${am.x2},${am.y2}`),
+      );
+      ambushesChanged = remainingAmbushes.length !== intel.ambushes.length;
+    }
+
+    if (!treasuresChanged && !ambushesChanged) return intel;
+    return {
+      ...intel,
+      ...(treasuresChanged ? { treasures: remainingTreasures } : {}),
+      ...(ambushesChanged ? { ambushes: remainingAmbushes } : {}),
+    };
   };
 
   const desiredWorkers = () => {
