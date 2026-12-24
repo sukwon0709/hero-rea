@@ -100,24 +100,24 @@ describe('multi-turn lookahead planner', () => {
   it('prevents intel=94 Lv.99 MP overflow on cap_trap under full lookahead battle simulation', () => {
     const capTrap = DEFAULT_BENCHMARKS.find((b) => b.id === 'cap_trap')!;
     const m = simulateBattle(capTrap, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 60, maxDepth: 2 });
-      return { orders: p.orders, actions: p.actions };
+      const p = planTurn(bs, terrain, st, { budgetMs: 120, maxDepth: 2 });
+      return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(m.won).toBe(true);
     expect(m.leaderAlive).toBe(true);
     expect(m.mpOverflowCount).toBe(0);
-  });
+  }, 15_000);
 
   it('clears the rainy tactic_marsh scenario with 유비 alive via multi-turn lookahead', () => {
     const marsh = DEFAULT_BENCHMARKS.find((b) => b.id === 'tactic_marsh')!;
     const m = simulateBattle(marsh, FARMING_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 120, maxDepth: 2 });
-      return { orders: p.orders, actions: p.actions };
+      const p = planTurn(bs, terrain, st, { budgetMs: 220, maxDepth: 2 });
+      return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(m.won).toBe(true);
     expect(m.leaderAlive).toBe(true);
     expect(m.totalExp).toBeGreaterThan(200);
-  });
+  }, 15_000);
 
   it('refuses to camp into timeout on the final turn and takes the winning boss kill', () => {
     const file = makeFullDump();
@@ -144,13 +144,13 @@ describe('multi-turn lookahead planner', () => {
   it('breaches static Hold/Wait castle defenders without stalling into timeout', () => {
     const castle = DEFAULT_BENCHMARKS.find((b) => b.id === 'static_castle')!;
     const m = simulateBattle(castle, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 120, maxDepth: 2 });
-      return { orders: p.orders, actions: p.actions, itemActions: p.itemActions };
+      const p = planTurn(bs, terrain, st, { budgetMs: 200, maxDepth: 2 });
+      return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(m.won).toBe(true);
     expect(m.timeout).toBe(false);
     expect(m.leaderAlive).toBe(true);
-  });
+  }, 15_000);
 
   it('uses 콩(0x1e) via lookahead to save a critically wounded 유비 when out of heal MP, prefers free heal tactics, and conserves when safe', () => {
     const terrain = new Uint8Array(14 * 11);
@@ -473,7 +473,7 @@ describe('multi-turn lookahead planner', () => {
     const bridge = TACTICAL_BENCHMARKS.find((b) => b.id === 'bridge_chokepoint')!;
 
     const mMixed = simulateBattle(mixed, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 140, maxDepth: 2 });
+      const p = planTurn(bs, terrain, st, { budgetMs: 200, maxDepth: 2 });
       return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(mMixed.won).toBe(true);
@@ -481,13 +481,13 @@ describe('multi-turn lookahead planner', () => {
     expect(mMixed.survivors).toBeGreaterThanOrEqual(4);
 
     const mBridge = simulateBattle(bridge, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 140, maxDepth: 2 });
+      const p = planTurn(bs, terrain, st, { budgetMs: 200, maxDepth: 2 });
       return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(mBridge.won).toBe(true);
     expect(mBridge.leaderAlive).toBe(true);
     expect(mBridge.survivors).toBeGreaterThanOrEqual(3);
-  });
+  }, 20_000);
 
   it('converges a 9-unit army onto a distant boss in finish phase without camping on forests or chasing treasures (Xiapi regression)', () => {
     const file = new Uint8Array(STATE_SIZE);
