@@ -123,7 +123,14 @@ try {
       set(33, cls, 10);
     }
     set(24, 14, 1);
-    set(21, 6, 6);
+    for (const cls of [6, 7, 8]) {
+      set(18, cls, 1); // 기병 견제
+      set(21, cls, 5); // 기병 격려
+    }
+    for (const cls of [9, 10, 11]) {
+      set(18, cls, 3); // 산적 견제
+      set(21, cls, 6); // 산적 격려
+    }
     return t;
   }
 
