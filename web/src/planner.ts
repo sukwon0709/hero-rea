@@ -5831,8 +5831,11 @@ export function planTurn(
     const screenDepth = Math.min(2, depth);
     let curScreen = evalMemo(curPlan, screenDepth, fastSeeds).score;
     const maxIters = 180;
+    const maxStaleIters = 45;
+    let staleIters = 0;
 
-    for (let iter = 0; iter < maxIters && nowMs() < untilMs; iter++) {
+    for (let iter = 0; iter < maxIters && staleIters < maxStaleIters && nowMs() < untilMs; iter++) {
+      staleIters++;
       // Pick 2..3 (or 4 on larger teams) distinct units to jointly perturb
       const k = Math.min(unitPriority.length, 2 + (iter % 3 === 2 && unitPriority.length >= 4 ? 2 : iter % 2));
       const chosen: BattleUnit[] = [];
@@ -5868,6 +5871,7 @@ export function planTurn(
           curPlan = trial;
           curEval = verified;
           curScreen = Math.max(curScreen, sc);
+          staleIters = 0;
           rebuildPool(curPlan);
         }
       }

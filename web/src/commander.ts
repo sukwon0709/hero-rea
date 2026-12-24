@@ -291,7 +291,7 @@ export function parseState(file: Uint8Array): BattleState | null {
     leader: ds[0] < PLAYER_SLOTS ? ds[0] : NONE,
     learnTable: ds.slice(LEARN_TABLE_OFFSET, LEARN_TABLE_OFFSET + TACTIC_COUNT * CLASS_COUNT),
     weather: ds[BATTLE + 4] < WEATHER_TYPE.length ? ds[BATTLE + 4] : 0,
-    closeup: (ds[0x7a84] & 0xf0) !== 0,
+    closeup: (ds[0x7a84] & 0xf0) === 0,
     itemTable: hasItems ? itemTable : undefined,
     scriptContext,
   };

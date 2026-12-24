@@ -24,7 +24,7 @@ memsize=16
 [cpu]
 core=normal
 cputype=auto
-cycles=fixed 10000
+cycles=fixed 50000
 [mixer]
 rate=44100
 [sblaster]

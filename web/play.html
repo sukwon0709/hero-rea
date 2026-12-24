@@ -70,11 +70,12 @@
 
           <label class="ai-field">
             <span class="ai-field-label">속도</span>
-            <select class="aispeed ui-select" aria-label="AI 전투 속도" title="AI 자동전투 중에만 전투 애니메이션·이동 속도를 배속합니다 (수동 조작/스토리/배경음은 정상 1배속 유지)">
+            <select class="aispeed ui-select" aria-label="AI 전투 속도" title="AI 자동전투 중에만 적용 (2x: 5속, 3x: 클로즈업 생략, 5x/10x: 적 이동 생략 + 수직귀선 가속 · 수동/스토리/BGM 1배속 유지)">
               <option value="1">1x</option>
               <option value="2">2x</option>
               <option value="3" selected>3x</option>
               <option value="5">5x</option>
+              <option value="10">10x (초고속)</option>
             </select>
           </label>
         </div>
@@ -155,7 +156,7 @@
       <ul class="help-list">
         <li><b>자동전투 시작</b>: 전투 중 게임 메뉴 맨 아래 <b>자동전투</b>를 고르면 커스텀 AI가 아군을 지휘합니다. (커스텀 AI를 끄면 게임 원래 AI로 동작)</li>
         <li><b>수동 조작 복귀</b>: 컴퓨터가 움직이는 동안 아무 키나 누르면 다음 턴부터 직접 조작할 수 있습니다. 전투 종료 시 자동 해제됩니다.</li>
-        <li><b>AI 전투 속도</b>: 2x~5x 배속은 AI 자동전투 중에만 적용되며, 수동 조작·스토리·배경음은 정상 1배속을 유지합니다.</li>
+        <li><b>AI 전투 속도</b>: 2x~10x 배속은 AI 자동전투 중에만 적용됩니다 (2x: 5속, 3x: 전투 화면 생략, 5x/10x: 적 이동 생략 + 수직귀선 가속). 수동 조작·스토리·배경음은 원래 설정과 정상 1배속을 자동 유지합니다.</li>
       </ul>
     </div>
   </aside>
