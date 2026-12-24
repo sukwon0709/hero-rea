@@ -15,7 +15,7 @@ import {
   type TacticalMap,
 } from '../commander';
 import { actionOrder, aiTakeTurn, createAiState, rebuildUnitMap } from '../engine/battle/ai';
-import { castTactic, unitLeaves, useHealingItem, useTacticBookItem } from '../engine/battle/combat';
+import { unitLeaves } from '../engine/battle/combat';
 import { maxHp, Rng } from '../engine/battle/rules';
 import {
   CLASS_BAND,
@@ -31,6 +31,7 @@ import {
 } from '../engine/battle/types';
 import { tacticBookSpec } from '../level99';
 import { isBattleEndingEvent, isEventDeferred, isInAmbushZone, isInExitZone, isInTreasureZone } from '../stageintel';
+import { applyDirectItem, applyDirectTactic } from './rollout';
 import {
   dist,
   EXIT_UNREACHABLE,
@@ -118,6 +119,33 @@ function stateSignature(snap: SimSnapshot, units: Unit[], officers: Officer[]): 
     parts.push(`${slot}:${u.status === Status.Field ? 1 : 0}:${u.x},${u.y}:${hp}:${u.mp}:${fl}`);
   }
   return parts.join('|');
+}
+
+function sumBoardStats(snap: SimSnapshot, units: Unit[], officers: Officer[]) {
+  let enemyHp = 0;
+  let enemyCount = 0;
+  let bossHp = 0;
+  let allyHp = 0;
+  let allyConfused = 0;
+  let enemyConfused = 0;
+  const active = snap.activeSlots;
+  for (let k = 0; k < active.length; k++) {
+    const slot = active[k];
+    const u = units[slot];
+    if (u.status !== Status.Field) continue;
+    const hp = officers[u.officer].hp;
+    const conf = (u.flags & UnitFlag.Confused) !== 0 ? 1 : 0;
+    if (slot < PLAYER_SLOTS) {
+      allyHp += hp;
+      allyConfused += conf;
+    } else {
+      enemyCount++;
+      enemyHp += hp;
+      if (slot === snap.victorySlot) bossHp = hp;
+      enemyConfused += conf;
+    }
+  }
+  return { enemyHp, enemyCount, bossHp, allyHp, allyConfused, enemyConfused };
 }
 
 /**
@@ -271,6 +299,8 @@ export function sequentialBeamSearch(
         continue;
       }
 
+      const preStats = sumBoardStats(snap, node.units, node.officers);
+
       for (let ci = 0; ci < choices.length; ci++) {
         const ch = choices[ci];
         const cloned = cloneUnitsAndOfficers(snap, node.units, node.officers, node.unitAt);
@@ -279,31 +309,9 @@ export function sequentialBeamSearch(
         const u = cloned.units[bu.slot];
         const oSelf = cloned.officers[u.officer];
 
-        // Snapshot pre-step metrics
         const preX = u.x;
         const preY = u.y;
         const preSelfExp = oSelf.level * 100 + oSelf.exp;
-        let preEnemyHp = 0;
-        let preEnemyCount = 0;
-        let preBossHp = 0;
-        let preAllyHp = 0;
-        let preAllyConfused = 0;
-        let preEnemyConfused = 0;
-        for (let es = PLAYER_SLOTS; es < UNIT_SLOTS; es++) {
-          const eu = cloned.units[es];
-          if (eu.status !== Status.Field) continue;
-          preEnemyCount++;
-          const ehp = cloned.officers[eu.officer].hp;
-          preEnemyHp += ehp;
-          if (es === snap.victorySlot) preBossHp = ehp;
-          if (eu.flags & UnitFlag.Confused) preEnemyConfused++;
-        }
-        for (const ps of snap.playerSlots) {
-          const pu = cloned.units[ps];
-          if (pu.status !== Status.Field) continue;
-          preAllyHp += cloned.officers[pu.officer].hp;
-          if (pu.flags & UnitFlag.Confused) preAllyConfused++;
-        }
 
         // Apply unit order
         u.mode = ch.order.mode;
@@ -313,61 +321,31 @@ export function sequentialBeamSearch(
 
         let itemCost = 0;
         if (ch.tactic) {
-          const isMoraleDrop = ch.tactic.tactic >= 18 && ch.tactic.tactic <= 20;
-          const tBefore =
-            isMoraleDrop && ch.tactic.target >= PLAYER_SLOTS && ch.tactic.target < UNIT_SLOTS
-              ? cloned.units[ch.tactic.target]
-              : null;
-          const wasConf = tBefore ? (tBefore.flags & UnitFlag.Confused) !== 0 : false;
-          const res = castTactic(stepState, u.slot, ch.tactic.tactic, ch.tactic.target);
-          if (tBefore && tBefore.status === Status.Field) {
-            if (tBefore.morale < 1) tBefore.morale = 1;
-            if (!wasConf) tBefore.flags &= ~UnitFlag.Confused;
-          }
-          for (const ls of res.left) unitLeaves(stepState, ls);
+          applyDirectTactic(stepState, u.slot, ch.tactic.tactic, ch.tactic.target);
         } else if (ch.item) {
           const isBook = tacticBookSpec(ch.item.itemId) !== null;
-          const res = isBook
-            ? useTacticBookItem(stepState, u.slot, ch.item.itemIdx, ch.item.target, true)
-            : useHealingItem(stepState, u.slot, ch.item.itemIdx, ch.item.target);
-          if (res.ok) itemCost = isBook ? 350 : 2_200;
+          if (applyDirectItem(stepState, u.slot, ch.item.itemIdx, ch.item.itemId, ch.item.target)) {
+            itemCost = isBook ? 350 : 2_200;
+          }
         } else {
           const out = aiTakeTurn(stepState, u);
           if (out?.hit) for (const ls of out.hit.left) unitLeaves(stepState, ls);
           if (out?.cast) for (const ls of out.cast.left) unitLeaves(stepState, ls);
         }
 
-        // Measure immediate single-unit step impact
-        let postEnemyHp = 0;
-        let postEnemyCount = 0;
-        let postBossHp = 0;
-        let postAllyHp = 0;
-        let postAllyConfused = 0;
-        let postEnemyConfused = 0;
-        for (let es = PLAYER_SLOTS; es < UNIT_SLOTS; es++) {
-          const eu = cloned.units[es];
-          if (eu.status !== Status.Field) continue;
-          postEnemyCount++;
-          const ehp = cloned.officers[eu.officer].hp;
-          postEnemyHp += ehp;
-          if (es === snap.victorySlot) postBossHp = ehp;
-          if (eu.flags & UnitFlag.Confused) postEnemyConfused++;
-        }
-        for (const ps of snap.playerSlots) {
-          const pu = cloned.units[ps];
-          if (pu.status !== Status.Field) continue;
-          postAllyHp += cloned.officers[pu.officer].hp;
-          if (pu.flags & UnitFlag.Confused) postAllyConfused++;
-        }
+        const postStats = sumBoardStats(snap, cloned.units, cloned.officers);
+        const postEnemyCount = postStats.enemyCount;
+        const postBossHp = postStats.bossHp;
+        const preBossHp = preStats.bossHp;
 
-        const enemyDmg = Math.max(0, preEnemyHp - postEnemyHp);
+        const enemyDmg = Math.max(0, preStats.enemyHp - postStats.enemyHp);
         const bossDmg = Math.max(0, preBossHp - postBossHp);
-        const enemyKills = Math.max(0, preEnemyCount - postEnemyCount);
-        const allyHeal = Math.max(0, postAllyHp - preAllyHp);
-        const selfDmg = Math.max(0, preAllyHp - postAllyHp);
+        const enemyKills = Math.max(0, preStats.enemyCount - postEnemyCount);
+        const allyHeal = Math.max(0, postStats.allyHp - preStats.allyHp);
+        const selfDmg = Math.max(0, preStats.allyHp - postStats.allyHp);
         const expDelta = Math.max(0, oSelf.level * 100 + oSelf.exp - preSelfExp);
-        const curedConf = Math.max(0, preAllyConfused - postAllyConfused);
-        const inflictedConf = Math.max(0, postEnemyConfused - preEnemyConfused);
+        const curedConf = Math.max(0, preStats.allyConfused - postStats.allyConfused);
+        const inflictedConf = Math.max(0, postStats.enemyConfused - preStats.enemyConfused);
 
         const nextDuels = new Set(node.triggeredDuels);
         const nextTreasures = new Set(node.collectedTreasures);

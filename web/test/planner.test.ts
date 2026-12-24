@@ -2,19 +2,29 @@ import { describe, expect, it } from 'vitest';
 import { buildTacticalMap, EVOLVED_STRATEGY, FARMING_STRATEGY, MODE_ATTACK, MODE_HOLD, MODE_MOVE, MODE_MOVE_ONLY, MODE_WAIT, parseState, STATE_SIZE } from '../src/commander';
 import { DEFAULT_BENCHMARKS, simulateBattle, TACTICAL_BENCHMARKS } from '../src/evolver';
 import {
+  applyDirectTactic,
+  classifyBattlePhase,
   compareRollout,
   compareRolloutTiers,
   DEFAULT_VERIFY_SEEDS,
+  evaluateHorizonState,
   evaluateHorizonValue,
   evaluatePlanCandidates,
+  extractHorizonFeatures,
   isBetterRollout,
   LEARNED_HORIZON_WEIGHTS,
+  makeRolloutSummary,
+  planKey,
   planSignature,
   planTurn,
+  sequentialBeamSearch,
   setRuntimeHorizonWeights,
   type RolloutSummary,
 } from '../src/planner';
-import { CLASS_COUNT } from '../src/engine/battle/types';
+import { buildSnapshot } from '../src/planner/snapshot';
+import { createAiState, rebuildUnitMap } from '../src/engine/battle/ai';
+import { Rng } from '../src/engine/battle/rules';
+import { CLASS_COUNT, Status, UnitFlag } from '../src/engine/battle/types';
 import type { StageIntel } from '../src/stageintel';
 
 function makeFullDump() {
@@ -2499,7 +2509,158 @@ describe('multi-turn lookahead planner', () => {
     );
     setRuntimeHorizonWeights(null);
   });
+
+  it('matches Classic DOS aiblob.asm morale >= 1 clamp in applyDirectTactic without triggering direct morale-0 confusion', () => {
+    const s = parseState(makeFullDump())!;
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    // Put an enemy adjacent to slot 0 with very low morale (3) and zero confusion
+    const snap = buildSnapshot(s, terrain);
+    const enemySlot = snap.activeSlots.find((sl) => sl >= 15)!;
+    const units = snap.units.map((u) => ({ ...u }));
+    const officers = snap.officers.map((o) => ({ ...o, items: o.items.slice() }));
+    units[0].mp = 30;
+    units[0].flags &= ~(UnitFlag.Acted | UnitFlag.Confused);
+    units[enemySlot].x = units[0].x + 1;
+    units[enemySlot].y = units[0].y;
+    units[enemySlot].morale = 3;
+    units[enemySlot].flags &= ~UnitFlag.Confused;
+    const unitAt = new Uint8Array(snap.width * snap.height).fill(0xff);
+    const field = { width: snap.width, height: snap.height, terrain, unitAt, units, officers };
+    rebuildUnitMap(field);
+    const state = Object.assign(createAiState(field, new Rng(17), snap.items, snap.learn, snap.weather), {
+      closeup: false,
+      officerIds: snap.officerIds,
+    });
+
+    const ok = applyDirectTactic(state, 0, 18, enemySlot); // 견제 (morale drop)
+    expect(ok).toBe(true);
+    expect(units[enemySlot].status).toBe(Status.Field);
+    expect(units[enemySlot].morale).toBeGreaterThanOrEqual(1);
+    expect(units[enemySlot].flags & UnitFlag.Confused).toBe(0);
+  });
+
+  it('synthesizes valid Classic DOS coordinated plans in sequentialBeamSearch and honors expired deadlines', () => {
+    const s = parseState(makeFullDump())!;
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    const snap = buildSnapshot(s, terrain);
+    const tmap = buildTacticalMap(s, terrain, { exactReach: true });
+    const baseOrders = s.ours.map((u) => ({
+      slot: u.slot,
+      mode: MODE_ATTACK,
+      target: 0xff,
+      tx: u.x,
+      ty: u.y,
+      text: `${u.name}: 교전`,
+    }));
+
+    // Expired deadline returns empty array cleanly without fabricating unstepped plans
+    const expired = sequentialBeamSearch(
+      s,
+      snap,
+      tmap,
+      EVOLVED_STRATEGY,
+      'ISOLATE',
+      baseOrders,
+      (_u, cur) => [cur],
+      () => [null],
+      () => [null],
+      { beamWidth: 3, maxBranchPerUnit: 2, seed: 11, untilMs: 0 },
+    );
+    expect(expired).toEqual([]);
+
+    // Active run produces Classic DOS compatible plans covering all player units with preMoves=[]
+    const plans = sequentialBeamSearch(
+      s,
+      snap,
+      tmap,
+      EVOLVED_STRATEGY,
+      'ISOLATE',
+      baseOrders,
+      (u, cur) => [
+        cur,
+        { slot: u.slot, mode: MODE_HOLD, target: 0xff, tx: u.x, ty: u.y, text: `${u.name}: 사수` },
+      ],
+      () => [null],
+      () => [null],
+      { beamWidth: 3, maxBranchPerUnit: 2, seed: 11, untilMs: Infinity },
+    );
+    expect(plans.length).toBeGreaterThanOrEqual(1);
+    for (const p of plans) {
+      expect(p.preMoves).toEqual([]);
+      expect(p.orders.map((o) => o.slot).sort((a, b) => a - b)).toEqual(s.ours.map((u) => u.slot).sort((a, b) => a - b));
+      expect(planKey(p)).toBe(planSignature(p.orders, p.actions, p.itemActions, p.preMoves));
+    }
+  });
+
+  it('guarantees exact mathematical equivalence between fast-path evaluateHorizonState and full extractHorizonFeatures', () => {
+    const s = parseState(makeFullDump())!;
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    const snap = buildSnapshot(s, terrain);
+    const ctx = {
+      snap,
+      units: snap.units,
+      officers: snap.officers,
+      endPlayerHp: Math.round(snap.initPlayerHp * 0.85),
+      endPlayerMp: Math.round(snap.initPlayerMp * 0.7),
+      endPlayerCount: snap.initPlayerCount,
+      endEnemyHp: Math.round(snap.initEnemyHp * 0.4),
+      endEnemyCount: Math.max(1, snap.initEnemyCount - 1),
+      leaderMinHpRatio: 0.9,
+      minAllyHpRatio: 0.75,
+      weightedExpGained: 120,
+      inFinish: false,
+      farming: true,
+      remainingTurns: 14,
+      triggeredEvents: 1,
+      missedEvents: 0,
+      totalEvents: 2,
+    };
+
+    // Sparse default weights (fast path skips 45-slot board scan) must match full feature dot product exactly
+    const sparseFast = evaluateHorizonState(ctx, LEARNED_HORIZON_WEIGHTS);
+    const sparseFull = evaluateHorizonValue(extractHorizonFeatures(ctx), LEARNED_HORIZON_WEIGHTS);
+    expect(sparseFast).toBeCloseTo(sparseFull, 9);
+
+    // Dense weights (triggers board scan path) also match identically
+    const denseW = { ...LEARNED_HORIZON_WEIGHTS, enemyCastersCleared: 500, squadCohesion: 300, paceSurplus: 400 };
+    expect(evaluateHorizonState(ctx, denseW)).toBeCloseTo(evaluateHorizonValue(extractHorizonFeatures(ctx), denseW), 9);
+  });
+
+  it('classifies all 5 strategic BattlePhase states deterministically and builds clean default RolloutSummaries', () => {
+    const s = parseState(makeFullDump())!;
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    const snap = buildSnapshot(s, terrain);
+
+    expect(classifyBattlePhase(snap, EVOLVED_STRATEGY, true, false)).toBe('FINISH');
+    expect(classifyBattlePhase(snap, EVOLVED_STRATEGY, false, true)).toBe('FARM_DRAIN');
+    expect(classifyBattlePhase({ ...snap, hasAreaAmbush: true, imminentReinforcement: false }, EVOLVED_STRATEGY, false, false)).toBe(
+      'AMBUSH_OPEN',
+    );
+    expect(
+      classifyBattlePhase(
+        { ...snap, hasAreaAmbush: false, staticDefenders: true, mixedAggro: false, imminentReinforcement: false, outnumbered: false },
+        EVOLVED_STRATEGY,
+        false,
+        false,
+      ),
+    ).toBe('SIEGE_HOLD');
+    expect(
+      classifyBattlePhase(
+        { ...snap, hasAreaAmbush: false, staticDefenders: false, mixedAggro: true },
+        EVOLVED_STRATEGY,
+        false,
+        false,
+      ),
+    ).toBe('ISOLATE');
+
+    const summary = makeRolloutSummary({ score: 123, winRate: 1 });
+    expect(summary.score).toBe(123);
+    expect(summary.winRate).toBe(1);
+    expect(summary.leaderDeathRate).toBe(0);
+    expect(summary.totalOverflows).toBe(0);
+  });
 });
+
 
 
 

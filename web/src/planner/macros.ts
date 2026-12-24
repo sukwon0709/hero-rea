@@ -1,0 +1,1592 @@
+// Squad-level tactical macro plan builders for Stage A lookahead screening.
+
+import {
+  classReach,
+  classTerrainBonus,
+  decide,
+  decideActions,
+  decideItemActions,
+  DEFAULT_FARMING_PARAMS,
+  EVOLVED_STRATEGY,
+  hasMpOverflowRisk,
+  isSleepingEnemy,
+  minEnemyDist,
+  MODE_ATTACK,
+  MODE_HOLD,
+  MODE_MOVE,
+  MODE_MOVE_ONLY,
+  MODE_WAIT,
+  reachableCells,
+  RECOVERY,
+  type BattleState,
+  type BattleUnit,
+  type ItemAction,
+  type Order,
+  type Strategy,
+  type TacticAction,
+  type TacticalMap,
+} from "../commander";
+import { healingItemSpec } from "../engine/battle/combat";
+import { castableTactics, maxMp } from "../engine/battle/rules";
+import {
+  CLASS_BAND,
+  CLASS_SORCERER,
+  CLASS_SUPPLY,
+  NONE,
+  resistsTactics,
+  terrainDefence,
+  UnitFlag,
+} from "../engine/battle/types";
+import {
+  hasImminentTurnAmbush,
+  isBattleEndingEvent,
+  isEventDeferred,
+  isInExitZone,
+  type StageIntel,
+} from "../stageintel";
+import { findRescueApproachCell, pickIsolatedVanguard } from "./candidates";
+import {
+  canCastHpHeal,
+  computeBossDuelDist,
+  computeDynamicFinishTurns,
+  computeFarmResources,
+  dist,
+  ENEMY_COMMANDER,
+  EXIT_UNREACHABLE,
+  findPriorityWoundedAlly,
+  isCombatCrisis,
+  isThreatenedBySlot,
+  needsExp,
+  pickBossMarchOrder,
+  pickSafeSupportStep,
+  planSignature,
+  ratio,
+  safeOrders,
+  squadRearCentroid,
+  type CandidatePlan,
+} from "./snapshot";
+
+/** Generates a diverse set of macro team plans for Stage A screening. */
+export function buildMacroPlans(
+  s: BattleState,
+  terrain: Uint8Array,
+  tmap: TacticalMap,
+  strategy: Strategy,
+  staticDefenders: boolean,
+  inFinish: boolean,
+  stageIntel: StageIntel | null = null,
+  victorySlot: number = ENEMY_COMMANDER,
+  vipSlot: number = NONE,
+  exitDistMap: Int16Array | null = null,
+  exitTarget: { x: number; y: number } | null = null,
+  cmdDistMap: Int16Array | null = null,
+): CandidatePlan[] {
+  const plans: CandidatePlan[] = [];
+  const seen = new Set<string>();
+  const push = (label: string, rawOrders: Order[], actions?: TacticAction[], itemActions?: ItemAction[]) => {
+    const orders = safeOrders(s, rawOrders);
+    const acts = actions ?? decideActions(s, strategy, orders, vipSlot);
+    const items = itemActions ?? decideItemActions(s, orders, acts, vipSlot);
+    const sig = planSignature(orders, acts, items, []);
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      plans.push({ label, orders, actions: acts, itemActions: items, preMoves: [] });
+    }
+  };
+
+  const occupied = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
+  const leader = s.bySlot.get(s.leader);
+  const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+  const mixedAggroEarly = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
+  const imminentReinforceEarly = Boolean(hasImminentTurnAmbush(stageIntel, s.turn, 2));
+  const isolateSleepingEarly = !inFinish && (mixedAggroEarly || imminentReinforceEarly);
+
+  // Precompute deferred battle-ending event rivals per ally slot BEFORE Macro #1 so NO macro plan
+  // (not even Turn-1 base/evolved/cautious/evade) accidentally walks a duel/persuasion actor adjacent to the boss!
+  const deferredRivalsBySlot = new Map<number, BattleUnit[]>();
+  if (stageIntel) {
+    for (const ev of [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])]) {
+      if (!isEventDeferred(ev, s, victorySlot, inFinish, Boolean(strategy.farming), isolateSleepingEarly)) continue;
+      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+      if (!rival) continue;
+      for (const u of s.ours) {
+        if (ev.actorOfficer === 0x400 || ev.actorOfficer === u.officer) {
+          const list = deferredRivalsBySlot.get(u.slot) ?? [];
+          list.push(rival);
+          deferredRivalsBySlot.set(u.slot, list);
+        }
+      }
+    }
+  }
+  const guardDeferredActor = (u: BattleUnit, proposed: Order): Order => {
+    const rivals = deferredRivalsBySlot.get(u.slot);
+    if (!rivals || !rivals.length) return proposed;
+    const tgtUnit = proposed.target !== NONE ? s.bySlot.get(proposed.target) : undefined;
+    const risky =
+      proposed.mode === MODE_ATTACK ||
+      (tgtUnit && rivals.some((r) => r.slot === tgtUnit.slot || dist(tgtUnit, r) <= 2)) ||
+      (proposed.mode !== MODE_HOLD && proposed.mode !== MODE_WAIT && rivals.some((r) => dist({ x: proposed.tx, y: proposed.ty }, r) === 1));
+    if (!risky) return proposed;
+    const nonBossSafe = s.enemies.filter((e) => e.slot !== victorySlot && rivals.every((r) => e.slot !== r.slot && dist(e, r) >= 3));
+    if (nonBossSafe.length > 0) {
+      const foe = nonBossSafe.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
+      return {
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: foe.slot,
+        tx: foe.x,
+        ty: foe.y,
+        text: `${u.name}: 보스 일기토 보존 · ${foe.name} 우회 소탕`,
+      };
+    }
+    const uCells = reachableCells(u, s, terrain, occupied, new Set()).filter((c) => rivals.every((r) => dist(c, r) >= 2));
+    if (uCells.length > 0) {
+      const nonBossAny = s.enemies.filter((e) => e.slot !== victorySlot && rivals.every((r) => e.slot !== r.slot));
+      const anchor = nonBossAny.length > 0 ? nonBossAny.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a)) : u;
+      const best = uCells.reduce((a, c) =>
+        dist(c, anchor) - Math.max(0, tmap.defAt(c.idx)) * 0.05 < dist(a, anchor) - Math.max(0, tmap.defAt(a.idx)) * 0.05 ? c : a,
+      );
+      if (best.x !== u.x || best.y !== u.y) {
+        return {
+          slot: u.slot,
+          mode: MODE_MOVE_ONLY,
+          target: NONE,
+          tx: best.x,
+          ty: best.y,
+          text: `${u.name}: 보스 일기토 보존 우회 (${best.x},${best.y})`,
+        };
+      }
+    }
+    return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 일기토 예약 대기` };
+  };
+  const guardAllDeferred = (orders: Order[]): Order[] => {
+    if (!deferredRivalsBySlot.size) return orders;
+    return orders.map((o) => {
+      const u = s.bySlot.get(o.slot);
+      return u ? guardDeferredActor(u, o) : o;
+    });
+  };
+  const retreatWounded = (u: BattleUnit, claimed: Set<number>): Order => {
+    const uCells = reachableCells(u, s, terrain, occupied, claimed);
+    const safe = uCells.reduce((a, c) => {
+      const sc = (x: { x: number; y: number; idx: number }) => {
+        const atk = tmap.attackersAt(x.x, x.y);
+        const haz = tmap.elemHazardAt(x.x, x.y, x.idx, u.intel);
+        const inc = tmap.incomingDamageAt(u, x.x, x.y, x.idx);
+        const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 80 : 0;
+        return (
+          (atk === 0 ? 55 : -atk * 24) -
+          (inc >= u.troops ? 120 : (inc / Math.max(1, u.troops)) * 65) -
+          haz * 1.8 +
+          tmap.terrainAdvantageAt(x.x, x.y, x.idx) +
+          (RECOVERY.has(terrain[x.idx]) ? 32 : 0) +
+          Math.min(minEnemyDist(s, x), 7) * 4 -
+          sleepPen
+        );
+      };
+      return sc(c) > sc(a) ? c : a;
+    });
+    claimed.add(safe.idx);
+    if (safe.x === u.x && safe.y === u.y) {
+      return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 부상 안전 대기` };
+    }
+    return {
+      slot: u.slot,
+      mode: MODE_MOVE_ONLY,
+      target: NONE,
+      tx: safe.x,
+      ty: safe.y,
+      text: `${u.name}: 부상 안전 철수 (${safe.x},${safe.y})`,
+    };
+  };
+
+  // 1) Current strategy baseline (+ deferred-duel-safe & conserve-items variants)
+  const baseOrders = decide(s, terrain, strategy);
+  const baseActs = decideActions(s, strategy, baseOrders, vipSlot);
+  const baseItems = decideItemActions(s, baseOrders, baseActs, vipSlot);
+  if (deferredRivalsBySlot.size > 0) {
+    push('기본 전략(일기토 보존)', guardAllDeferred(baseOrders));
+  }
+  push('기본 전략', baseOrders, baseActs, baseItems);
+  if (baseItems.length > 0) {
+    push('기본 전략(도구 절약)', baseOrders, baseActs, []);
+  }
+
+  // 2) Evolved champion baseline
+  const evolvedOrders = guardAllDeferred(decide(s, terrain, EVOLVED_STRATEGY));
+  push('진화 챔피언', evolvedOrders, decideActions(s, EVOLVED_STRATEGY, evolvedOrders, vipSlot));
+
+  // 3) Terrain-cautious variant (skip during urgent finish push)
+  if (!inFinish) {
+    const cautiousSt: Strategy = {
+      ...strategy,
+      farming: true,
+      farmingParams: { ...DEFAULT_FARMING_PARAMS, ...(strategy.farmingParams ?? {}), terrainSense: 'cautious', leaderRole: 'safe-rear' },
+    };
+    const cautOrders = guardAllDeferred(decide(s, terrain, cautiousSt));
+    push('신중 지형 선점', cautOrders, decideActions(s, cautiousSt, cautOrders));
+  }
+
+  // 4) All-Wait / Bait outside range (skip when enemies are static Hold/Wait defenders or in finish phase)
+  if (!staticDefenders && !inFinish) {
+    const baitOrders: Order[] = s.ours.map((u) => {
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      const atk = tmap.attackersAt(u.x, u.y);
+      const haz = tmap.elemHazardAt(u.x, u.y, u.y * s.width + u.x, u.intel);
+      if (atk === 0 && haz === 0) {
+        return { slot: u.slot, mode: MODE_WAIT, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 사정거리 밖 유인 대기` };
+      }
+      return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 진형 사수 대기` };
+    });
+    push('전원 유인 대기', baitOrders);
+  }
+
+  const combatCrisisMacro = isCombatCrisis(s.ours.length, s.enemies.length);
+
+  // 5) Leader safe retreat + frontline attack nearest
+  if (leader && s.ours.some((u) => u.slot === leader.slot)) {
+    const avoidLeaderExit =
+      !inFinish && !combatCrisisMacro && stageIntel?.preferredVictory === 'combat-team-exp' && stageIntel.exits.length > 0
+        ? (x: number, y: number) => isInExitZone(stageIntel, leader.officer, x, y)
+        : () => false;
+    const hasEnemyElem = tmap.threats.some((th) => th.elems.length > 0);
+    const evadeClaimed = new Set<number>();
+    const pickSafeRetreat = (u: BattleUnit) => {
+      const uCells = reachableCells(u, s, terrain, occupied, evadeClaimed);
+      const safePool = u.slot === leader.slot ? uCells.filter((c) => !avoidLeaderExit(c.x, c.y)) : uCells;
+      const pool = safePool.length ? safePool : uCells;
+      const ex0 = stageIntel?.exits.length ? stageIntel.exits[0] : null;
+      const isExitRunner = Boolean(
+        ex0 && (ex0.officer === u.officer || (ex0.officer === 0x400 && u.slot === s.leader)),
+      );
+      const curExitCost =
+        isExitRunner && exitDistMap && exitDistMap[u.y * s.width + u.x] < EXIT_UNREACHABLE
+          ? exitDistMap[u.y * s.width + u.x]
+          : null;
+      const best = pool.reduce((b, c) => {
+        const sc = (x: { x: number; y: number; idx: number }) => {
+          const ed = minEnemyDist(s, x);
+          const isEdgeX = x.x === 0 || x.x === s.width - 1;
+          const isEdgeY = x.y === 0 || x.y === s.height - 1;
+          const cornerPen = ed <= 6 ? (isEdgeX && isEdgeY ? 30 : isEdgeX || isEdgeY ? 12 : 0) : 0;
+          const immuneBonus = hasEnemyElem && resistsTactics(terrain[x.idx]) ? 24 : 0;
+          const exitBias =
+            curExitCost !== null && exitDistMap && exitDistMap[x.idx] < EXIT_UNREACHABLE
+              ? (curExitCost - exitDistMap[x.idx]) * 4.5
+              : 0;
+          return (
+            (tmap.attackersAt(x.x, x.y) === 0 ? 40 : -tmap.attackersAt(x.x, x.y) * 20) -
+            tmap.elemHazardAt(x.x, x.y, x.idx, u.intel) * 2.2 +
+            immuneBonus +
+            Math.max(0, tmap.defAt(x.idx)) +
+            (RECOVERY.has(terrain[x.idx]) ? 25 : 0) +
+            exitBias +
+            Math.min(ed, 6) * 4 -
+            cornerPen
+          );
+        };
+        return sc(c) > sc(b) ? c : b;
+      });
+      evadeClaimed.add(best.idx);
+      return best;
+    };
+    const evadeOrders: Order[] = s.ours.map((u) => {
+      if (u.slot === leader.slot || u.slot === vipSlot) {
+        const safest = pickSafeRetreat(u);
+        return {
+          slot: u.slot,
+          mode: MODE_MOVE_ONLY,
+          target: NONE,
+          tx: safest.x,
+          ty: safest.y,
+          text: `${u.name}: ${u.slot === leader.slot ? '유비' : 'VIP'} 안전 대피 (${safest.x},${safest.y})`,
+        };
+      }
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) {
+        const hurt = u.cls === CLASS_SUPPLY && canCastHpHeal(u, s.learnTable) ? findPriorityWoundedAlly(s, vipSlot, u.slot) : null;
+        if (hurt && dist(u, hurt) > 2) {
+          const step = pickSafeSupportStep(u, hurt, s, terrain, occupied, evadeClaimed, tmap);
+          if (step) {
+            evadeClaimed.add(step.idx);
+            return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 치유 합류 이동 (${step.x},${step.y})` };
+          }
+        }
+        if (u.cls === CLASS_BAND) {
+          const centroid = squadRearCentroid(s, u.slot);
+          if (centroid && dist(u, centroid) > 3) {
+            const step = pickSafeSupportStep(u, centroid, s, terrain, occupied, evadeClaimed, tmap);
+            if (step) {
+              evadeClaimed.add(step.idx);
+              return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 군악대 합류 이동 (${step.x},${step.y})` };
+            }
+          }
+        }
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+      }
+      if (!inFinish && ratio(u) < 0.48) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (inFinish) {
+        const finCmd = victorySlot !== NONE ? (s.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
+        if (finCmd && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY) {
+          return guardDeferredActor(u, {
+            slot: u.slot,
+            mode: MODE_MOVE,
+            target: finCmd.slot,
+            tx: finCmd.x,
+            ty: finCmd.y,
+            text: `${u.name}: 유비 엄호·보스 집중 → ${finCmd.name}`,
+          });
+        }
+      }
+      return guardDeferredActor(u, { slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 전선 교전 (유비 엄호)` });
+    });
+    push('유비 대피 + 전선 교전', evadeOrders);
+  }
+
+  const fpMacro = { ...DEFAULT_FARMING_PARAMS, ...(strategy.farmingParams ?? {}) };
+  const farmResMacro = computeFarmResources(s, terrain);
+  const hasAreaAmbushMacro = Boolean(stageIntel?.ambushes?.some((a) => a.kind === 'area'));
+  const hasUncollectedTreasure = !inFinish && Boolean(stageIntel?.treasures?.length);
+  const cmd = victorySlot !== NONE ? (s.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
+  const hasFutureTurnAmbushMacro = Boolean(
+    stageIntel?.ambushes?.some((a) => a.kind === 'turn' && (a.turn === 0 || a.turn > s.turn + 1)),
+  );
+  const fighterCountMacro = s.ours.filter(
+    (u) => u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY && ratio(u) >= 0.55 && (u.flags & UnitFlag.Confused) === 0,
+  ).length;
+  const hasFarmResMacro =
+    (farmResMacro.hasBand && farmResMacro.bandPotential > 0) ||
+    (s.ours.length >= 2 && farmResMacro.farmableMp >= 12) ||
+    farmResMacro.chipFarmReady;
+  const bossDuelDistMacro = computeBossDuelDist(s, stageIntel, victorySlot);
+  const dynFinishMacro = computeDynamicFinishTurns(
+    cmd && s.ours.length ? s.ours.reduce((acc, u) => acc + dist(u, cmd), 0) / s.ours.length : 0,
+    cmd && s.ours.length ? Math.min(...s.ours.map((u) => dist(u, cmd))) : 0,
+    s.turnLimit,
+    fpMacro.finishTurns,
+    Boolean(cmd && RECOVERY.has(terrain[cmd.y * s.width + cmd.x])),
+    hasAreaAmbushMacro,
+    s.enemies.length <= 1 && !hasFutureTurnAmbushMacro,
+    cmd ? ratio(cmd) : 1,
+    fighterCountMacro,
+    hasFarmResMacro,
+    bossDuelDistMacro,
+  );
+  const vipUnitMacro = vipSlot !== NONE && vipSlot !== s.leader ? s.bySlot.get(vipSlot) : undefined;
+  const squadHealthyForFarm =
+    (!leader || (ratio(leader) >= 0.72 && (leader.flags & UnitFlag.Confused) === 0)) &&
+    (!vipUnitMacro || (ratio(vipUnitMacro) >= 0.72 && (vipUnitMacro.flags & UnitFlag.Confused) === 0)) &&
+    !s.ours.some((u) => (u.flags & UnitFlag.Confused) !== 0 || ratio(u) < 0.55);
+  const safeFarmAtTurn0 =
+    strategy.farming &&
+    !inFinish &&
+    squadHealthyForFarm &&
+    s.turnLimit > 0 &&
+    remaining >= dynFinishMacro + 2 &&
+    !hasAreaAmbushMacro &&
+    !hasFutureTurnAmbushMacro &&
+    !hasUncollectedTreasure &&
+    !imminentReinforceEarly &&
+    hasFarmResMacro &&
+    s.enemies.length <= Math.max(1, fpMacro.spareEnemies);
+
+  // 5b) Safe End-of-Battle EXP Farm Formation (supports 1..3 군악대 disjoint '+' crosses at safe dist-3
+  //     so 4..12 allies fire #18/#15/#21/#24/#30 (+8/+12 EXP) simultaneously, plus safe fortress chipper!)
+  if (safeFarmAtTurn0) {
+    const bandUnits = s.ours.filter((u) => u.cls === CLASS_BAND);
+    const bandSlotSet = new Set(bandUnits.map((b) => b.slot));
+    const foe = s.enemies[0];
+    const farmClaimed = new Set<number>();
+    const foeIdx = foe ? foe.y * s.width + foe.x : -1;
+    const foeOnRec = Boolean(foe && foe.mode === MODE_HOLD && foeIdx >= 0 && RECOVERY.has(terrain[foeIdx]));
+    const hasBossEvent = Boolean(
+      foe &&
+        stageIntel &&
+        [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])].some(
+          (ev) => ev.enemyOfficer === foe.officer && isBattleEndingEvent(ev, s, victorySlot),
+        ),
+    );
+    const anyDebuffFarmer = s.ours.some(
+      (u) =>
+        u.cls !== CLASS_BAND &&
+        needsExp(u) &&
+        !hasMpOverflowRisk(u) &&
+        castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], Math.max(u.mp, 8), s.learnTable).some(
+          (t) => t >= 15 && t <= 20,
+        ),
+    );
+    const chipper =
+      farmResMacro.chipFarmReady && foe && foeOnRec && ratio(foe) >= 0.65 && !hasBossEvent
+        ? s.ours
+            .filter(
+              (u) =>
+                u.slot !== s.leader &&
+                u.slot !== vipSlot &&
+                u.cls !== CLASS_BAND &&
+                u.cls !== CLASS_SUPPLY &&
+                !hasMpOverflowRisk(u) &&
+                needsExp(u) &&
+                ratio(u) >= 0.72 &&
+                classReach(u.cls) > 0 &&
+                !castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable).some(
+                  (t) => t >= 15 && t <= 35,
+                ),
+            )
+            .sort((a, b) => a.level - b.level || dist(a, foe) - dist(b, foe))[0]
+        : undefined;
+    // Place all 1..3 군악대 anchors first, spreading additional bands >=3 tiles apart so '+' crosses never collide!
+    const bandAnchorBySlot = new Map<number, { x: number; y: number; moved: boolean }>();
+    const placedBandAnchors: { x: number; y: number }[] = [];
+    for (let bi = 0; bi < bandUnits.length; bi++) {
+      const b = bandUnits[bi];
+      const wantCloserForDebuff = bi === 0 && Boolean(foe && isSleepingEnemy(foe) && anyDebuffFarmer && dist(b, foe) > 4);
+      const tooClose = placedBandAnchors.some((p) => Math.abs(p.x - b.x) + Math.abs(p.y - b.y) <= 2);
+      if (tmap.attackersAt(b.x, b.y) === 0 && !wantCloserForDebuff && !tooClose) {
+        bandAnchorBySlot.set(b.slot, { x: b.x, y: b.y, moved: false });
+        placedBandAnchors.push({ x: b.x, y: b.y });
+        farmClaimed.add(b.y * s.width + b.x);
+      } else {
+        const bCells = reachableCells(b, s, terrain, occupied, farmClaimed);
+        const safeB = bCells.reduce((a, c) => {
+          const sc = (x: { x: number; y: number; idx: number }) => {
+            const diagAlign =
+              wantCloserForDebuff && foe && dist(x, foe) === 3 && Math.abs(x.x - foe.x) <= 2 && Math.abs(x.y - foe.y) <= 2 ? 22 : 0;
+            const sepBonus = placedBandAnchors.reduce((acc, p) => {
+              const pd = Math.abs(p.x - x.x) + Math.abs(p.y - x.y);
+              return acc + (pd >= 3 && pd <= 5 ? 34 : pd <= 2 ? -65 : -Math.max(0, pd - 6) * 4);
+            }, 0);
+            return (
+              (tmap.attackersAt(x.x, x.y) === 0 ? 40 : -tmap.attackersAt(x.x, x.y) * 20) +
+              Math.max(0, tmap.defAt(x.idx)) +
+              diagAlign +
+              sepBonus -
+              (wantCloserForDebuff && foe ? Math.abs(dist(x, foe) - 3) * 14 : 0)
+            );
+          };
+          return sc(c) > sc(a) ? c : a;
+        });
+        farmClaimed.add(safeB.idx);
+        bandAnchorBySlot.set(b.slot, { x: safeB.x, y: safeB.y, moved: safeB.x !== b.x || safeB.y !== b.y });
+        placedBandAnchors.push({ x: safeB.x, y: safeB.y });
+      }
+    }
+    const bandCenterSet = new Set(placedBandAnchors.map((p) => p.y * s.width + p.x));
+    const crossMap = new Map<number, [number, number]>();
+    for (const p of placedBandAnchors) {
+      for (const [x, y] of [
+        [p.x, p.y - 1],
+        [p.x + 1, p.y],
+        [p.x, p.y + 1],
+        [p.x - 1, p.y],
+      ] as [number, number][]) {
+        if (x < 0 || y < 0 || x >= s.width || y >= s.height) continue;
+        const idx = y * s.width + x;
+        if (bandCenterSet.has(idx)) continue;
+        if (terrainDefence(terrain[idx]) === 0xff) continue;
+        if (foe && Math.abs(x - foe.x) + Math.abs(y - foe.y) < 2) continue;
+        crossMap.set(idx, [x, y]);
+      }
+    }
+    const crossSpots = [...crossMap.values()];
+    const farmOrders: Order[] = s.ours.map((u) => {
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (bandSlotSet.has(u.slot)) {
+        const anc = bandAnchorBySlot.get(u.slot)!;
+        return anc.moved
+          ? { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: anc.x, ty: anc.y, text: `${u.name}: 군악대 안전 이동 (${anc.x},${anc.y})` }
+          : { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 군악대 안전 파밍 중심` };
+      }
+      if (chipper && foe && u.slot === chipper.slot) {
+        return {
+          slot: u.slot,
+          mode: MODE_MOVE,
+          target: foe.slot,
+          tx: foe.x,
+          ty: foe.y,
+          text: `${u.name}: 안전 요새 견제 파밍 → ${foe.name}`,
+        };
+      }
+      if (placedBandAnchors.length > 0 && needsExp(u) && crossSpots.length > 0) {
+        if (placedBandAnchors.some((p) => dist(u, p) === 1) && (!foe || dist(u, foe) >= 2)) {
+          farmClaimed.add(u.y * s.width + u.x);
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 군악대 십자 파밍` };
+        }
+        const uCells = reachableCells(u, s, terrain, occupied, farmClaimed);
+        const spot = crossSpots
+          .map(([x, y]) => uCells.find((c) => c.x === x && c.y === y))
+          .filter((c): c is { x: number; y: number; idx: number } => Boolean(c))
+          .sort((a, b) => {
+            if (!foe) return dist(a, u) - dist(b, u);
+            const aDiag = Math.abs(a.x - foe.x) === 1 && Math.abs(a.y - foe.y) === 1 ? 0 : 1;
+            const bDiag = Math.abs(b.x - foe.x) === 1 && Math.abs(b.y - foe.y) === 1 ? 0 : 1;
+            return aDiag - bDiag || Math.abs(dist(a, foe) - 2) - Math.abs(dist(b, foe) - 2);
+          })[0];
+        if (spot) {
+          farmClaimed.add(spot.idx);
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: spot.x,
+            ty: spot.y,
+            text: `${u.name}: 군악대 십자 파밍 합류 (${spot.x},${spot.y})`,
+          };
+        }
+      }
+      // If standing orthogonally adjacent to the spared enemy, step back 1 tile so neither enemy strikes nor our counterattacks kill it early
+      if (foe && dist(u, foe) === 1) {
+        const uCells = reachableCells(u, s, terrain, occupied, farmClaimed);
+        const stepOut = uCells
+          .filter((c) => dist(c, foe) >= 2)
+          .sort((a, b) => tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y) || Math.max(0, tmap.defAt(b.idx)) - Math.max(0, tmap.defAt(a.idx)))[0];
+        if (stepOut) {
+          farmClaimed.add(stepOut.idx);
+          return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: stepOut.x, ty: stepOut.y, text: `${u.name}: 보스 보존 파밍 (${stepOut.x},${stepOut.y})` };
+        }
+      }
+      return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 안전 경험치 파밍` };
+    });
+    push('안전 경험치 파밍 진형', farmOrders);
+  }
+
+  // 5c) Coordinated Frontline Withdrawal & Tank Swap (promoted early so tight budgets always screen it!)
+  if (!inFinish && s.ours.length >= 2) {
+    const endangered = new Set<number>();
+    for (const u of s.ours) {
+      if (hasMpOverflowRisk(u)) continue;
+      const idx = u.y * s.width + u.x;
+      const inc = tmap.incomingDamageAt(u, u.x, u.y, idx);
+      const isProt = u.slot === s.leader || u.slot === vipSlot;
+      if (
+        (isProt && (ratio(u) < 0.72 || inc >= u.troops * 0.65)) ||
+        (!isProt && (ratio(u) < 0.62 || inc >= u.troops * 0.75))
+      ) {
+        endangered.add(u.slot);
+      }
+    }
+    if (endangered.size > 0) {
+      const swapClaimed = new Set<number>();
+      const healers = s.ours.filter(
+        (a) =>
+          a.cls === CLASS_SUPPLY ||
+          a.cls === CLASS_BAND ||
+          a.cls === CLASS_SORCERER ||
+          (a.items?.some((id) => id !== NONE && healingItemSpec(id) !== null) ?? false),
+      );
+      const retreatCenter = {
+        x: leader ? leader.x : s.ours[0].x,
+        y: leader ? leader.y : s.ours[0].y,
+      };
+      const swapOrders: Order[] = s.ours.map((u) => {
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        const uCells = reachableCells(u, s, terrain, occupied, swapClaimed);
+        const isProt = u.slot === s.leader || u.slot === vipSlot;
+        if (endangered.has(u.slot) || isProt) {
+          const safe = uCells.reduce((a, c) => {
+            const sc = (x: { x: number; y: number; idx: number }) => {
+              const atk = tmap.attackersAt(x.x, x.y);
+              const haz = tmap.elemHazardAt(x.x, x.y, x.idx, u.intel);
+              const inc = tmap.incomingDamageAt(u, x.x, x.y, x.idx);
+              const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 80 : 0;
+              const ed = minEnemyDist(s, x);
+              const isEdgeX = x.x === 0 || x.x === s.width - 1;
+              const isEdgeY = x.y === 0 || x.y === s.height - 1;
+              const cornerPen = isProt && ed <= 6 ? (isEdgeX && isEdgeY ? 30 : isEdgeX || isEdgeY ? 12 : 0) : 0;
+              const healNear = healers.length
+                ? Math.max(0, 18 - Math.min(...healers.filter((h) => h.slot !== u.slot).map((h) => dist(x, h)), 8) * 4)
+                : 0;
+              return (
+                (atk === 0 ? 55 : -atk * 24) -
+                (inc >= u.troops ? 120 : (inc / Math.max(1, u.troops)) * 65) -
+                haz * 1.8 +
+                tmap.terrainAdvantageAt(x.x, x.y, x.idx) * 1.1 +
+                (RECOVERY.has(terrain[x.idx]) ? 32 : 0) +
+                healNear +
+                Math.min(ed, 7) * 5 -
+                cornerPen -
+                sleepPen
+              );
+            };
+            return sc(c) > sc(a) ? c : a;
+          });
+          swapClaimed.add(safe.idx);
+          if (safe.x === u.x && safe.y === u.y) {
+            return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 교대 방어 대기` };
+          }
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: safe.x,
+            ty: safe.y,
+            text: `${u.name}: 선봉 교대 안전 철수 (${safe.x},${safe.y})`,
+          };
+        }
+        const isSupp = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+        if (isSupp) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 회복 지원 대기` };
+        }
+        const screen = uCells.reduce((a, c) => {
+          const sc = (x: { x: number; y: number; idx: number }) => {
+            const atk = tmap.attackersAt(x.x, x.y);
+            const haz = tmap.elemHazardAt(x.x, x.y, x.idx, u.intel);
+            const inc = tmap.incomingDamageAt(u, x.x, x.y, x.idx);
+            const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 80 : 0;
+            const lethalPen = inc >= u.troops ? 100 : (inc / Math.max(1, u.troops)) * 35;
+            return (
+              tmap.terrainAdvantageAt(x.x, x.y, x.idx) * 1.4 +
+              classTerrainBonus(u.cls, terrain[x.idx]) * 1.0 -
+              haz * 1.5 -
+              lethalPen -
+              (atk >= 3 ? atk * 18 : atk * 4) -
+              Math.abs(dist(x, retreatCenter) - 2) * 5 -
+              sleepPen
+            );
+          };
+          return sc(c) > sc(a) ? c : a;
+        });
+        swapClaimed.add(screen.idx);
+        if (screen.x === u.x && screen.y === u.y) {
+          return { slot: u.slot, mode: MODE_WAIT, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 교대 엄호 사수` };
+        }
+        return {
+          slot: u.slot,
+          mode: tmap.attackersAt(screen.x, screen.y) === 0 ? MODE_MOVE_ONLY : MODE_MOVE,
+          target: NONE,
+          tx: screen.x,
+          ty: screen.y,
+          text: `${u.name}: 교대 길목 엄호 (${screen.x},${screen.y})`,
+        };
+      });
+      push('선봉 교대·동시 철수', swapOrders);
+    }
+  }
+
+  // 5d) Anti-Caster & Anti-Healer Blitz (promoted early so caster-heavy & boss-healer maps always screen it!)
+  if (!inFinish) {
+    const enemyCasters = s.enemies.filter(
+      (e) =>
+        (e.cls === CLASS_SUPPLY ||
+          e.cls === CLASS_BAND ||
+          (e.mp >= 4 &&
+            (e.cls === CLASS_SORCERER ||
+              castableTactics({ cls: e.cls, level: e.level } as Parameters<typeof castableTactics>[0], e.mp, s.learnTable).some(
+                (t) => t <= 14,
+              )))) &&
+        (!isolateSleepingEarly || !isSleepingEnemy(e)),
+    );
+    const nonBossCasters = enemyCasters.filter((e) => e.slot !== victorySlot);
+    const casterPool = strategy.farming && nonBossCasters.length > 0 ? nonBossCasters : enemyCasters;
+    if (casterPool.length > 0) {
+      const squadCenter = {
+        x: s.ours.reduce((a, u) => a + u.x, 0) / Math.max(1, s.ours.length),
+        y: s.ours.reduce((a, u) => a + u.y, 0) / Math.max(1, s.ours.length),
+      };
+      const primaryCaster = casterPool.reduce((a, e) => (dist(e, squadCenter) < dist(a, squadCenter) ? e : a));
+      const blitzClaimed = new Set<number>();
+      const blitzOrders: Order[] = s.ours.map((u) => {
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        const isRear = u.slot === s.leader || u.slot === vipSlot || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+        if (isRear) {
+          const uCells = reachableCells(u, s, terrain, occupied, blitzClaimed);
+          const safe = uCells.reduce((a, c) => {
+            const sc = (x: { x: number; y: number; idx: number }) => {
+              const ed = minEnemyDist(s, x);
+              const isEdge = x.x === 0 || x.x === s.width - 1 || x.y === 0 || x.y === s.height - 1;
+              const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 90 : 0;
+              return (
+                (tmap.attackersAt(x.x, x.y) === 0 ? 48 : -tmap.attackersAt(x.x, x.y) * 28) -
+                tmap.elemHazardAt(x.x, x.y, x.idx, u.intel) * 2.2 +
+                tmap.terrainAdvantageAt(x.x, x.y, x.idx) * 1.1 +
+                Math.min(ed, 6) * 4 -
+                (isEdge ? 14 : 0) -
+                sleepPen -
+                dist(x, squadCenter) * 3.5
+              );
+            };
+            return sc(c) > sc(a) ? c : a;
+          });
+          blitzClaimed.add(safe.idx);
+          return safe.x === u.x && safe.y === u.y
+            ? { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 안전 대기` }
+            : { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: safe.x, ty: safe.y, text: `${u.name}: 책사 회피 안전 이동 (${safe.x},${safe.y})` };
+        }
+        if (ratio(u) < 0.48) return retreatWounded(u, blitzClaimed);
+        return guardDeferredActor(u, {
+          slot: u.slot,
+          mode: MODE_MOVE,
+          target: primaryCaster.slot,
+          tx: primaryCaster.x,
+          ty: primaryCaster.y,
+          text: `${u.name}: 적 책사·치유사 ${primaryCaster.name} 우선 제압`,
+        });
+      });
+      push(`책사·치유사 우선 제압(${primaryCaster.name})`, blitzOrders);
+    }
+  }
+
+  // 5e) Fortify Terrain & Chokepoint Defensive Line (promoted early for tight-budget defensive staging!)
+  if (!inFinish && (tmap.hasMobileEnemies || imminentReinforceEarly || s.enemies.length > s.ours.length)) {
+    const fortClaimed = new Set<number>();
+    const squadCenter = {
+      x: s.ours.reduce((a, u) => a + u.x, 0) / Math.max(1, s.ours.length),
+      y: s.ours.reduce((a, u) => a + u.y, 0) / Math.max(1, s.ours.length),
+    };
+    const fortOrders: Order[] = s.ours.map((u) => {
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      const isRear =
+        u.slot === s.leader || u.slot === vipSlot || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || u.cls === CLASS_SORCERER;
+      const uCells = reachableCells(u, s, terrain, occupied, fortClaimed);
+      const best = uCells.reduce((a, c) => {
+        const sc = (x: { x: number; y: number; idx: number }) => {
+          const tAdv = tmap.terrainAdvantageAt(x.x, x.y, x.idx);
+          const clsAff = classTerrainBonus(u.cls, terrain[x.idx]);
+          const haz = tmap.elemHazardAt(x.x, x.y, x.idx, u.intel);
+          const atk = tmap.attackersAt(x.x, x.y);
+          const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 75 : 0;
+          const cohesion = -dist(x, squadCenter) * 4.5;
+          const isEdgeX = x.x === 0 || x.x === s.width - 1;
+          const isEdgeY = x.y === 0 || x.y === s.height - 1;
+          const cornerPen = isRear && minEnemyDist(s, x) <= 6 ? (isEdgeX && isEdgeY ? 30 : isEdgeX || isEdgeY ? 12 : 0) : 0;
+          if (isRear) {
+            return (atk === 0 ? 36 : -atk * 24) + tAdv * 1.1 + clsAff * 0.9 - haz * 2.0 - cornerPen - sleepPen + cohesion;
+          }
+          return tAdv * 1.45 + clsAff * 1.1 - haz * 1.5 - (atk >= 3 ? atk * 18 : atk * 5) - sleepPen + cohesion;
+        };
+        return sc(c) > sc(a) ? c : a;
+      });
+      fortClaimed.add(best.idx);
+      if (best.x === u.x && best.y === u.y) {
+        return {
+          slot: u.slot,
+          mode: isRear ? MODE_HOLD : MODE_WAIT,
+          target: NONE,
+          tx: u.x,
+          ty: u.y,
+          text: `${u.name}: 길목·고방어 지형 방어선 사수`,
+        };
+      }
+      return {
+        slot: u.slot,
+        mode: MODE_MOVE_ONLY,
+        target: NONE,
+        tx: best.x,
+        ty: best.y,
+        text: `${u.name}: 요새·길목 방어선 집결 (${best.x},${best.y})`,
+      };
+    });
+    push('요새·길목 방어선 구축', fortOrders);
+  }
+
+  // 5f) Piecemeal Focus-Kill Isolated Vanguard (promoted early for multi-front isolation!)
+  if (!inFinish && s.enemies.length >= 2) {
+    const vanguard = pickIsolatedVanguard(s, victorySlot, Boolean(strategy.farming));
+    if (vanguard) {
+      const vgClaimed = new Set<number>();
+      const vgOrders: Order[] = s.ours.map((u) => {
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < 0.72) return retreatWounded(u, vgClaimed);
+        if (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+        }
+        if (ratio(u) < 0.48) return retreatWounded(u, vgClaimed);
+        if (mixedAggroEarly && tmap.sleepingAttackersAt(vanguard.x, vanguard.y) > 0) {
+          const uCells = reachableCells(u, s, terrain, occupied, vgClaimed).filter((c) => tmap.sleepingAttackersAt(c.x, c.y) === 0);
+          if (uCells.length) {
+            const safeStep = uCells.reduce((a, c) => {
+              const sc = (x: { x: number; y: number; idx: number }) =>
+                tmap.terrainAdvantageAt(x.x, x.y, x.idx) - dist(x, vanguard) * 6 - tmap.elemHazardAt(x.x, x.y, x.idx, u.intel) * 1.4;
+              return sc(c) > sc(a) ? c : a;
+            });
+            vgClaimed.add(safeStep.idx);
+            return guardDeferredActor(u, {
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: safeStep.x,
+              ty: safeStep.y,
+              text: `${u.name}: 대기 적 회피 · ${vanguard.name} 포위 준비`,
+            });
+          }
+        }
+        return guardDeferredActor(u, {
+          slot: u.slot,
+          mode: MODE_MOVE,
+          target: vanguard.slot,
+          tx: vanguard.x,
+          ty: vanguard.y,
+          text: `${u.name}: 선봉 ${vanguard.name} 각개격파 집중`,
+        });
+      });
+      push(`각개격파 집중(${vanguard.name})`, vgOrders);
+    }
+  }
+
+  // 6) Focus most dangerous enemy caster/healer/archer (skip during late finish crunch; prefer mobile threats when isolating!)
+  const dangerousPool = isolateSleepingEarly
+    ? s.enemies.filter((e) => !isSleepingEnemy(e))
+    : s.enemies;
+  const dangerous =
+    inFinish && remaining <= 8
+      ? undefined
+      : dangerousPool
+          .filter(
+            (e) =>
+              e.cls === CLASS_SORCERER ||
+              e.cls === CLASS_SUPPLY ||
+              e.cls === CLASS_BAND ||
+              e.cls === 3 ||
+              e.cls === 4 ||
+              e.cls === 5,
+          )
+          .sort(
+            (a, b) =>
+              (b.cls === CLASS_SORCERER || b.cls === CLASS_SUPPLY ? 1 : 0) -
+                (a.cls === CLASS_SORCERER || a.cls === CLASS_SUPPLY ? 1 : 0) || b.mp - a.mp,
+          )[0];
+  if (dangerous) {
+    const focusClaimed = new Set<number>();
+    const focusCaster: Order[] = s.ours.map((u) => {
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) {
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+      }
+      if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < 0.72) return retreatWounded(u, focusClaimed);
+      if (!inFinish && ratio(u) < 0.48) return retreatWounded(u, focusClaimed);
+      return guardDeferredActor(u, {
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: dangerous.slot,
+        tx: dangerous.x,
+        ty: dangerous.y,
+        text: `${u.name}: 위험 적 ${dangerous.name} 점사`,
+      });
+    });
+    push(`위험 적(${dangerous.name}) 점사`, focusCaster);
+  }
+
+  // 7) Focus stage boss / enemy commander (ONLY during inFinish, non-farming, or once ALL non-boss enemies are routed
+  //    AND no healthy finishing-duel/persuasion actor is waiting to finish the boss!)
+  const nonBossAllCount = s.enemies.filter((e) => e.slot !== victorySlot).length;
+  const hasHealthyBossEventActor = Boolean(
+    cmd &&
+      remaining > 4 &&
+      [...(stageIntel?.duels ?? []), ...(stageIntel?.adjEvents ?? [])].some((ev) => {
+        if (ev.enemyOfficer !== cmd.officer) return false;
+        const actor =
+          ev.actorOfficer === 0x400
+            ? s.ours.find((u) => !hasMpOverflowRisk(u) && ratio(u) >= 0.45)
+            : s.ours.find((u) => u.officer === ev.actorOfficer && !hasMpOverflowRisk(u) && ratio(u) >= 0.45);
+        return Boolean(actor);
+      }),
+  );
+  const allowBossRushMacro =
+    Boolean(cmd) &&
+    !hasHealthyBossEventActor &&
+    !safeFarmAtTurn0 &&
+    (inFinish || !strategy.farming || (nonBossAllCount === 0 && !isolateSleepingEarly && !hasUncollectedTreasure));
+  if (cmd && allowBossRushMacro) {
+    const focusCmd: Order[] = s.ours.map((u) => {
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (!inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY)) {
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+      }
+      if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < (inFinish ? 0.55 : 0.65)) return baseOrders.find((o) => o.slot === u.slot)!;
+      return { slot: u.slot, mode: MODE_MOVE, target: cmd.slot, tx: cmd.x, ty: cmd.y, text: `${u.name}: 적 대장 ${cmd.name} 집중` };
+    });
+    push('적 대장 집중', focusCmd);
+
+    if (staticDefenders || inFinish) {
+      const breachOrders: Order[] = s.ours.map((u) => {
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        if (!inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY)) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+        }
+        if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < 0.55) return baseOrders.find((o) => o.slot === u.slot)!;
+        const blockers = s.enemies.filter((e) => e.slot !== cmd.slot && dist(u, e) <= 4);
+        if (!inFinish && blockers.length) {
+          const weakestBlocker = blockers.reduce((a, e) => (ratio(e) + dist(u, e) * 0.1 < ratio(a) + dist(u, a) * 0.1 ? e : a));
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE,
+            target: weakestBlocker.slot,
+            tx: weakestBlocker.x,
+            ty: weakestBlocker.y,
+            text: `${u.name}: 성문 수비(${weakestBlocker.name}) 돌파`,
+          };
+        }
+        return { slot: u.slot, mode: MODE_MOVE, target: cmd.slot, tx: cmd.x, ty: cmd.y, text: `${u.name}: 보스 돌파 → ${cmd.name}` };
+      });
+      push('성문·보스 돌파', breachOrders);
+    }
+  }
+
+  // 8) All attack nearest (keep frail support units & critically wounded allies out of melee suicide outside inFinish)
+  const atkClaimed = new Set<number>();
+  const attackAll: Order[] = s.ours.map((u) => {
+    if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+    if (!inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY)) {
+      return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+    }
+    if (!inFinish && (u.slot === s.leader || u.slot === vipSlot) && ratio(u) < 0.72) return retreatWounded(u, atkClaimed);
+    if (!inFinish && ratio(u) < 0.48) return retreatWounded(u, atkClaimed);
+    return guardDeferredActor(u, { slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 가까운 적 교전` });
+  });
+  push('전원 근접 교전', attackAll);
+
+  // 9) High-DEF & class-affinity cover advance (skip during late finish crunch so units don't camp on forests;
+  //    strictly uses MODE_MOVE_ONLY for rear/wounded/retreating tiles so MAIN.EXE never ignores the defensive tile!)
+  if (!inFinish || remaining > 8) {
+    const claimed = new Set<number>();
+    const coverPool = isolateSleepingEarly && s.enemies.some((e) => !isSleepingEnemy(e))
+      ? s.enemies.filter((e) => !isSleepingEnemy(e))
+      : s.enemies;
+    const leaderRef = s.bySlot.get(s.leader);
+    const coverOrders: Order[] = s.ours.map((u) => {
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      const isRear =
+        u.slot === s.leader || u.slot === vipSlot || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || ratio(u) < 0.65;
+      const cells = reachableCells(u, s, terrain, occupied, claimed);
+      const closest = coverPool.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
+      const best = cells.reduce((a, c) => {
+        const sc = (x: { x: number; y: number; idx: number }) => {
+          const atk = tmap.attackersAt(x.x, x.y);
+          const haz = tmap.elemHazardAt(x.x, x.y, x.idx, u.intel);
+          const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 60 : 0;
+          const inc = isRear ? tmap.incomingDamageAt(u, x.x, x.y, x.idx) : 0;
+          const incPen = isRear ? (inc >= u.troops ? 95 : (inc / Math.max(1, u.troops)) * 50) : 0;
+          return (
+            Math.max(0, tmap.defAt(x.idx)) * 1.2 +
+            classTerrainBonus(u.cls, terrain[x.idx]) * 0.9 +
+            (RECOVERY.has(terrain[x.idx]) ? 20 : 0) -
+            haz * (isRear ? 1.9 : 1.4) -
+            (isRear ? (atk === 0 ? -36 : atk * 22) : atk * 8) -
+            incPen -
+            sleepPen -
+            (leaderRef && u.slot !== leaderRef.slot ? Math.max(0, dist(x, leaderRef) - 3) * 4.5 : 0) +
+            (isRear ? 0 : (dist(u, closest) - dist(x, closest)) * (staticDefenders || inFinish ? 6 : 3))
+          );
+        };
+        return sc(c) > sc(a) ? c : a;
+      });
+      if (best.x === u.x && best.y === u.y) {
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 고방어 지형 사수` };
+      }
+      claimed.add(best.idx);
+      const movingAwayFromAll =
+        coverPool.every((e) => dist(best, e) >= dist(u, e)) && dist(best, closest) > dist(u, closest);
+      const useMoveOnly = isRear || movingAwayFromAll;
+      return {
+        slot: u.slot,
+        mode: useMoveOnly ? MODE_MOVE_ONLY : MODE_MOVE,
+        target: NONE,
+        tx: best.x,
+        ty: best.y,
+        text: `${u.name}: ${useMoveOnly ? '방어 지형 선점' : '방어 지형 교전'} (${best.x},${best.y})`,
+      };
+    });
+    push('고방어 지형 전개', coverOrders);
+  }
+
+  // 10) Ready Duel & Special Adjacency Event steering macro plan
+  //     Protects ALL active duel/adjEvent rivals (even when one actor has 2..3 simultaneous duels!) from teammate kills,
+  //     steers each actor to their closest unlocksMap-prioritized rival, and defers battle-ending/boss duels until non-boss foes are cleared!
+  const allAdjTriggers: {
+    actorOfficer: number;
+    enemyOfficer: number;
+    endsBattle?: boolean;
+    removesCount?: number;
+    routsOfficers?: number[];
+    unlocksMap?: boolean;
+    label: string;
+  }[] = [
+    ...(stageIntel?.duels ?? []).map((d) => ({ ...d, label: '일기토' })),
+    ...(stageIntel?.adjEvents ?? []).map((ev) => ({ ...ev, label: '특수 인접' })),
+  ];
+  const allProtectedRivalSlots = new Set<number>();
+  if (allAdjTriggers.length) {
+    const rivalSlots = new Set<number>();
+    const readyList: { actor: BattleUnit; rival: BattleUnit; label: string; unlocksMap: boolean; endsBattle: boolean; d: number }[] = [];
+    for (const ev of allAdjTriggers) {
+      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+      if (!rival) continue;
+      // Protect EVERY active duel/adjEvent rival (not just the first per actor!) so teammates never kill the 2nd/3rd target!
+      const evEnds = isBattleEndingEvent(ev, s, victorySlot);
+      if (!inFinish || ev.unlocksMap || evEnds) {
+        allProtectedRivalSlots.add(rival.slot);
+        rivalSlots.add(rival.slot);
+      }
+      if (isEventDeferred(ev, s, victorySlot, inFinish, Boolean(strategy.farming), isolateSleepingEarly)) continue;
+      if (safeFarmAtTurn0 && evEnds) continue;
+      // During inFinish, steer battle-ending / commander duels AND map-unlock (drawbridge/gate) events
+      if (inFinish && !ev.unlocksMap && !evEnds) continue;
+      const actor =
+        ev.actorOfficer === 0x400
+          ? s.ours.slice().sort((a, b) => dist(a, rival) - dist(b, rival))[0]
+          : s.ours.find((u) => u.officer === ev.actorOfficer);
+      if (actor) {
+        readyList.push({ actor, rival, label: ev.label, unlocksMap: Boolean(ev.unlocksMap), endsBattle: evEnds, d: dist(actor, rival) });
+      }
+    }
+    readyList.sort((a, b) => (b.unlocksMap ? 1 : 0) - (a.unlocksMap ? 1 : 0) || a.d - b.d);
+    const actorTarget = new Map<number, { rival: BattleUnit; label: string; unlocksMap: boolean; endsBattle: boolean }>();
+    for (const item of readyList) {
+      if (!actorTarget.has(item.actor.slot)) {
+        actorTarget.set(item.actor.slot, { rival: item.rival, label: item.label, unlocksMap: item.unlocksMap, endsBattle: item.endsBattle });
+      }
+    }
+    if (actorTarget.size > 0) {
+      const nonRivals = s.enemies.filter((e) => !rivalSlots.has(e.slot));
+      const duelClaimed = new Set<number>();
+      const duelOrders: Order[] = s.ours.map((u) => {
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        const entry = actorTarget.get(u.slot);
+        if (entry) {
+          const { rival, label, unlocksMap, endsBattle } = entry;
+          if (!inFinish && !unlocksMap && !endsBattle && ratio(u) < 0.62) {
+            return retreatWounded(u, duelClaimed);
+          }
+          const cells = reachableCells(u, s, terrain, occupied, duelClaimed);
+          const safeAdj = cells
+            .filter(
+              (c) =>
+                dist(c, rival) === 1 &&
+                (inFinish || unlocksMap || endsBattle || tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.85),
+            )
+            .sort(
+              (a, b) =>
+                tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx) ||
+                Math.max(0, tmap.defAt(b.idx)) - Math.max(0, tmap.defAt(a.idx)),
+            )[0];
+          if (safeAdj) {
+            duelClaimed.add(safeAdj.idx);
+            return {
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: safeAdj.x,
+              ty: safeAdj.y,
+              text: `${u.name}: ${label} 인접 돌입 (${safeAdj.x},${safeAdj.y})`,
+            };
+          }
+          const curDist = dist(u, rival);
+          const closerCells = cells.filter((c) => dist(c, rival) < curDist);
+          const safeCloser =
+            inFinish || unlocksMap
+              ? closerCells
+              : closerCells.filter(
+                  (c) =>
+                    tmap.attackersAt(c.x, c.y) <= 2 &&
+                    tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.7,
+                );
+          const marchStep = (safeCloser.length ? safeCloser : inFinish || unlocksMap ? closerCells : []).sort(
+            (a, b) =>
+              dist(a, rival) - dist(b, rival) ||
+              tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
+          )[0];
+          if (marchStep) {
+            duelClaimed.add(marchStep.idx);
+            return {
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: marchStep.x,
+              ty: marchStep.y,
+              text: `${u.name}: ${label} 돌파 이동 (${marchStep.x},${marchStep.y})`,
+            };
+          }
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE,
+            target: rival.slot,
+            tx: rival.x,
+            ty: rival.y,
+            text: `${u.name}: ${label} 유도 → ${rival.name}`,
+          };
+        }
+        if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < 0.65) return baseOrders.find((o) => o.slot === u.slot)!;
+        if (!inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY)) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+        }
+        if (nonRivals.length > 0) {
+          const foe = nonRivals.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE,
+            target: foe.slot,
+            tx: foe.x,
+            ty: foe.y,
+            text: `${u.name}: 주변 적(${foe.name}) 견제 (이벤트 보존)`,
+          };
+        }
+        return { slot: u.slot, mode: MODE_WAIT, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 마무리 이벤트 대기` };
+      });
+      push(inFinish ? '마무리 일기토·인접 유도' : '일기토·인접 유도', duelOrders);
+    }
+  }
+
+  // 11) Non-boss enemy sweep for maximum team EXP before finishing the boss (or triggering a boss duel)
+  if (strategy.farming && !inFinish && s.enemies.length >= 2) {
+    const nonBossAllMacro = s.enemies.filter((e) => e.slot !== victorySlot);
+    const nonBossUnprotected = nonBossAllMacro.filter((e) => !allProtectedRivalSlots.has(e.slot));
+    const nonBoss = nonBossUnprotected.length > 0 ? nonBossUnprotected : nonBossAllMacro;
+    if (nonBoss.length >= 1) {
+      const sweepClaimed = new Set<number>();
+      const sweepOrders: Order[] = s.ours.map((u) => {
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        if (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+        }
+        if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < 0.72) return retreatWounded(u, sweepClaimed);
+        if (ratio(u) < 0.48) return retreatWounded(u, sweepClaimed);
+        const target = nonBoss.reduce((a, e) => (ratio(e) + dist(u, e) * 0.08 < ratio(a) + dist(u, a) * 0.08 ? e : a));
+        return guardDeferredActor(u, {
+          slot: u.slot,
+          mode: MODE_MOVE,
+          target: target.slot,
+          tx: target.x,
+          ty: target.y,
+          text: `${u.name}: 보스 보존 소탕 → ${target.name}`,
+        });
+      });
+      push('적 소탕·팀경험치 (보스 보존)', sweepOrders);
+    }
+  }
+
+  // 12) Escape-only stage escort plan OR emergency escape fallback during inFinish / squad crisis on dual-victory stages
+  if ((stageIntel?.preferredVictory === 'exit' || inFinish || combatCrisisMacro) && stageIntel && stageIntel.exits.length > 0) {
+    const ex = stageIntel.exits[0];
+    const cx = exitTarget ? exitTarget.x : Math.floor((ex.x1 + ex.x2) / 2);
+    const cy = exitTarget ? exitTarget.y : Math.floor((ex.y1 + ex.y2) / 2);
+    const runner =
+      s.ours.find((u) => u.officer === ex.officer) ??
+      s.ours.find((u) => u.slot === s.leader) ??
+      s.ours[0];
+    if (runner && (!exitDistMap || exitDistMap[runner.y * s.width + runner.x] < EXIT_UNREACHABLE)) {
+      const exitCostAt = (x: number, y: number, idx: number) => {
+        if (exitDistMap && exitDistMap[idx] < EXIT_UNREACHABLE) return exitDistMap[idx];
+        return dist({ x, y }, { x: cx, y: cy });
+      };
+      const rCells = reachableCells(runner, s, terrain, occupied, new Set());
+      const bestCell = rCells.reduce((best, c) => {
+        const sc = (x: { x: number; y: number; idx: number }) =>
+          (isInExitZone(stageIntel, runner.officer, x.x, x.y) ? 500 : 0) -
+          exitCostAt(x.x, x.y, x.idx) * 25 -
+          tmap.attackersAt(x.x, x.y) * 14 +
+          Math.max(0, tmap.defAt(x.idx));
+        return sc(c) > sc(best) ? c : best;
+      });
+      const exitOnly = stageIntel.preferredVictory === 'exit';
+      const screenExitPath = exitOnly || !cmd;
+      const runnerExitDist = exitCostAt(runner.x, runner.y, runner.y * s.width + runner.x);
+      const aheadBlocker = screenExitPath
+        ? s.enemies.find((e) => exitCostAt(e.x, e.y, e.y * s.width + e.x) < runnerExitDist && dist(e, runner) <= 6)
+        : null;
+      const claimedEscort = new Set<number>([bestCell.idx]);
+      const exitOrders: Order[] = s.ours.map((u) => {
+        if (u.slot === runner.slot) {
+          const stalled = bestCell.x === runner.x && bestCell.y === runner.y && !isInExitZone(stageIntel, runner.officer, runner.x, runner.y);
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: stalled ? cx : bestCell.x,
+            ty: stalled ? cy : bestCell.y,
+            text: `${u.name}: ${exitOnly ? '탈출 지점 돌파' : '비상 탈출 돌파'} (${stalled ? cx : bestCell.x},${stalled ? cy : bestCell.y})`,
+          };
+        }
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        if (screenExitPath) {
+          // On escape-only or rout-only emergency-exit stages, escorts clear blockers ahead of the runner
+          // and withdraw/screen WITH the runner toward the exit instead of diving into pursuers!
+          if (aheadBlocker && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY && ratio(u) >= 0.55) {
+            return {
+              slot: u.slot,
+              mode: MODE_MOVE,
+              target: aheadBlocker.slot,
+              tx: aheadBlocker.x,
+              ty: aheadBlocker.y,
+              text: `${u.name}: 탈출로 차단병(${aheadBlocker.name}) 돌파`,
+            };
+          }
+          const eCells = reachableCells(u, s, terrain, occupied, claimedEscort);
+          const safeFallBack = eCells.reduce((best, c) => {
+            const sc = (x: { x: number; y: number; idx: number }) =>
+              -exitCostAt(x.x, x.y, x.idx) * 14 -
+              tmap.attackersAt(x.x, x.y) * 20 +
+              Math.max(0, tmap.defAt(x.idx)) * 1.4;
+            return sc(c) > sc(best) ? c : best;
+          });
+          claimedEscort.add(safeFallBack.idx);
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: safeFallBack.x,
+            ty: safeFallBack.y,
+            text: `${u.name}: 탈출 동반 철수 (${safeFallBack.x},${safeFallBack.y})`,
+          };
+        }
+        if (inFinish && cmd && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY) {
+          return { slot: u.slot, mode: MODE_MOVE, target: cmd.slot, tx: cmd.x, ty: cmd.y, text: `${u.name}: 탈출 엄호·보스 압박 → ${cmd.name}` };
+        }
+        return { slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 탈출 호위 교전` };
+      });
+      push(exitOnly ? '탈출 지점 호위' : '비상 탈출 돌파', exitOrders);
+    }
+  }
+
+  // 12b) All-out boss convergence during inFinish (ensures ALL fighters sprint to the boss while protecting frail support!)
+  if (inFinish && cmd && !hasHealthyBossEventActor) {
+    const remMacro = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
+    const allOutLeaderMinHp = remMacro <= 4 ? 0.42 : 0.55;
+    const allOutClaimed = new Set<number>();
+    const allOutCentroid = squadRearCentroid(s);
+    const allOutOrders: Order[] = s.ours.map((u) => {
+      if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < allOutLeaderMinHp) return baseOrders.find((o) => o.slot === u.slot)!;
+      const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+      if (isSupport) {
+        const hurt = u.cls === CLASS_SUPPLY && canCastHpHeal(u, s.learnTable) ? findPriorityWoundedAlly(s, vipSlot, u.slot) : null;
+        if (hurt && dist(u, hurt) > 2) {
+          const step = pickSafeSupportStep(u, hurt, s, terrain, occupied, allOutClaimed, tmap);
+          if (step) {
+            allOutClaimed.add(step.idx);
+            return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 치유 합류 이동 (${step.x},${step.y})` };
+          }
+        }
+        if (allOutCentroid && dist(u, allOutCentroid) > 3) {
+          const step = pickSafeSupportStep(u, allOutCentroid, s, terrain, occupied, allOutClaimed, tmap);
+          if (step) {
+            allOutClaimed.add(step.idx);
+            return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 본대 지원 합류 (${step.x},${step.y})` };
+          }
+        }
+        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
+      }
+      return pickBossMarchOrder(u, cmd, s, terrain, occupied, allOutClaimed, cmdDistMap, '마무리 총돌격');
+    });
+    push('전원 보스 총돌격', allOutOrders);
+  }
+
+  // 13) Native rescue-escort macro: move out-of-range healers/item-carriers next to wounded or confused 유비/VIP/allies
+  //     using MAIN.EXE's native path-walk (NEVER silent RAM teleports, which desync VRAM sprite layers!)
+  const vipUnit = vipSlot !== NONE && vipSlot !== s.leader ? s.bySlot.get(vipSlot) : undefined;
+  const anyWoundedOrConfused =
+    (leader && (ratio(leader) < 0.72 || (leader.flags & UnitFlag.Confused) !== 0)) ||
+    (vipUnit && (ratio(vipUnit) < 0.72 || (vipUnit.flags & UnitFlag.Confused) !== 0)) ||
+    s.ours.some((u) => u.slot !== s.leader && ratio(u) < 0.55);
+  if (anyWoundedOrConfused) {
+    const escortOrders = baseOrders.map((o) => ({ ...o }));
+    const claimedCells = new Set<number>(occupied);
+    let changed = false;
+    for (const u of s.ours) {
+      const dest = findRescueApproachCell(s, u, terrain, tmap, claimedCells, vipSlot);
+      if (!dest) continue;
+      const idx = escortOrders.findIndex((o) => o.slot === u.slot);
+      if (idx < 0) continue;
+      claimedCells.add(dest.y * s.width + dest.x);
+      escortOrders[idx] = {
+        slot: u.slot,
+        mode: MODE_MOVE_ONLY,
+        target: NONE,
+        tx: dest.x,
+        ty: dest.y,
+        text: `${u.name}: 긴급 치유·도구 지원 접근 (${dest.x},${dest.y})`,
+      };
+      changed = true;
+    }
+    if (changed) {
+      push('긴급 치유·도구 지원 접근', escortOrders, baseActs, baseItems);
+    }
+  }
+
+  // 14) Treasure & Ready Special Adjacency Event pickup macro
+  if (!inFinish && ((stageIntel?.treasures?.length ?? 0) > 0 || (stageIntel?.adjEvents?.length ?? 0) > 0)) {
+    const evOrders = baseOrders.map((o) => ({ ...o }));
+    let changed = false;
+    for (const tr of stageIntel?.treasures ?? []) {
+      const cx = Math.floor((tr.x1 + tr.x2) / 2);
+      const cy = Math.floor((tr.y1 + tr.y2) / 2);
+      const collector = s.ours
+        .filter((u) => (tr.officer === 0x400 || u.officer === tr.officer) && !hasMpOverflowRisk(u) && ratio(u) >= 0.55)
+        .sort((a, b) => dist(a, { x: cx, y: cy }) - dist(b, { x: cx, y: cy }))[0];
+      if (collector) {
+        const idx = evOrders.findIndex((o) => o.slot === collector.slot);
+        if (idx >= 0) {
+          evOrders[idx] = {
+            slot: collector.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: cx,
+            ty: cy,
+            text: `${collector.name}: 보물 회수 (${cx},${cy})`,
+          };
+          changed = true;
+        }
+      }
+    }
+    for (const ev of stageIntel?.adjEvents ?? []) {
+      if (isEventDeferred(ev, s, victorySlot, inFinish, Boolean(strategy.farming), isolateSleepingEarly)) continue;
+      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+      const actor =
+        ev.actorOfficer === 0x400
+          ? s.ours.slice().sort((a, b) => (rival ? dist(a, rival) - dist(b, rival) : 0))[0]
+          : s.ours.find((u) => u.officer === ev.actorOfficer);
+      if (rival && actor) {
+        const idx = evOrders.findIndex((o) => o.slot === actor.slot);
+        if (idx >= 0) {
+          evOrders[idx] = {
+            slot: actor.slot,
+            mode: MODE_MOVE,
+            target: rival.slot,
+            tx: rival.x,
+            ty: rival.y,
+            text: `${actor.name}: 특수 인접 → ${rival.name}`,
+          };
+          changed = true;
+        }
+      }
+    }
+    if (changed) push('보물·특수 이벤트 회수', evOrders);
+  }
+
+  // 15) Multi-Band (1..3 군악대) Disjoint '+' Cross MP-battery formation during safe farming
+  //     Never silence a full-MP squad with MODE_MOVE_ONLY when mobile enemies are actively charging!
+  const allBands = s.ours.filter((u) => u.cls === CLASS_BAND);
+  const mpNeedyCount = s.ours.filter(
+    (u) => u.cls !== CLASS_BAND && (() => { const mm = maxMp({ cls: u.cls, level: u.level, intel: u.intel } as Parameters<typeof maxMp>[0]); return mm >= 12 && u.mp < mm * 0.78; })() && !hasMpOverflowRisk(u),
+  ).length;
+  const allowBandCrossMacro = !tmap.hasMobileEnemies || (mpNeedyCount >= 2 && s.enemies.length <= s.ours.length);
+  if (strategy.farming && !inFinish && allBands.length > 0 && s.ours.length >= 3 && allowBandCrossMacro) {
+    const bandSlotSet = new Set(allBands.map((b) => b.slot));
+    const bandClaimed = new Set<number>();
+    const bandAnchors: { slot: number; x: number; y: number; moved: boolean }[] = [];
+    for (const b of allBands) {
+      const tooClose = bandAnchors.some((p) => Math.abs(p.x - b.x) + Math.abs(p.y - b.y) <= 2);
+      if (!tooClose) {
+        bandAnchors.push({ slot: b.slot, x: b.x, y: b.y, moved: false });
+        bandClaimed.add(b.y * s.width + b.x);
+      } else {
+        const bCells = reachableCells(b, s, terrain, occupied, bandClaimed);
+        const safeB = bCells.reduce((a, c) => {
+          const sc = (x: { x: number; y: number; idx: number }) =>
+            (tmap.attackersAt(x.x, x.y) === 0 ? 40 : -tmap.attackersAt(x.x, x.y) * 20) +
+            bandAnchors.reduce((acc, p) => {
+              const pd = Math.abs(p.x - x.x) + Math.abs(p.y - x.y);
+              return acc + (pd >= 3 && pd <= 5 ? 36 : pd <= 2 ? -65 : -Math.max(0, pd - 6) * 4);
+            }, 0);
+          return sc(c) > sc(a) ? c : a;
+        });
+        bandClaimed.add(safeB.idx);
+        bandAnchors.push({ slot: b.slot, x: safeB.x, y: safeB.y, moved: safeB.x !== b.x || safeB.y !== b.y });
+      }
+    }
+    const bandAnchorBySlot = new Map(bandAnchors.map((ba) => [ba.slot, ba]));
+    const centerSet = new Set(bandAnchors.map((ba) => ba.y * s.width + ba.x));
+    const crossMap = new Map<number, [number, number]>();
+    for (const ba of bandAnchors) {
+      for (const [x, y] of [
+        [ba.x, ba.y - 1],
+        [ba.x + 1, ba.y],
+        [ba.x, ba.y + 1],
+        [ba.x - 1, ba.y],
+      ] as [number, number][]) {
+        if (x < 0 || y < 0 || x >= s.width || y >= s.height) continue;
+        const idx = y * s.width + x;
+        if (centerSet.has(idx)) continue;
+        if (terrainDefence(terrain[idx]) === 0xff) continue;
+        crossMap.set(idx, [x, y]);
+      }
+    }
+    const crossSlots = [...crossMap.values()];
+    if (crossSlots.length >= 2) {
+      const crossOrders: Order[] = s.ours.map((u) => {
+        if (bandSlotSet.has(u.slot)) {
+          const anc = bandAnchorBySlot.get(u.slot)!;
+          return anc.moved
+            ? { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: anc.x, ty: anc.y, text: `${u.name}: 다중 군악대 분산 (${anc.x},${anc.y})` }
+            : { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 군악대 십자 중심 대기` };
+        }
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        if (bandAnchors.some((ba) => dist(u, ba) === 1) && crossSlots.some(([x, y]) => x === u.x && y === u.y)) {
+          bandClaimed.add(u.y * s.width + u.x);
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 군악대 십자 파밍` };
+        }
+        const uCells = reachableCells(u, s, terrain, occupied, bandClaimed);
+        const spot = crossSlots
+          .map(([x, y]) => uCells.find((c) => c.x === x && c.y === y))
+          .filter((c): c is { x: number; y: number; idx: number } => Boolean(c))
+          .sort((a, b) => dist(a, u) - dist(b, u))[0];
+        if (spot) {
+          bandClaimed.add(spot.idx);
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: spot.x,
+            ty: spot.y,
+            text: `${u.name}: 군악대 십자 MP 충전 (${spot.x},${spot.y})`,
+          };
+        }
+        return baseOrders.find((o) => o.slot === u.slot)!;
+      });
+      push(allBands.length >= 2 ? `다중 군악대(${allBands.length}기) 십자(+) 진형` : '군악대 십자(+) 파밍 진형', crossOrders);
+    }
+  }
+
+  // 16) Single-Tank Controlled Pull / Bait (lure 1..2 sleeping NON-BOSS enemies with tankiest unit while squad stages behind!)
+  if (!inFinish && tmap.hasSleepingEnemies && s.ours.length >= 2) {
+    const tank = s.ours
+      .filter(
+        (u) =>
+          u.slot !== s.leader &&
+          u.slot !== vipSlot &&
+          !hasMpOverflowRisk(u) &&
+          u.cls !== CLASS_BAND &&
+          u.cls !== CLASS_SUPPLY &&
+          u.cls !== CLASS_SORCERER &&
+          ratio(u) >= 0.72,
+      )
+      .sort((a, b) => b.troops * ((b.lead ?? 65) + 50) - a.troops * ((a.lead ?? 65) + 50))[0];
+    if (tank) {
+      const avoidBossPull = Boolean(strategy.farming && nonBossAllCount >= 1);
+      const tankCells = reachableCells(tank, s, terrain, occupied, new Set());
+      const baitOk = (c: { x: number; y: number; idx: number }, maxAtk: number) =>
+        tmap.attackersAt(c.x, c.y) === maxAtk &&
+        tmap.elemHazardAt(c.x, c.y, c.idx, tank.intel) === 0 &&
+        (!avoidBossPull || !isThreatenedBySlot(tmap, victorySlot, c.x, c.y, s.width));
+      const baitPool = tankCells.filter((c) => baitOk(c, 1));
+      const fallbackPool = baitPool.length ? baitPool : tankCells.filter((c) => baitOk(c, 2));
+      const baitCell = fallbackPool.sort(
+        (a, b) => tmap.terrainAdvantageAt(b.x, b.y, b.idx) - tmap.terrainAdvantageAt(a.x, a.y, a.idx),
+      )[0];
+      if (baitCell) {
+        const pullClaimed = new Set<number>([baitCell.idx]);
+        const pullOrders: Order[] = s.ours.map((u) => {
+          if (u.slot === tank.slot) {
+            return {
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: baitCell.x,
+              ty: baitCell.y,
+              text: `${u.name}: 탱커 1기 유인 풀링 (${baitCell.x},${baitCell.y})`,
+            };
+          }
+          if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+          const uCells = reachableCells(u, s, terrain, occupied, pullClaimed);
+          const safeBehind = uCells.reduce((a, c) => {
+            const sc = (x: { x: number; y: number; idx: number }) =>
+              (tmap.attackersAt(x.x, x.y) === 0 ? 50 : -tmap.attackersAt(x.x, x.y) * 25) -
+              tmap.elemHazardAt(x.x, x.y, x.idx, u.intel) * 1.8 +
+              tmap.terrainAdvantageAt(x.x, x.y, x.idx) * 0.9 -
+              Math.abs(dist(x, baitCell) - 2) * 8;
+            return sc(c) > sc(a) ? c : a;
+          });
+          pullClaimed.add(safeBehind.idx);
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: safeBehind.x,
+            ty: safeBehind.y,
+            text: `${u.name}: 풀링 후속 점사 대기 (${safeBehind.x},${safeBehind.y})`,
+          };
+        });
+        push(`탱커 유인·각개격파(${tank.name})`, pullOrders);
+      }
+    }
+  }
+
+  // 17) Area Ambush Stage -> 1-Tank Trigger -> Counter-Surround:
+  //     Send ONLY the single tankiest healthy frontliner onto high-DEF ground inside the ambush zone to spring the trap,
+  //     while fellow fighters stage 1-2 tiles OUTSIDE on high-DEF cover ready to counter-surround, and leader/VIP/support stay 4-5 tiles back!
+  const areaAmbushes = (stageIntel?.ambushes ?? []).filter((a) => a.kind === 'area');
+  if (!inFinish && (staticDefenders || !tmap.hasMobileEnemies) && areaAmbushes.length > 0 && s.ours.length >= 2) {
+    const amb = areaAmbushes[0];
+    const ax = Math.floor((amb.x1 + amb.x2) / 2);
+    const ay = Math.floor((amb.y1 + amb.y2) / 2);
+    const ambTarget = { x: ax, y: ay };
+    const inAmbZone = (x: number, y: number) => x >= amb.x1 && x <= amb.x2 && y >= amb.y1 && y <= amb.y2;
+    const scoutTank = s.ours
+      .filter(
+        (u) =>
+          u.slot !== s.leader &&
+          u.slot !== vipSlot &&
+          !hasMpOverflowRisk(u) &&
+          u.cls !== CLASS_BAND &&
+          u.cls !== CLASS_SUPPLY &&
+          u.cls !== CLASS_SORCERER &&
+          ratio(u) >= 0.72,
+      )
+      .sort(
+        (a, b) =>
+          b.troops * ((b.lead ?? 65) + 50) - dist(b, ambTarget) * 4000 -
+          (a.troops * ((a.lead ?? 65) + 50) - dist(a, ambTarget) * 4000),
+      )[0];
+    if (scoutTank) {
+      const ambClaimed = new Set<number>();
+      const scoutCells = reachableCells(scoutTank, s, terrain, occupied, ambClaimed);
+      const scoutBest = scoutCells.reduce((a, c) => {
+        const sc = (x: { x: number; y: number; idx: number }) => {
+          const inZ = inAmbZone(x.x, x.y);
+          const def = Math.max(0, tmap.defAt(x.idx));
+          const haz = tmap.elemHazardAt(x.x, x.y, x.idx, scoutTank.intel);
+          const atk = tmap.attackersAt(x.x, x.y);
+          return (inZ ? 55 : 0) - dist(x, ambTarget) * 9 + def * 1.3 + classTerrainBonus(scoutTank.cls, terrain[x.idx]) * 0.8 - haz * 1.6 - atk * 14;
+        };
+        return sc(c) > sc(a) ? c : a;
+      });
+      ambClaimed.add(scoutBest.idx);
+      const ambOrders: Order[] = s.ours.map((u) => {
+        if (u.slot === scoutTank.slot) {
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: scoutBest.x,
+            ty: scoutBest.y,
+            text: `${u.name}: 매복 1기 선봉 유인 (${scoutBest.x},${scoutBest.y})`,
+          };
+        }
+        if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+        const isRear =
+          u.slot === s.leader || u.slot === vipSlot || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || u.cls === CLASS_SORCERER;
+        const uCells = reachableCells(u, s, terrain, occupied, ambClaimed);
+        const best = uCells.reduce((a, c) => {
+          const sc = (x: { x: number; y: number; idx: number }) => {
+            const inZ = inAmbZone(x.x, x.y);
+            const dScout = dist(x, scoutBest);
+            const def = Math.max(0, tmap.defAt(x.idx));
+            const haz = tmap.elemHazardAt(x.x, x.y, x.idx, u.intel);
+            const atk = tmap.attackersAt(x.x, x.y);
+            if (isRear) {
+              return (inZ ? -160 : 30) - Math.abs(dScout - 4) * 9 + def * 0.9 - haz * 1.8 - atk * 26;
+            }
+            return (inZ ? -95 : 28) - Math.abs(dScout - 2) * 10 + def * 1.1 + classTerrainBonus(u.cls, terrain[x.idx]) * 0.8 - haz * 1.4 - atk * 14;
+          };
+          return sc(c) > sc(a) ? c : a;
+        });
+        ambClaimed.add(best.idx);
+        return {
+          slot: u.slot,
+          mode: MODE_MOVE_ONLY,
+          target: NONE,
+          tx: best.x,
+          ty: best.y,
+          text: isRear
+            ? `${u.name}: 매복 후방 안전 대기 (${best.x},${best.y})`
+            : `${u.name}: 매복 역포위 대기 (${best.x},${best.y})`,
+        };
+      });
+      push(`매복 1기 유인·역포위(${scoutTank.name})`, ambOrders);
+      if (!tmap.hasMobileEnemies && plans.length > 3) {
+        const last = plans.pop()!;
+        plans.splice(2, 0, last);
+      }
+    }
+  }
+
+  return plans;
+}

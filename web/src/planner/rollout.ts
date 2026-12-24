@@ -28,11 +28,17 @@ import {
   type TacticAction,
 } from '../commander';
 import { actionOrder, aiTakeTurn, createAiState, rebuildUnitMap } from '../engine/battle/ai';
-import { castTactic, healingItemSpec, healUseful, unitLeaves, useHealingItem, useTacticBookItem } from '../engine/battle/combat';
+import {
+  castTactic,
+  healingItemSpec,
+  unitLeaves,
+  useHealingItem,
+  useTacticBookItem,
+  type CombatState,
+} from '../engine/battle/combat';
 import {
   castableTactics,
   gainExp,
-  healKind,
   maxHp,
   maxMp,
   nextWeather,
@@ -62,22 +68,20 @@ import {
   isEventDeferred,
   isInAmbushZone,
   isInExitZone,
-  isInTreasureZone,
   type StageIntel,
 } from '../stageintel';
 import {
   buildSnapshot,
   canCastHpHeal,
   computeDynamicFinishTurns,
-  computeFarmResources,
   dist,
   EXIT_UNREACHABLE,
   findPriorityWoundedAlly,
   isCombatCrisis,
+  makeRolloutSummary,
   needsExp,
   pickBossMarchOrder,
   pickSafeSupportStep,
-  pickWalkableExitGoal,
   ratio,
   snapshotToBattleState,
   squadRearCentroid,
@@ -757,6 +761,50 @@ function rolloutStepOrders(
 const SCRATCH_UNITS: Unit[] = Array.from({ length: UNIT_SLOTS }, (_, i) => newUnit(i));
 const SCRATCH_OFFICERS: Officer[] = [];
 let SCRATCH_UNIT_AT = new Uint8Array(0);
+const SCRATCH_ALLY_MIN_HP = new Float64Array(PLAYER_SLOTS);
+
+/**
+ * Executes a direct standing TacticAction matching Classic DOS `aiblob.asm` + `commander.ts:2281`
+ * semantics: direct morale-drop tactics (18..20) clamp enemy morale >= 1 and never inflict direct
+ * morale-0 confusion/rout inside DGROUP.
+ */
+export function applyDirectTactic(
+  state: CombatState,
+  slot: number,
+  tactic: number,
+  target: number,
+): boolean {
+  const u = state.units[slot];
+  if (!u || u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) return false;
+  const isDirectMoraleDrop = tactic >= 18 && tactic <= 20;
+  const targetBefore =
+    isDirectMoraleDrop && target >= PLAYER_SLOTS && target < UNIT_SLOTS ? state.units[target] : null;
+  const wasConfusedBefore = targetBefore ? (targetBefore.flags & UnitFlag.Confused) !== 0 : false;
+  const res = castTactic(state, slot, tactic, target);
+  if (targetBefore && targetBefore.status === Status.Field) {
+    if (targetBefore.morale < 1) targetBefore.morale = 1;
+    if (!wasConfusedBefore) targetBefore.flags &= ~UnitFlag.Confused;
+  }
+  for (const leftSlot of res.left) unitLeaves(state, leftSlot);
+  return true;
+}
+
+/**
+ * Executes a direct standing ItemAction (healing item or hardware-clamped non-lethal tactic book)
+ * matching Classic DOS `aiblob.asm` execution.
+ */
+export function applyDirectItem(
+  state: CombatState,
+  slot: number,
+  itemIdx: number,
+  itemId: number,
+  target: number,
+): boolean {
+  const res = tacticBookSpec(itemId)
+    ? useTacticBookItem(state, slot, itemIdx, target, true)
+    : useHealingItem(state, slot, itemIdx, target);
+  return res.ok;
+}
 
 function prepareRolloutWorkspace(snap: SimSnapshot): { units: Unit[]; officers: Officer[]; unitAt: Uint8Array } {
   for (let i = 0; i < UNIT_SLOTS; i++) {
@@ -1115,13 +1163,14 @@ function runSingleRollout(
     }
   };
 
-  const allyMinHp = new Map<number, number>();
-  for (const slot of snap.playerSlots) {
+  SCRATCH_ALLY_MIN_HP.fill(1);
+  for (let k = 0; k < snap.playerSlots.length; k++) {
+    const slot = snap.playerSlots[k];
     if (slot === snap.leader) continue;
     const u = units[slot];
     if (u.status === Status.Field) {
       const o = officers[u.officer];
-      allyMinHp.set(slot, Math.max(0, o.hp / Math.max(1, maxHp(o))));
+      SCRATCH_ALLY_MIN_HP[slot] = Math.max(0, o.hp / Math.max(1, maxHp(o)));
     }
   }
 
@@ -1148,16 +1197,16 @@ function runSingleRollout(
         if (r < vipMinHpRatio) vipMinHpRatio = r;
       }
     }
-    for (const slot of snap.playerSlots) {
+    for (let k = 0; k < snap.playerSlots.length; k++) {
+      const slot = snap.playerSlots[k];
       if (slot === snap.leader) continue;
       const au = units[slot];
-      const prev = allyMinHp.get(slot) ?? 1;
       if (au.status !== Status.Field) {
-        allyMinHp.set(slot, 0);
+        SCRATCH_ALLY_MIN_HP[slot] = 0;
       } else {
         const ao = officers[au.officer];
         const r = Math.max(0, ao.hp / Math.max(1, maxHp(ao)));
-        if (r < prev) allyMinHp.set(slot, r);
+        if (r < SCRATCH_ALLY_MIN_HP[slot]) SCRATCH_ALLY_MIN_HP[slot] = r;
       }
     }
   };
@@ -1248,7 +1297,8 @@ function runSingleRollout(
 
     if (ply > 0) {
       state.weather = nextWeather(rng, state.weather);
-      for (const u of units) u.flags &= ~(UnitFlag.Moved | UnitFlag.Acted);
+      const active = snap.activeSlots;
+      for (let k = 0; k < active.length; k++) units[active[k]].flags &= ~(UnitFlag.Moved | UnitFlag.Acted);
       runRegen(true);
     }
 
@@ -1295,7 +1345,7 @@ function runSingleRollout(
       u.mode = o.mode;
     }
 
-    // Execute direct pre-moves BEFORE tactics & healing items (exact mirror of aiblob.asm!)
+    // Execute direct pre-moves BEFORE tactics & healing items (if any)
     for (const pm of preMoves) {
       const u = units[pm.slot];
       if (!u || pm.slot < 0 || pm.slot >= PLAYER_SLOTS) continue;
@@ -1313,20 +1363,7 @@ function runSingleRollout(
     }
 
     for (const a of actions) {
-      const u = units[a.slot];
-      if (u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) continue;
-      // Classic DOS aiblob.asm clamps direct morale-drop tactics (18..20) to morale >= 1 (no direct morale-0 rout/confuse);
-      // mirror that exact rule here so the planner never relies on a direct 견제/위압 routing or confusing an enemy!
-      const isDirectMoraleDrop = a.tactic >= 18 && a.tactic <= 20;
-      const targetBefore =
-        isDirectMoraleDrop && a.target >= PLAYER_SLOTS && a.target < UNIT_SLOTS ? units[a.target] : null;
-      const wasConfusedBefore = targetBefore ? (targetBefore.flags & UnitFlag.Confused) !== 0 : false;
-      const res = castTactic(state, a.slot, a.tactic, a.target);
-      if (targetBefore && targetBefore.status === Status.Field) {
-        if (targetBefore.morale < 1) targetBefore.morale = 1;
-        if (!wasConfusedBefore) targetBefore.flags &= ~UnitFlag.Confused;
-      }
-      for (const leftSlot of res.left) unitLeaves(state, leftSlot);
+      if (!applyDirectTactic(state, a.slot, a.tactic, a.target)) continue;
       checkFlags();
       if (!won && !leaderDied && !vipDied) checkPlayerUnitEvents(a.slot);
       if (won || leaderDied || vipDied) break;
@@ -1334,10 +1371,7 @@ function runSingleRollout(
 
     if (!won && !leaderDied && !vipDied) {
       for (const ia of itemActions) {
-        const res = tacticBookSpec(ia.itemId)
-          ? useTacticBookItem(state, ia.slot, ia.itemIdx, ia.target, true)
-          : useHealingItem(state, ia.slot, ia.itemIdx, ia.target);
-        if (res.ok) {
+        if (applyDirectItem(state, ia.slot, ia.itemIdx, ia.itemId, ia.target)) {
           itemsCost += itemScoreCost(ia.itemId);
           checkPlayerUnitEvents(ia.slot);
         }
@@ -1439,7 +1473,7 @@ function runSingleRollout(
       if (u.flags & UnitFlag.Confused) allyConfused++;
       if (slot !== snap.leader && slot !== snap.vipSlot) {
         const endR = Math.max(0, o.hp / Math.max(1, maxHp(o)));
-        const minR = Math.min(endR, allyMinHp.get(slot) ?? endR);
+        const minR = Math.min(endR, SCRATCH_ALLY_MIN_HP[slot]);
         if (minR < minAllyHpRatio) minAllyHpRatio = minR;
         if (minR < 0.42) woundedAllyPenalty += (0.42 - minR) * 24_000;
         if (minR < 0.22) woundedAllyPenalty += (0.22 - minR) * 52_000;
@@ -1462,6 +1496,8 @@ function runSingleRollout(
   }
 
   let endCmdHp = 0;
+  let hasMobileEnd = false;
+  let hasSleepEnd = false;
   for (let i = PLAYER_SLOTS; i < UNIT_SLOTS; i++) {
     const u = units[i];
     if (u.status !== Status.Field) continue;
@@ -1471,6 +1507,8 @@ function runSingleRollout(
     endEnemyHp += ehp;
     if (i === snap.victorySlot) endCmdHp = ehp;
     if (u.flags & UnitFlag.Confused) enemyConfused++;
+    if (isSleepingEnemy(u)) hasSleepEnd = true;
+    else hasMobileEnd = true;
   }
 
   const allyDeaths = Math.max(0, snap.initPlayerCount - endPlayerCount);
@@ -1535,9 +1573,7 @@ function runSingleRollout(
   let missedUnlockEvents = 0;
   let untriggeredRivalDmg = 0;
   let eventApproachScore = 0;
-  {
-    const hasMobileEnd = units.slice(PLAYER_SLOTS).some((e) => e.status === Status.Field && !isSleepingEnemy(e));
-    const hasSleepEnd = units.slice(PLAYER_SLOTS).some((e) => e.status === Status.Field && isSleepingEnemy(e));
+  if (activeDuels.length > 0 || activeAdjEvents.length > 0 || activeTreasures.length > 0) {
     const endMixedNow = hasMobileEnd && hasSleepEnd;
     const hasAliveRoutedEnd = (routs?: number[]): boolean => {
       if (!routs || !routs.length) return false;
@@ -1569,12 +1605,22 @@ function runSingleRollout(
       },
       isDuel: boolean,
     ) => {
-      const actorUnit = units
-        .slice(0, PLAYER_SLOTS)
-        .find((u) => u.status === Status.Field && (ev.actorOfficer === 0x400 || snap.officerIds[u.officer] === ev.actorOfficer));
-      const rivalUnit = units
-        .slice(PLAYER_SLOTS)
-        .find((u) => u.status === Status.Field && snap.officerIds[u.officer] === ev.enemyOfficer);
+      let actorUnit: Unit | undefined;
+      for (let i = 0; i < PLAYER_SLOTS; i++) {
+        const u = units[i];
+        if (u.status === Status.Field && (ev.actorOfficer === 0x400 || snap.officerIds[u.officer] === ev.actorOfficer)) {
+          actorUnit = u;
+          break;
+        }
+      }
+      let rivalUnit: Unit | undefined;
+      for (let i = PLAYER_SLOTS; i < UNIT_SLOTS; i++) {
+        const u = units[i];
+        if (u.status === Status.Field && snap.officerIds[u.officer] === ev.enemyOfficer) {
+          rivalUnit = u;
+          break;
+        }
+      }
       const isBattleEnd = Boolean(ev.endsBattle || (rivalUnit && rivalUnit.slot === snap.victorySlot));
       const isMapUnlock = Boolean(ev.unlocksMap && !isBattleEnd);
       const isEnding = Boolean(
@@ -2205,15 +2251,10 @@ export function evaluateCandidate(
   for (const seed of seeds) {
     const r = runSingleRollout(snap, candidate, strategy, depth, seed);
     if (abortOnLeaderDeath && r.leaderDied) {
-      return {
+      return makeRolloutSummary({
         score: -1_500_000,
         avgScore: -1_500_000,
         worstScore: -1_500_000,
-        winRate: 0,
-        desiredWinRate: 0,
-        prematureEndRate: 0,
-        recklessAmbushRate: 0,
-        timeoutRate: 0,
         leaderDeathRate: 1,
         worstLeaderMinHpRatio: 0,
         avgLeaderMinHpRatio: 0,
@@ -2224,7 +2265,7 @@ export function evaluateCandidate(
         avgExp: r.expGained,
         avgLevels: r.levelsGained,
         totalOverflows: r.mpOverflows,
-      };
+      });
     }
     sumScore += r.score;
     if (r.score < worstScore) worstScore = r.score;

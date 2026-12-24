@@ -2,9 +2,10 @@
 //
 // Modular architecture:
 //  - planner/snapshot.ts   : battlefield snapshots, distance maps, 5-state BattlePhase & 5-tier lexicographic comparators
-//  - planner/value.ts      : lightweight learned end-of-horizon board evaluator
-//  - planner/rollout.ts    : exact battle-engine multi-turn rollout simulation & risk-averse scoring
-//  - planner/candidates.ts : per-unit tactic/item/order candidates & prioritized macro team plans
+//  - planner/value.ts      : lightweight learned residual end-of-horizon board evaluator
+//  - planner/rollout.ts    : exact battle-engine multi-turn rollout simulation & Classic DOS action executors
+//  - planner/candidates.ts : per-unit tactic, item, and order candidate generators
+//  - planner/macros.ts     : squad-level tactical macro plan builders for Stage A screening
 //  - planner/beam.ts       : exact-engine actionOrder sequential beam search for multi-unit coordination
 //  - planner/search.ts     : iterative deepening (Depth 1->4), coordinate ascent, pair/LNS search & 17-seed shootout
 
@@ -15,6 +16,8 @@ export {
   compareRolloutTiers,
   DEFAULT_VERIFY_SEEDS,
   isBetterRollout,
+  makeRolloutSummary,
+  planKey,
   planSignature,
   type BattlePhase,
   type CandidatePlan,
@@ -24,6 +27,7 @@ export {
 } from './planner/snapshot';
 export { sequentialBeamSearch, type SequentialBeamOptions } from './planner/beam';
 export {
+  evaluateHorizonState,
   evaluateHorizonValue,
   extractHorizonFeatures,
   getActiveHorizonWeights,
@@ -35,5 +39,5 @@ export {
   type HorizonFeatures,
   type HorizonWeights,
 } from './planner/value';
-export { evaluatePlanCandidates } from './planner/rollout';
+export { applyDirectItem, applyDirectTactic, evaluatePlanCandidates } from './planner/rollout';
 export { planTurn } from './planner/search';
