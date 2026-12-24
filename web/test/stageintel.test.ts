@@ -691,6 +691,116 @@ describe('stageintel live script analyzer', () => {
     // Because slot 15 is NOT a battle-ending boss, isEventDeferred(victorySlot=0xff) must NOT defer it!
     expect(isEventDeferred(intel.duels[0], s, 0xff, false, true, false)).toBe(false);
   });
+
+  it('recovers victoryOfficer from BATTLE_SETUP even when ESAVE reload zeroes ctx.victoryEnabled (prevents premature boss duels)', () => {
+    // Simulates a mid-battle ESAVE reload on a boss-duel stage (like 사수관 화웅 / 호로관 여포):
+    // ctx.victoryEnabled is false in RAM (not saved in ESAVE), trigger 7 is present, and block 0's BATTLE_SETUP
+    // defines victoryEnabled=1, victoryOfficer=5. Must recover victoryOfficer=5 and DEFER the duel!
+    const stage: Stage = {
+      chapter: 0,
+      index: 0,
+      data: new Uint8Array(600),
+      blocks: [
+        {
+          index: 0,
+          offset: 0,
+          records: [
+            { index: 0, trigger: 0, group: 0, resident: false, p1: 0, p2: 0, p3: 0, code: 50 },
+            { index: 1, trigger: 4, group: 0, resident: false, p1: 1, p2: 5, p3: 0, code: 100 },
+            { index: 2, trigger: 7, group: 0, resident: false, p1: 0, p2: 0, p3: 0, code: 200 },
+          ],
+          groupStarts: [0],
+        },
+      ],
+      commands: new Map<number, Command>([
+        [
+          50,
+          {
+            op: 0x03,
+            name: 'BATTLE_SETUP',
+            size: 0x119,
+            hexFlag: 0,
+            b: 0,
+            c: 0,
+            unused: 0,
+            victoryEnabled: 1,
+            victoryOfficer: 5,
+            unused2: 0,
+            defeatEnabled: 1,
+            defeatOfficer: 0,
+            units: [],
+          } as unknown as Command,
+        ],
+        [
+          100,
+          { op: 0x32, name: 'DUEL', size: 6, a: 1, b: 5, outcome: 0 } as unknown as Command,
+        ],
+        [106, { op: 0x19, name: 'REMOVE', size: 3, officer: 5 } as unknown as Command],
+        [109, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+        [200, { op: 0x28, name: 'BATTLE_END', size: 1 } as unknown as Command],
+        [201, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+      ]),
+    };
+
+    const buf = makeDumpWithContext({ victoryEnabled: false, defeatEnabled: false });
+    const ds = buf.subarray(1);
+    const r16 = 0xe2a2 + 16 * 14;
+    ds[r16] = 20;
+    ds[r16 + 3] = 8;
+    ds[r16 + 4] = 6;
+    ds[r16 + 5] = 0xff;
+    ds[r16 + 9] = 2;
+    ds[r16 + 0xb] = 1;
+    ds[r16 + 0xc] = 100;
+    const s = parseState(buf)!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.routVictoryOnly).toBeFalsy();
+    expect(intel.victoryOfficer).toBe(5);
+    expect(intel.defeatOfficer).toBe(0);
+    expect(intel.duels).toHaveLength(1);
+    expect(intel.duels[0].endsBattle).toBe(true);
+    expect(isEventDeferred(intel.duels[0], s, 15, false, true, false)).toBe(true);
+  });
+
+  it('detects duels that jump via GOTO_BLOCK into a BATTLE_END block as endsBattle', () => {
+    const stage: Stage = {
+      chapter: 0,
+      index: 0,
+      data: new Uint8Array(600),
+      blocks: [
+        {
+          index: 0,
+          offset: 0,
+          records: [
+            { index: 0, trigger: 4, group: 0, resident: false, p1: 1, p2: 5, p3: 0, code: 100 },
+          ],
+          groupStarts: [0],
+        },
+        {
+          index: 1,
+          offset: 250,
+          records: [
+            { index: 0, trigger: 0, group: 0, resident: false, p1: 0, p2: 0, p3: 0, code: 300 },
+          ],
+          groupStarts: [0],
+        },
+      ],
+      commands: new Map<number, Command>([
+        [100, { op: 0x32, name: 'DUEL', size: 6, a: 1, b: 5, outcome: 0 } as unknown as Command],
+        [106, { op: 0x0f, name: 'GOTO_BLOCK', size: 2, block: 1 } as unknown as Command],
+        [108, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+        [300, { op: 0x28, name: 'BATTLE_END', size: 1 } as unknown as Command],
+        [301, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+      ]),
+    };
+
+    const buf = makeDumpWithContext({ victoryEnabled: false });
+    const s = parseState(buf)!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.duels).toHaveLength(1);
+    expect(intel.duels[0].endsBattle).toBe(true);
+  });
 });
+
 
 

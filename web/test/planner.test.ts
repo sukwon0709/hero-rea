@@ -2135,7 +2135,77 @@ describe('multi-turn lookahead planner', () => {
       expect(o.text).not.toContain('유비 엄호·보스 집중');
     }
   });
+
+  it('defers boss-ending duel on a short 15-turn battle while non-boss enemies remain alive (Turn 6/15)', () => {
+    // Generalized early-game boss-duel battle (like 사수관 화웅 / 호로관 여포):
+    // 15-turn limit, Turn 6/15 (9 turns left), boss on fortress at (10,3), 3 non-boss enemies nearby,
+    // duel actor (slot 1, officer 1) within 2 tiles of the boss (slot 15, officer 5).
+    // Must NOT enter premature inFinish or step adjacent to boss while 3 other enemies remain alive!
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 1;
+    const ds = file.subarray(1);
+    ds[0xe194] = 20;
+    ds[0xe195] = 20;
+    ds[0xe196] = 1;
+    ds[0xe198] = 5; // turn 5 (6/15 -> 9 turns remaining)
+    ds[0xe199] = 15;
+    ds[0xe19a] = 0; // sunny
+    ds[0x3ad5] = 0b111;
+    ds.fill(0xff, 0x4510, 0x4510 + 36 * CLASS_COUNT);
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+    };
+
+    putU(0, 0, 10, 14, 1, 8, 900, 7); // 유비
+    putU(1, 1, 10, 6, 1, 8, 950, 7); // 관우 (only 3 tiles from boss!)
+    putU(2, 2, 12, 10, 1, 8, 950, 7); // 장비
+    putU(15, 5, 10, 3, 1, 10, 1200, 2); // boss on fortress (10,3)
+    putU(16, 20, 12, 8, 0, 7, 700, 1); // non-boss enemy 1
+    putU(17, 21, 13, 9, 0, 7, 700, 1); // non-boss enemy 2
+    putU(18, 22, 8, 9, 0, 7, 700, 1); // non-boss enemy 3
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(20 * 20).fill(0);
+    terrain[3 * 20 + 10] = 13; // fortress recovery tile under boss
+
+    const intel: StageIntel = {
+      victoryOfficer: 5,
+      defeatOfficer: 0,
+      hasCombatVictory: true,
+      combatVictoryBonusExp: 50,
+      exits: [],
+      duels: [{ actorOfficer: 1, enemyOfficer: 5, givesItem: false, defeatsEnemy: true, endsBattle: true, removesCount: 1 }],
+      preferredVictory: 'combat-team-exp',
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 700, maxDepth: 3, stageIntel: intel });
+    const guanOrder = res.orders.find((o) => o.slot === 1)!;
+    expect(guanOrder).toBeDefined();
+    // 관우 must NOT step orthogonally adjacent to boss (10,3) or target boss (slot 15) while 3 non-boss enemies live!
+    const adjToBoss = Math.abs(guanOrder.tx - 10) + Math.abs(guanOrder.ty - 3) === 1;
+    expect(adjToBoss).toBe(false);
+    expect(guanOrder.target).not.toBe(15);
+    expect(res.reason).toContain('[일기토 예약]');
+  });
 });
+
 
 
 
