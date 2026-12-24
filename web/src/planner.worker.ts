@@ -23,6 +23,7 @@ export interface PlannerWorkerPlanRequest {
   stageIntel?: StageIntel | null;
   portfolioVariant?: number;
   skipFinalShootout?: boolean;
+  priorityOfficers?: number[];
 }
 
 export interface PlannerWorkerEvalRequest {
@@ -36,6 +37,7 @@ export interface PlannerWorkerEvalRequest {
   seeds: number[];
   itemTable?: { value: number; type: number; name?: string }[] | null;
   stageIntel?: StageIntel | null;
+  priorityOfficers?: number[];
 }
 
 export type PlannerWorkerRequest = PlannerWorkerPlanRequest | PlannerWorkerEvalRequest;
@@ -59,7 +61,7 @@ self.onmessage = (ev: MessageEvent<PlannerWorkerRequest>) => {
         req.candidates,
         req.depth,
         req.seeds,
-        { items, stageIntel: req.stageIntel },
+        { items, stageIntel: req.stageIntel, priorityOfficers: req.priorityOfficers },
       );
       const msg: PlannerWorkerResponse = { id: req.id, summaries };
       self.postMessage(msg);
@@ -72,6 +74,7 @@ self.onmessage = (ev: MessageEvent<PlannerWorkerRequest>) => {
       stageIntel: req.stageIntel,
       portfolioVariant: req.portfolioVariant,
       skipFinalShootout: req.skipFinalShootout,
+      priorityOfficers: req.priorityOfficers,
     });
     const msg: PlannerWorkerResponse = { id: req.id, result };
     self.postMessage(msg);

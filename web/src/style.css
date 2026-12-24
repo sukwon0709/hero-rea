@@ -636,6 +636,160 @@ body.play .help-list {
 }
 body.play .help-list b { color: var(--fg); font-weight: 600; }
 
+/* 2099+ Extreme Leveling Coach Drawer */
+body.play .aicoach-pill {
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+body.play .ui-tab.is-active .aicoach-pill {
+  background: var(--accent);
+  color: #fff;
+}
+body.play .coach-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+body.play .coach-metric {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+body.play .coach-metric b {
+  color: var(--fg);
+  font-weight: 600;
+}
+body.play .coach-roster {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px;
+}
+body.play .coach-empty {
+  grid-column: 1 / -1;
+  font-size: 12.5px;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  text-align: center;
+}
+body.play .coach-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+body.play .coach-row.is-pinned {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+body.play .coach-row.is-yielding {
+  opacity: 0.8;
+}
+body.play .coach-pin {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+body.play .coach-pin:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+body.play .coach-pin.is-pinned {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+body.play .coach-row-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+body.play .coach-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+body.play .coach-name {
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body.play .coach-lv {
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--fg);
+}
+body.play .coach-row-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+body.play .coach-tag {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body.play .coach-tips {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+body.play .coach-tips:empty { display: none; }
+body.play .coach-tip {
+  font-size: 12px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--fg);
+}
+body.play .coach-branches {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+body.play .coach-branch {
+  font-size: 12px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+body.play .coach-branch b { color: var(--fg); }
+
 @media (max-width: 780px) {
   body.play .play-header,
   body.play .ai-toolbar,

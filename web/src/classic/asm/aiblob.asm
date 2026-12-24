@@ -171,18 +171,12 @@ entry:
     jae .skip_act
     ; verify targetSlot < 45 and target status == Field before spending MP
     mov al, [cs:si + 3]            ; targetSlot
-    cmp al, 45
-    jae .skip_act
-    call unit_ptr
-    mov bx, ax                     ; BX = &units[targetSlot]
-    cmp byte [bx + 9], 2
-    jne .skip_act
+    call chk_field
+    jc .skip_act
     ; verify caster status == Field, not Confused/Acted, and MP >= mpCost
     mov al, [cs:si]                ; casterSlot
-    call unit_ptr
-    mov di, ax                     ; DI = &units[casterSlot]
-    cmp byte [di + 9], 2
-    jne .skip_act
+    call chk_field
+    jc .skip_act
     test byte [di + 0x0a], 0x82
     jnz .skip_act
     mov bl, [cs:si + 1]            ; mpCost
@@ -194,33 +188,16 @@ entry:
     mov byte [cs:act_ok], 1
     ; add expAdd with level-up carry (<99) to officers[caster]
     mov dl, [cs:si + 2]            ; expAdd
-    or dl, dl
-    jz .apply_act
-    call off_ptr
-    jc .apply_act
-    cmp byte [bx + 0x21], 99       ; level >= 99 -> no EXP
-    jae .apply_act
-    mov al, [bx + 0x22]            ; curExp
-    add al, dl
-    cmp al, 100
-    jb .store_exp
-    sub al, 100
-    inc byte [bx + 0x21]           ; level++
-.store_exp:
-    mov [bx + 0x22], al
+    call add_exp
     jmp short .apply_act
 .act_cont:
     cmp byte [cs:act_ok], 1
     jne .skip_act
 .apply_act:
     mov al, [cs:si + 3]            ; targetSlot
-    cmp al, 45
-    jae .skip_act
     mov dl, al                     ; DL = targetSlot
-    call unit_ptr
-    mov di, ax                     ; DI = &units[targetSlot]
-    cmp byte [di + 9], 2
-    jne .skip_act
+    call chk_field
+    jc .skip_act
     cmp dl, 15
     jae .act_enemy_only
     ; --- Ally target (slot < 15): ONLY positive heals/cures allowed (zero friendly-fire!) ---
@@ -254,7 +231,7 @@ entry:
     dec cx
     jnz .act_loop
 
-    ; 3) Execute direct healing items purely in DGROUP
+    ; 3) Execute direct items purely in DGROUP (ally heals OR hardware-clamped non-lethal enemy tactic books)
 .exec_items:
     mov bx, [cs:item_off]
     or bx, bx
@@ -276,20 +253,23 @@ entry:
     mov byte [cs:item_ok], 0
     cmp al, 15
     jae .skip_item
-    ; verify targetSlot < 15 and target status == Field (2) before consuming item
+    ; verify targetSlot < 45 & status == Field, and direction matches flags bit 1 (0=ally <15, 2=enemy 15..44)
     mov al, [cs:si + 3]            ; targetSlot
+    call chk_field
+    jc .skip_item
+    test byte [cs:si + 9], 2
+    jnz .ic_en
     cmp al, 15
     jae .skip_item
-    call unit_ptr
-    mov bx, ax                     ; BX = &units[targetSlot]
-    cmp byte [bx + 9], 2
-    jne .skip_item
+    jmp short .ic_usr
+.ic_en:
+    cmp al, 15
+    jb .skip_item
+.ic_usr:
     ; check user status == Field (2) and neither Confused (0x02) nor Acted (0x80)
     mov al, [cs:si]                ; userSlot
-    call unit_ptr
-    mov di, ax                     ; DI = &units[userSlot]
-    cmp byte [di + 9], 2
-    jne .skip_item
+    call chk_field
+    jc .skip_item
     test byte [di + 0x0a], 0x82
     jnz .skip_item
     ; check itemIdx < 8 and verify DS[userOff + 0x23 + itemIdx] == itemId
@@ -308,22 +288,50 @@ entry:
     mov byte [bx], 0xff
     or byte [di + 0x0a], 0x80
     mov byte [cs:item_ok], 1
-    jmp short .apply_heal
+    ; if enemy book chip (flags bit 1), award expAdd ([cs:si+6]) to user
+    test byte [cs:si + 9], 2
+    jz .apply_item
+    mov dl, [cs:si + 6]            ; expAdd
+    call add_exp
+    jmp short .apply_item
 .item_cont:
     cmp byte [cs:item_ok], 1
     jne .skip_item
-.apply_heal:
+.apply_item:
     mov al, [cs:si + 3]            ; targetSlot
+    call chk_field
+    jc .skip_item
+    test byte [cs:si + 9], 2
+    jnz .apply_book
     cmp al, 15
     jae .skip_item
-    call unit_ptr
-    mov di, ax                     ; DI = &units[targetSlot]
-    cmp byte [di + 9], 2
-    jne .skip_item
     call apply_hp_morale
     test byte [cs:si + 9], 1       ; bit 0 = clear Confused
     jz .skip_item
     and byte [di + 0x0a], 0xfd
+    jmp short .skip_item
+.apply_book:
+    ; --- Enemy target (slot 15..44): hardware-clamped non-lethal HP/morale chip (>= 1) ---
+    cmp al, 15
+    jb .skip_item
+    call off_ptr
+    jc .ab_mor
+    mov ax, [bx + 0x1e]
+    sub ax, [cs:si + 4]            ; hpSub
+    ja .ab_hsto
+    mov ax, 1                      ; clamp >= 1 (never kills in DGROUP!)
+.ab_hsto:
+    mov [bx + 0x1e], ax
+.ab_mor:
+    mov al, [cs:si + 8]            ; moraleSub
+    or al, al
+    jz .skip_item
+    mov bl, [di + 0x0c]
+    sub bl, al
+    ja .ab_msto
+    mov bl, 1                      ; clamp >= 1 (never routs in DGROUP!)
+.ab_msto:
+    mov [di + 0x0c], bl
 .skip_item:
     pop si
     pop cx
@@ -350,11 +358,22 @@ entry:
 .ret:
     retf
 
-; Helper: AL = unit slot -> AX = UNITS + AL * 14. Preserves BX, CX, DX, SI, DI, DS, ES.
-unit_ptr:
+; Helper: AL = unit slot (<45) -> DI = &units[AL], CF=0 if status == Field (2), else CF=1. Preserves AL, CX, DX, SI, DS, ES.
+chk_field:
+    cmp al, 45
+    jae .cf_bad
+    push ax
     mov ah, 14
     mul ah
     add ax, UNITS
+    mov di, ax
+    pop ax
+    cmp byte [di + 9], 2
+    jne .cf_bad
+    clc
+    ret
+.cf_bad:
+    stc
     ret
 
 ; Helper: DI = &units[slot], DS = DGROUP -> BX = &officers[id] (CF=1 if id >= OFF_CNT).
@@ -373,6 +392,25 @@ off_ptr:
     ret
 .op_bad:
     stc
+    ret
+
+; Helper: adds DL expAdd to officers[DI] with <99 level-up carry. Preserves CX, SI, DI, DS, ES.
+add_exp:
+    or dl, dl
+    jz .ae_ret
+    call off_ptr
+    jc .ae_ret
+    cmp byte [bx + 0x21], 99       ; level >= 99 -> no EXP
+    jae .ae_ret
+    mov al, [bx + 0x22]            ; curExp
+    add al, dl
+    cmp al, 100
+    jb .ae_sto
+    sub al, 100
+    inc byte [bx + 0x21]           ; level++
+.ae_sto:
+    mov [bx + 0x22], al
+.ae_ret:
     ret
 
 ; Helper: applies clamped u16 hpAdd ([cs:si+4]/[cs:si+6]) and u8 moraleAdd ([cs:si+8]) to target DI.
