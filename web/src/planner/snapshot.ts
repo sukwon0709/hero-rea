@@ -50,9 +50,21 @@ import {
   type StageIntel,
 } from '../stageintel';
 
+export type BattlePhase = 'ISOLATE' | 'AMBUSH_OPEN' | 'SIEGE_HOLD' | 'FARM_DRAIN' | 'FINISH';
+
+export const BATTLE_PHASE_LABEL: Record<BattlePhase, string> = {
+  ISOLATE: '각개격파',
+  AMBUSH_OPEN: '매복돌파',
+  SIEGE_HOLD: '공성',
+  FARM_DRAIN: '착즙육성',
+  FINISH: '돌파',
+};
+
 export interface PlannerOptions {
   /** Maximum wall-clock planning time in milliseconds (default 4500, max safe ~29000 for 36s aiblob timeout). */
   budgetMs?: number;
+  /** Optional deterministic evaluation-count cap (overrides wall-clock deadlines for reproducible tests/benchmarks). */
+  maxEvaluations?: number;
   /** Maximum lookahead depth in full turns (1..4 => 2..8 ply; default 3, or 4 when budgetMs >= 8000). */
   maxDepth?: number;
   /** RNG seeds for fast depth-1 screening (default 3 seeds). */
@@ -78,6 +90,12 @@ export interface RolloutSummary {
   avgScore: number;
   worstScore: number;
   winRate: number;
+  /** Fraction of rollouts ending in a *desired* victory (excludes premature boss kills / premature exits while farming). */
+  desiredWinRate: number;
+  /** Fraction of rollouts triggering a premature end (early boss kill/duel/exit forfeiting remaining enemies/treasures). */
+  prematureEndRate: number;
+  /** Fraction of rollouts recklessly springing an area ambush with a wounded/lone scout. */
+  recklessAmbushRate: number;
   timeoutRate: number;
   leaderDeathRate: number;
   worstLeaderMinHpRatio: number;
@@ -110,6 +128,8 @@ export interface PlanResult {
   best: RolloutSummary;
   baseline: RolloutSummary;
   reason: string;
+  /** Explicit 5-state strategic phase classified for this turn. */
+  phase?: BattlePhase;
   /** Top distinct finalists for optional cross-worker multi-seed verification shootout. */
   topCandidates?: CandidatePlan[];
 }
@@ -1014,4 +1034,90 @@ export function safeOrders(s: BattleState, base: Order[]): Order[] {
         text: `${u.name}: 가까운 적 교전`,
       },
   );
+}
+
+/**
+ * Explicit 5-state battlefield strategic phase classifier.
+ * Unifies scattered boolean flags into one transparent strategic mode shown in Classic DOS turn logs.
+ */
+export function classifyBattlePhase(
+  snap: SimSnapshot,
+  strategy: Strategy,
+  inFinish: boolean,
+  safeFarmingWindow: boolean,
+): BattlePhase {
+  if (inFinish || snap.stageIntel?.preferredVictory === 'exit') return 'FINISH';
+  if (strategy.farming && safeFarmingWindow) return 'FARM_DRAIN';
+  if (snap.hasAreaAmbush && !snap.imminentReinforcement) return 'AMBUSH_OPEN';
+  if (snap.staticDefenders && !snap.mixedAggro && !snap.imminentReinforcement && !snap.outnumbered) return 'SIEGE_HOLD';
+  return 'ISOLATE';
+}
+
+/**
+ * Lexicographic Tiers 1–3 comparison between two RolloutSummaries.
+ * Returns > 0 if `a` strictly beats `b`, < 0 if `b` strictly beats `a`, 0 if tied across Tiers 1–3.
+ *
+ *  Tier 1 (Hard Game-Over & Validity Invariants — NEVER traded off for EXP/damage/kills):
+ *    - leaderDeathRate (includes VIP deaths)
+ *    - timeoutRate
+ *    - totalOverflows (intel=94 Lv.99 maxMp=0 bug)
+ *  Tier 2 (Desired Victory):
+ *    - desiredWinRate (excludes premature farming wins)
+ *  Tier 3 (Scenario Event Discipline):
+ *    - prematureEndRate >= 0.5 (premature boss kill / premature duel / premature exit)
+ *    - recklessAmbushRate >= 0.5 (wounded/lone scout tripping area ambush)
+ *
+ *  Note: Leader HP margin vs non-leader ally death risk are traded smoothly in Tier 4 (`score`),
+ *  avoiding step-function cliffs that would sacrifice 유비's HP into burst range to save a 1-seed ally death.
+ */
+export function compareRolloutTiers(a: RolloutSummary, b: RolloutSummary): number {
+  // Tier 1: Hard Game-Over & Validity
+  if (a.leaderDeathRate !== b.leaderDeathRate) return b.leaderDeathRate - a.leaderDeathRate;
+  if (a.timeoutRate !== b.timeoutRate) return b.timeoutRate - a.timeoutRate;
+  if (a.totalOverflows !== b.totalOverflows) return b.totalOverflows - a.totalOverflows;
+
+  // Tier 2: Guaranteed Clean Victory (100% desiredWinRate with zero ally deaths & safe leader HP).
+  // Partial-seed lucky wins or bloody rushes never bypass Tier 4 survival/ally-life penalties
+  // (timeout avoidance is already strictly enforced in Tier 1!).
+  const aCleanWin =
+    (a.desiredWinRate ?? a.winRate) >= 1 - 1e-6 && a.avgAllyDeaths === 0 && a.worstLeaderMinHpRatio >= 0.35 ? 1 : 0;
+  const bCleanWin =
+    (b.desiredWinRate ?? b.winRate) >= 1 - 1e-6 && b.avgAllyDeaths === 0 && b.worstLeaderMinHpRatio >= 0.35 ? 1 : 0;
+  if (aCleanWin !== bCleanWin) return aCleanWin - bCleanWin;
+
+  // Tier 3: Scenario Event Discipline
+  const aPrem = (a.prematureEndRate ?? 0) >= 0.5 ? 1 : 0;
+  const bPrem = (b.prematureEndRate ?? 0) >= 0.5 ? 1 : 0;
+  if (aPrem !== bPrem) return bPrem - aPrem;
+  const aAmb = (a.recklessAmbushRate ?? 0) >= 0.5 ? 1 : 0;
+  const bAmb = (b.recklessAmbushRate ?? 0) >= 0.5 ? 1 : 0;
+  if (aAmb !== bAmb) return bAmb - aAmb;
+
+  return 0;
+}
+
+/**
+ * Full 5-tier lexicographic RolloutSummary comparator (`> 0` means `a` is better than `b`).
+ * Tiers 1–3 enforce hard safety/survival/discipline invariants; Tier 4 compares continuous tactical/EXP/event/horizon
+ * score; Tier 5 breaks exact ties by EXP, leader min HP, and net combat damage.
+ */
+export function compareRollout(a: RolloutSummary, b: RolloutSummary): number {
+  const tierDiff = compareRolloutTiers(a, b);
+  if (tierDiff !== 0) return tierDiff;
+  // Tier 4: Continuous Growth + Event + Tactical + End-of-Horizon Value
+  if (a.score !== b.score) return a.score - b.score;
+  // Tier 5: Clean deterministic tie-breaker
+  if (a.avgExp !== b.avgExp) return a.avgExp - b.avgExp;
+  if (a.worstLeaderMinHpRatio !== b.worstLeaderMinHpRatio) return a.worstLeaderMinHpRatio - b.worstLeaderMinHpRatio;
+  return (a.avgEnemyDmg - a.avgAllyDmg) - (b.avgEnemyDmg - b.avgAllyDmg);
+}
+
+/**
+ * Returns true if `candidate` meaningfully beats `current` under the 5-tier lexicographic ordering.
+ * Any strict improvement in Tiers 1–3 is accepted immediately; within equal Tiers 1–3, requires `+scoreMargin`.
+ */
+export function isBetterRollout(candidate: RolloutSummary, current: RolloutSummary, scoreMargin = 5): boolean {
+  const tierDiff = compareRolloutTiers(candidate, current);
+  if (tierDiff !== 0) return tierDiff > 0;
+  return candidate.score > current.score + scoreMargin;
 }

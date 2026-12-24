@@ -40,6 +40,8 @@ import type { Stage } from './formats/scenario';
 import { parseBakData } from './formats/tables';
 import type { GameFiles } from './gamefiles';
 import {
+  BATTLE_PHASE_LABEL,
+  compareRollout,
   DEFAULT_VERIFY_SEEDS,
   planSignature,
   planTurn,
@@ -682,9 +684,9 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const totalEvaluated = valid.reduce((acc, r) => acc + r.evaluated, 0);
     const maxDepthReached = Math.max(...valid.map((r) => r.depthReached));
 
-    // Deduplicate top candidates in rank-first order (every worker's #1 best first, sorted by score, then #2, then #3)
+    // Deduplicate top candidates in rank-first order (every worker's #1 best first, sorted lexicographically, then #2, then #3)
     // so later cores (Workers 3..5) never get silently truncated before the 17-seed shootout!
-    const sortedWorkers = valid.slice().sort((a, b) => b.best.score - a.best.score);
+    const sortedWorkers = valid.slice().sort((a, b) => compareRollout(b.best, a.best));
     const workerLists = sortedWorkers.map((r) =>
       r.topCandidates?.length
         ? r.topCandidates
@@ -750,7 +752,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         });
       });
       if (scoredShoot.length >= 2) {
-        scoredShoot.sort((a, b) => b.ev.score - a.ev.score);
+        scoredShoot.sort((a, b) => compareRollout(b.ev, a.ev));
         bestOrders = scoredShoot[0].cand.orders;
         bestActions = scoredShoot[0].cand.actions;
         bestItems = scoredShoot[0].cand.itemActions;
@@ -775,6 +777,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       best: bestEval,
       baseline: winner.baseline,
       reason: coreReason,
+      phase: winner.phase,
     };
   };
 
@@ -1000,7 +1003,8 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
           preMoves = planned.preMoves;
           planNote = planned.reason;
           if (statusEl) statusEl.textContent = planned.reason;
-          if (liveEl) liveEl.textContent = `${s.turn + 1}턴 완료 · ${(planned.elapsedMs / 1000).toFixed(1)}초`;
+          const phaseText = planned.phase ? ` · ${BATTLE_PHASE_LABEL[planned.phase]}` : '';
+          if (liveEl) liveEl.textContent = `${s.turn + 1}턴 완료${phaseText} · ${(planned.elapsedMs / 1000).toFixed(1)}초`;
         } else {
           orders = decide(s, mapTerrain, strategy);
           actions = decideActions(s, strategy, orders, vipSlot);

@@ -86,10 +86,14 @@ import {
   type RolloutSummary,
   type SimSnapshot,
 } from './snapshot';
+import { evaluateHorizonState } from './value';
 
 interface SingleRollout {
   score: number;
   won: boolean;
+  desiredWin: boolean;
+  prematureEnd: boolean;
+  recklessAmbush: boolean;
   timedOut: boolean;
   leaderDied: boolean;
   leaderMinHpRatio: number;
@@ -1311,7 +1315,17 @@ function runSingleRollout(
     for (const a of actions) {
       const u = units[a.slot];
       if (u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) continue;
+      // Classic DOS aiblob.asm clamps direct morale-drop tactics (18..20) to morale >= 1 (no direct morale-0 rout/confuse);
+      // mirror that exact rule here so the planner never relies on a direct 견제/위압 routing or confusing an enemy!
+      const isDirectMoraleDrop = a.tactic >= 18 && a.tactic <= 20;
+      const targetBefore =
+        isDirectMoraleDrop && a.target >= PLAYER_SLOTS && a.target < UNIT_SLOTS ? units[a.target] : null;
+      const wasConfusedBefore = targetBefore ? (targetBefore.flags & UnitFlag.Confused) !== 0 : false;
       const res = castTactic(state, a.slot, a.tactic, a.target);
+      if (targetBefore && targetBefore.status === Status.Field) {
+        if (targetBefore.morale < 1) targetBefore.morale = 1;
+        if (!wasConfusedBefore) targetBefore.flags &= ~UnitFlag.Confused;
+      }
       for (const leftSlot of res.left) unitLeaves(state, leftSlot);
       checkFlags();
       if (!won && !leaderDied && !vipDied) checkPlayerUnitEvents(a.slot);
@@ -2029,6 +2043,12 @@ function runSingleRollout(
     score += healthyTeam ? -85_000 - prematureAdjMissedEnemies * 45_000 : 20_000;
   }
 
+  let desiredWin = false;
+  let prematureEnd = false;
+  const recklessAmbush = Boolean(trippedWoundedAmbush && !inFinish);
+  if (prematureExit && !inFinish) prematureEnd = true;
+  if ((prematureDuelCount > 0 || prematureAdjCount > 0) && healthyTeam) prematureEnd = true;
+
   if (won) {
     const prematureBossKill =
       strategy.farming &&
@@ -2052,19 +2072,25 @@ function runSingleRollout(
     if (wonViaExit && intel?.preferredVictory === 'combat-team-exp') {
       // Emergency escape during finish phase: beats timeout (-600k) decisively while still preferring combat win (+240k)!
       score += 175_000;
+      if (inFinish || !healthyTeam) desiredWin = true;
     } else if (safeFarmingWindow) {
       // Discourage ending 10+ turns early while safe band/caster EXP farming is active (victory bonus waits cleanly for inFinish!)
       score -= 18_000;
+      prematureEnd = true;
     } else if (prematureBossKill) {
       // Do NOT reward early boss kills while non-boss enemies remain to be routed for team EXP!
       score -= 45_000 + nonBossEnemiesLeft * 35_000;
+      prematureEnd = true;
     } else if (skippedTreasures || skippedImminentWave) {
       // Hold off 1-2 turns to collect reachable treasures or meet an imminent reinforcement wave before ending!
       score -= 45_000 + uncollectedTreasures * 30_000 + (skippedImminentWave ? 35_000 : 0);
+      prematureEnd = true;
     } else if (inFinish || nonBossEnemiesLeft === 0 || leaderMinHpRatio < 0.35) {
       score += 240_000;
+      desiredWin = true;
     } else {
       score += 105_000;
+      desiredWin = !strategy.farming;
     }
   } else if (safeFarmingWindow) {
     score += 26_000;
@@ -2105,9 +2131,35 @@ function runSingleRollout(
   score += weightedExpGained * expWeight + weightedLevelsGained * lvWeight;
   score += posScore + progressScore - stallPenalty - itemsCost;
 
+  // Lightweight learned end-of-horizon value model (active on non-terminal leaf states only)
+  if (!won && !leaderDied && !vipDied && !timedOut) {
+    score += evaluateHorizonState({
+      snap,
+      units,
+      officers,
+      endPlayerHp,
+      endPlayerMp,
+      endPlayerCount,
+      endEnemyHp,
+      endEnemyCount,
+      leaderMinHpRatio: Math.min(leaderMinHpRatio, vipMinHpRatio),
+      minAllyHpRatio,
+      weightedExpGained,
+      inFinish,
+      farming: Boolean(strategy.farming),
+      remainingTurns: remaining,
+      triggeredEvents: triggeredDuels.size + triggeredAdj.size + collectedTreasures.size,
+      missedEvents: missedDuels + missedAdj,
+      totalEvents: activeDuels.length + activeAdjEvents.length + activeTreasures.length,
+    });
+  }
+
   return {
     score: Math.round(score),
     won,
+    desiredWin,
+    prematureEnd,
+    recklessAmbush,
     timedOut,
     leaderDied: leaderDied || vipDied,
     leaderMinHpRatio: Math.min(leaderMinHpRatio, vipMinHpRatio),
@@ -2133,6 +2185,9 @@ export function evaluateCandidate(
   let sumScore = 0;
   let worstScore = Infinity;
   let wins = 0;
+  let desiredWins = 0;
+  let prematureEnds = 0;
+  let recklessAmbushes = 0;
   let timeouts = 0;
   let leaderDeaths = 0;
   let worstLeaderMinHp = 1;
@@ -2155,6 +2210,9 @@ export function evaluateCandidate(
         avgScore: -1_500_000,
         worstScore: -1_500_000,
         winRate: 0,
+        desiredWinRate: 0,
+        prematureEndRate: 0,
+        recklessAmbushRate: 0,
         timeoutRate: 0,
         leaderDeathRate: 1,
         worstLeaderMinHpRatio: 0,
@@ -2171,6 +2229,9 @@ export function evaluateCandidate(
     sumScore += r.score;
     if (r.score < worstScore) worstScore = r.score;
     if (r.won) wins++;
+    if (r.desiredWin) desiredWins++;
+    if (r.prematureEnd) prematureEnds++;
+    if (r.recklessAmbush) recklessAmbushes++;
     if (r.timedOut) timeouts++;
     if (r.leaderDied) leaderDeaths++;
     if (r.leaderMinHpRatio < worstLeaderMinHp) worstLeaderMinHp = r.leaderMinHpRatio;
@@ -2208,6 +2269,9 @@ export function evaluateCandidate(
     avgScore: Math.round(avgScore),
     worstScore: Math.round(worstScore),
     winRate: wins / n,
+    desiredWinRate: desiredWins / n,
+    prematureEndRate: prematureEnds / n,
+    recklessAmbushRate: recklessAmbushes / n,
     timeoutRate: timeouts / n,
     leaderDeathRate: leaderDeaths / n,
     worstLeaderMinHpRatio: Number(worstLeaderMinHp.toFixed(2)),

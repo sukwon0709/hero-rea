@@ -1,7 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { buildTacticalMap, EVOLVED_STRATEGY, FARMING_STRATEGY, MODE_ATTACK, MODE_HOLD, MODE_MOVE, MODE_MOVE_ONLY, MODE_WAIT, parseState, STATE_SIZE } from '../src/commander';
 import { DEFAULT_BENCHMARKS, simulateBattle, TACTICAL_BENCHMARKS } from '../src/evolver';
-import { DEFAULT_VERIFY_SEEDS, evaluatePlanCandidates, planSignature, planTurn } from '../src/planner';
+import {
+  compareRollout,
+  compareRolloutTiers,
+  DEFAULT_VERIFY_SEEDS,
+  evaluateHorizonValue,
+  evaluatePlanCandidates,
+  isBetterRollout,
+  LEARNED_HORIZON_WEIGHTS,
+  planSignature,
+  planTurn,
+  setRuntimeHorizonWeights,
+  type RolloutSummary,
+} from '../src/planner';
 import { CLASS_COUNT } from '../src/engine/battle/types';
 import type { StageIntel } from '../src/stageintel';
 
@@ -478,7 +490,7 @@ describe('multi-turn lookahead planner', () => {
     const bridge = TACTICAL_BENCHMARKS.find((b) => b.id === 'bridge_chokepoint')!;
 
     const mMixed = simulateBattle(mixed, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 200, maxDepth: 2 });
+      const p = planTurn(bs, terrain, st, { maxEvaluations: 95, maxDepth: 2 });
       return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(mMixed.won).toBe(true);
@@ -486,7 +498,7 @@ describe('multi-turn lookahead planner', () => {
     expect(mMixed.survivors).toBeGreaterThanOrEqual(4);
 
     const mBridge = simulateBattle(bridge, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 200, maxDepth: 3 });
+      const p = planTurn(bs, terrain, st, { maxEvaluations: 95, maxDepth: 3 });
       return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(mBridge.won).toBe(true);
@@ -2385,7 +2397,110 @@ describe('multi-turn lookahead planner', () => {
     );
     expect(tankChecks.score).toBeGreaterThan(leaderChecks.score + 100_000);
   });
+
+  it('enforces 5-tier lexicographic invariants (Tier 1 safety > Tier 2 desired win > Tier 3 discipline > Tier 4 score > Tier 5 ties)', () => {
+    const base = (over: Partial<RolloutSummary>): RolloutSummary => ({
+      score: 10_000,
+      avgScore: 10_000,
+      worstScore: 10_000,
+      winRate: 0,
+      desiredWinRate: 0,
+      prematureEndRate: 0,
+      recklessAmbushRate: 0,
+      timeoutRate: 0,
+      leaderDeathRate: 0,
+      worstLeaderMinHpRatio: 0.9,
+      avgLeaderMinHpRatio: 0.9,
+      avgAllyDeaths: 0,
+      avgEnemyKills: 1,
+      avgAllyDmg: 100,
+      avgEnemyDmg: 400,
+      avgExp: 50,
+      avgLevels: 0,
+      totalOverflows: 0,
+      ...over,
+    });
+
+    // Tier 1: zero leader/VIP deaths strictly beats huge scalar score with any leader death
+    const safePlan = base({ score: -50_000, leaderDeathRate: 0 });
+    const riskyPlan = base({ score: 900_000, leaderDeathRate: 0.2, desiredWinRate: 1 });
+    expect(compareRolloutTiers(safePlan, riskyPlan)).toBeGreaterThan(0);
+    expect(compareRollout(safePlan, riskyPlan)).toBeGreaterThan(0);
+
+    // Tier 1: zero timeouts & zero MP overflows strictly beat higher scalar score
+    const noTimeout = base({ score: 0, timeoutRate: 0 });
+    const hasTimeout = base({ score: 500_000, timeoutRate: 0.2 });
+    expect(compareRollout(noTimeout, hasTimeout)).toBeGreaterThan(0);
+    expect(compareRollout(base({ totalOverflows: 0, score: 0 }), base({ totalOverflows: 1, score: 500_000 }))).toBeGreaterThan(0);
+
+    // Tier 2: desired win strictly beats non-win, while a premature farming win (desiredWinRate=0, prematureEndRate=1) loses in Tier 3
+    const desiredWin = base({ winRate: 1, desiredWinRate: 1, score: 5_000 });
+    const prematureWin = base({ winRate: 1, desiredWinRate: 0, prematureEndRate: 1, score: 300_000 });
+    const cleanFarm = base({ winRate: 0, desiredWinRate: 0, prematureEndRate: 0, score: 20_000 });
+    expect(compareRollout(desiredWin, cleanFarm)).toBeGreaterThan(0);
+    expect(compareRollout(cleanFarm, prematureWin)).toBeGreaterThan(0);
+
+    // Tier 3: disciplined ambush approach beats reckless wounded-scout ambush
+    expect(compareRollout(base({ recklessAmbushRate: 0, score: 1_000 }), base({ recklessAmbushRate: 1, score: 90_000 }))).toBeGreaterThan(0);
+
+    // Tier 4 & 5: within equal Tiers 1-3, score margin and deterministic EXP/HP tie-breakers decide
+    expect(isBetterRollout(base({ score: 10_010 }), base({ score: 10_000 }), 5)).toBe(true);
+    expect(isBetterRollout(base({ score: 10_003 }), base({ score: 10_000 }), 5)).toBe(false);
+    expect(compareRollout(base({ score: 10_000, avgExp: 80 }), base({ score: 10_000, avgExp: 40 }))).toBeGreaterThan(0);
+  });
+
+  it('produces 100% deterministic plans and Classic DOS compatible output (preMoves=[]) under maxEvaluations budget', () => {
+    const s = parseState(makeFullDump())!;
+    const terrain = new Uint8Array(s.width * s.height).fill(0);
+    const r1 = planTurn(s, terrain, EVOLVED_STRATEGY, { maxEvaluations: 35, maxDepth: 2 });
+    const r2 = planTurn(s, terrain, EVOLVED_STRATEGY, { maxEvaluations: 35, maxDepth: 2 });
+
+    expect(planSignature(r1.orders, r1.actions, r1.itemActions, r1.preMoves)).toBe(
+      planSignature(r2.orders, r2.actions, r2.itemActions, r2.preMoves),
+    );
+    expect(r1.evaluated).toBe(r2.evaluated);
+    expect(r1.evaluated).toBeLessThanOrEqual(45);
+    expect(r1.best.score).toBe(r2.best.score);
+    expect(r1.phase).toBe(r2.phase);
+    expect(r1.preMoves).toEqual([]);
+    expect(['ISOLATE', 'AMBUSH_OPEN', 'SIEGE_HOLD', 'FARM_DRAIN', 'FINISH']).toContain(r1.phase);
+  });
+
+  it('evaluates learned end-of-horizon residual features monotonically and resets runtime weights cleanly', () => {
+    const emptyFeats = {
+      allyHpFrac: 1,
+      enemyHpCleared: 0,
+      forceRatioDelta: 0,
+      leaderHpMargin: 1,
+      allyMinHpMargin: 1,
+      allySurvivalFrac: 0.5,
+      enemyCastersCleared: 0,
+      enemyActiveCleared: 0,
+      avgAllyDefAdv: 0,
+      squadCohesion: 1,
+      paceSurplus: 0,
+      mpReserveFrac: 0.2,
+      expMomentum: 0,
+      eventReadiness: 0,
+    };
+    const strongFeats = {
+      ...emptyFeats,
+      enemyHpCleared: 0.8,
+      allySurvivalFrac: 1.0,
+      mpReserveFrac: 0.9,
+    };
+    expect(evaluateHorizonValue(strongFeats, LEARNED_HORIZON_WEIGHTS)).toBeGreaterThan(
+      evaluateHorizonValue(emptyFeats, LEARNED_HORIZON_WEIGHTS),
+    );
+
+    setRuntimeHorizonWeights({ enemyCastersCleared: 2000 });
+    expect(evaluateHorizonValue({ ...emptyFeats, enemyCastersCleared: 1 })).toBeGreaterThan(
+      evaluateHorizonValue(emptyFeats),
+    );
+    setRuntimeHorizonWeights(null);
+  });
 });
+
 
 
 
