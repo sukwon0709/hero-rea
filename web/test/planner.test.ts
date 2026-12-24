@@ -486,7 +486,7 @@ describe('multi-turn lookahead planner', () => {
     expect(mMixed.survivors).toBeGreaterThanOrEqual(4);
 
     const mBridge = simulateBattle(bridge, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 200, maxDepth: 2 });
+      const p = planTurn(bs, terrain, st, { budgetMs: 200, maxDepth: 3 });
       return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(mBridge.won).toBe(true);
