@@ -3,6 +3,7 @@ import { getGameFiles, saveCached, clearCached, exportSaves, importSaves, isSave
 import { canPatchAutoBattle, patchAutoBattle } from './autobattle';
 import { bridgeFiles, startBridge, type BridgeCI } from './aibridge';
 import { ESAVE_SIZE, MSAVE_SIZE } from './formats/save';
+import { setupMobileControls, typeDigitsToDos, type MobileCI } from './mobile';
 
 declare global {
   interface Window {
@@ -10,7 +11,7 @@ declare global {
   }
 }
 
-interface CommandInterface extends BridgeCI {
+interface CommandInterface extends BridgeCI, MobileCI {
   fsReadFile(file: string): Promise<Uint8Array>;
 }
 
@@ -123,7 +124,7 @@ function codeTable(main: Uint8Array): Uint16Array | null {
   return t;
 }
 
-function setupCodeHelper(files: GameFiles) {
+function setupCodeHelper(files: GameFiles, getCI: () => MobileCI | null) {
   const panel = document.getElementById('codehelp')!;
   const table = codeTable(files.get('MAIN.EXE')!);
   if (!table) return;
@@ -131,9 +132,17 @@ function setupCodeHelper(files: GameFiles) {
   const shown = panel.querySelector<HTMLElement>('.picked')!;
   const result = panel.querySelector<HTMLElement>('.code')!;
   const keys = panel.querySelector<HTMLElement>('.keys')!;
+  const autoBtn = panel.querySelector<HTMLButtonElement>('.codeauto');
+  const currentCode = () =>
+    picked.length === 3 ? String(table[picked[0] * 100 + picked[1] * 10 + picked[2]]) : '';
   const render = () => {
+    const code = currentCode();
     shown.textContent = picked.map((d) => DIGITS[d]).join('') || '···';
-    result.textContent = picked.length === 3 ? String(table[picked[0] * 100 + picked[1] * 10 + picked[2]]) : '';
+    result.textContent = code;
+    if (autoBtn) {
+      autoBtn.disabled = !code;
+      autoBtn.textContent = '자동 입력';
+    }
   };
   [...DIGITS].forEach((ch, d) => {
     const b = document.createElement('button');
@@ -160,10 +169,44 @@ function setupCodeHelper(files: GameFiles) {
       toggleBtn.classList.toggle('is-active', open);
     }
   };
+  if (autoBtn) {
+    autoBtn.onclick = async () => {
+      const code = currentCode();
+      if (!code) return;
+      const ci = getCI();
+      if (!ci) return;
+      autoBtn.disabled = true;
+      autoBtn.textContent = '입력 중…';
+      const ok = await typeDigitsToDos(ci, code, true);
+      if (ok) {
+        autoBtn.textContent = '입력 완료';
+        window.setTimeout(() => setOpen(false), 450);
+      } else {
+        autoBtn.disabled = false;
+        autoBtn.textContent = '자동 입력';
+      }
+    };
+  }
   if (toggleBtn) toggleBtn.onclick = () => setOpen(panel.hidden);
   if (closeBtn) closeBtn.onclick = () => setOpen(false);
   setOpen(true);
   render();
+}
+
+function initMobile(getCI: () => MobileCI | null) {
+  const dosEl = document.getElementById('dos');
+  const dockEl = document.getElementById('mobile-dock');
+  const dpadEl = document.getElementById('mobile-dpad');
+  if (!dosEl || !dockEl || !dpadEl) return;
+  setupMobileControls({
+    dosEl,
+    dockEl,
+    dpadEl,
+    dockToggleBtn: document.getElementById('docktoggle') as HTMLButtonElement | null,
+    fullscreenBtn: document.getElementById('fullscreenbtn') as HTMLButtonElement | null,
+    hudRestoreBtn: document.getElementById('hudrestore') as HTMLButtonElement | null,
+    getCI,
+  });
 }
 
 async function main() {
@@ -183,9 +226,10 @@ async function main() {
       fakeMain[0xa997 + 2 * i + 1] = code >> 8;
     }
     const fakeFiles: GameFiles = new Map([['MAIN.EXE', fakeMain]]);
-    setupCodeHelper(fakeFiles);
+    setupCodeHelper(fakeFiles, () => null);
     startBridge(document.getElementById('customai')!, fakeFiles, () => null);
     document.getElementById('dos')!.hidden = false;
+    initMobile(() => null);
     return;
   }
   const files = await getGameFiles(picker);
@@ -197,11 +241,11 @@ async function main() {
   document.head.insertBefore(css, document.head.firstChild);
   await loadScript(`${base}js-dos/js-dos.js`);
 
-  setupCodeHelper(files);
+  let ci: CommandInterface | null = null;
+  setupCodeHelper(files, () => ci);
   const patched = canPatchAutoBattle(files.get('MAIN.EXE')!);
   const el = document.getElementById('dos')!;
   el.hidden = false;
-  let ci: CommandInterface | null = null;
   window.Dos(el, {
     dosboxConf: DOSBOX_CONF,
     // js-dos transfers these buffers to its worker, which detaches them. Pass copies: if `files` held
@@ -226,6 +270,7 @@ async function main() {
     },
   });
   if (patched) startBridge(document.getElementById('customai')!, files, () => ci);
+  initMobile(() => ci);
   // The game writes MSAVE*/ESAVE* files when saving; copy them back to IndexedDB. Reading the save files
   // takes a few milliseconds, so poll often: with the old 5 s poll a save made in the last seconds before
   // reloading or closing the page was lost, and loading it later gave back an older game.

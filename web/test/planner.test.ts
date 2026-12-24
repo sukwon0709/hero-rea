@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { buildTacticalMap, EVOLVED_STRATEGY, FARMING_STRATEGY, MODE_ATTACK, MODE_MOVE, MODE_MOVE_ONLY, parseState, STATE_SIZE } from '../src/commander';
+import { buildTacticalMap, EVOLVED_STRATEGY, FARMING_STRATEGY, MODE_ATTACK, MODE_HOLD, MODE_MOVE, MODE_MOVE_ONLY, MODE_WAIT, parseState, STATE_SIZE } from '../src/commander';
 import { DEFAULT_BENCHMARKS, simulateBattle, TACTICAL_BENCHMARKS } from '../src/evolver';
 import { DEFAULT_VERIFY_SEEDS, evaluatePlanCandidates, planTurn } from '../src/planner';
 import { CLASS_COUNT } from '../src/engine/battle/types';
+import type { StageIntel } from '../src/stageintel';
 
 function makeFullDump() {
   const file = new Uint8Array(STATE_SIZE);
@@ -2002,7 +2003,140 @@ describe('multi-turn lookahead planner', () => {
     const bookAct = res.itemActions.find((ia) => ia.slot === 1 && ia.itemId === 0x28 && ia.target === 15);
     expect(bookAct).toBeDefined();
   });
+
+  it('triggers emergency escape toward south exit when squad collapses on rout-only dual-victory stage', () => {
+    // Generalized collapsed-squad scenario (2 battered allies vs 6 enemies on a rout-only dual-victory map):
+    // 유비 at (10,12) with south exit at (8,20)~(12,21), remaining 6 turns -> must sprint south toward exit,
+    // NOT freeze in MODE_HOLD or flee north to (10,0)!
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 1;
+    const ds = file.subarray(1);
+    ds[0xe194] = 24;
+    ds[0xe195] = 24;
+    ds[0xe196] = 1;
+    ds[0xe198] = 24; // turn 24 (25/30)
+    ds[0xe199] = 30;
+    ds[0xe19a] = 0; // sunny
+    ds[0x3ad5] = 0b11;
+    ds.fill(0xff, 0x4510, 0x4510 + 36 * CLASS_COUNT);
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 75;
+      ds[o + 0x19] = 75;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+    };
+
+    // 2 allies vs 6 enemies (combat rout clearly unfeasible in 6 turns; south exit at y=20..21 is open!)
+    putU(0, 0, 10, 12, 1, 22, 1400, 7); // 유비 (light cavalry, mv=6)
+    putU(1, 1, 10, 10, 1, 22, 1400, 7); // ally screen north of 유비
+    putU(15, 20, 10, 7, 1, 24, 1800, 1);
+    putU(16, 21, 9, 8, 0, 22, 1600, 1);
+    putU(17, 22, 11, 8, 0, 22, 1600, 1);
+    putU(18, 23, 8, 7, 3, 22, 1500, 1);
+    putU(19, 24, 12, 7, 3, 22, 1500, 1);
+    putU(20, 25, 10, 6, 1, 24, 1800, 1);
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(24 * 24).fill(0);
+    const intel: StageIntel = {
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      hasCombatVictory: true,
+      routVictoryOnly: true,
+      combatVictoryBonusExp: 50,
+      exits: [{ officer: 0, x1: 8, y1: 20, x2: 12, y2: 21, teamBonusExp: 50 }],
+      duels: [],
+      preferredVictory: 'combat-team-exp',
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 700, maxDepth: 3, stageIntel: intel });
+    const liuOrder = res.orders.find((o) => o.slot === 0)!;
+    expect(liuOrder).toBeDefined();
+    // 유비 must decisively move south toward the exit (ty > 12), NOT stay frozen or flee north!
+    expect(liuOrder.mode).not.toBe(MODE_HOLD);
+    expect(liuOrder.mode).not.toBe(MODE_WAIT);
+    expect(liuOrder.ty).toBeGreaterThan(12);
+  });
+
+  it('does not treat slot 15 as a battle-ending boss on routVictoryOnly stages', () => {
+    // Slot 15 is far north, while slot 16 is adjacent to our fighters:
+    // on a routVictoryOnly stage, killing slot 15 does NOT end the battle, so our squad must not fake-charge slot 15
+    // with "보스" / "마무리 총돌격" ignoring slot 16.
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 1;
+    const ds = file.subarray(1);
+    ds[0xe194] = 20;
+    ds[0xe195] = 20;
+    ds[0xe196] = 1;
+    ds[0xe198] = 25; // inFinish window (26/30)
+    ds[0xe199] = 30;
+    ds[0xe19a] = 0; // sunny
+    ds[0x3ad5] = 0b11;
+    ds.fill(0xff, 0x4510, 0x4510 + 36 * CLASS_COUNT);
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+    };
+
+    putU(0, 0, 10, 12, 1, 20, 1600, 7);
+    putU(1, 1, 10, 11, 1, 20, 1600, 7);
+    putU(2, 2, 11, 11, 1, 20, 1600, 7);
+    putU(15, 20, 10, 2, 1, 20, 1800, 2); // distant slot-15 enemy (NOT battle-ending boss!)
+    putU(16, 21, 10, 10, 0, 20, 300, 2); // adjacent low-HP enemy right in front of allies
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(20 * 20).fill(0);
+    const intel: StageIntel = {
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      hasCombatVictory: true,
+      routVictoryOnly: true,
+      combatVictoryBonusExp: 50,
+      exits: [],
+      duels: [],
+      preferredVictory: 'combat-team-exp',
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 600, maxDepth: 2, stageIntel: intel });
+    // No unit should emit fake boss-charge text like "보스 돌파 행군" or "마무리 총돌격"
+    for (const o of res.orders) {
+      expect(o.text).not.toContain('보스 돌파');
+      expect(o.text).not.toContain('마무리 총돌격');
+      expect(o.text).not.toContain('유비 엄호·보스 집중');
+    }
+  });
 });
+
 
 
 

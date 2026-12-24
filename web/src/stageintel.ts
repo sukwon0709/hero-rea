@@ -98,6 +98,8 @@ export interface StageIntel {
   combatVictoryBonusExp: number;
   /** True if defeating the enemy commander / eliminating all enemies wins the stage. */
   hasCombatVictory: boolean;
+  /** True when combat victory requires eliminating ALL enemies (trigger 7) rather than defeating a single commander. */
+  routVictoryOnly?: boolean;
   /** Active position/area victory exits (unitAt / unitInArea -> BATTLE_END without GAME_OVER). */
   exits: ExitObjective[];
   /** Preferred victory strategy: 'combat-team-exp' (avoid premature exit) or 'exit' (escape-only stage). */
@@ -343,10 +345,28 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
 
   const ourOfficers = new Set(s.ours.map((u) => u.officer));
   const enemyOfficers = new Set(s.enemies.map((u) => u.officer));
-  const commanderOfficer = victoryOfficer ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER)?.officer ?? null;
+  let inferredVictoryOfficer: number | null = victoryOfficer;
+  let hasRoutVictoryTrigger = false;
+  const recs = stage && ctx ? activeGroupRecords(stage, ctx) : [];
+  if (stage && ctx) {
+    for (const r of recs) {
+      if (r.trigger !== 7 && r.trigger !== 12) continue;
+      const cmds = walkReachableCommands(stage, r.code, flags);
+      const endIdx = cmds.findIndex((c) => c.name === 'BATTLE_END');
+      const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
+      const isVictory = endIdx >= 0 && cmds[endIdx + 1]?.name !== 'GAME_OVER' && !hasGameOver;
+      if (!isVictory) continue;
+      if (r.trigger === 7) hasRoutVictoryTrigger = true;
+      else if (r.trigger === 12 && inferredVictoryOfficer === null && enemyOfficers.has(r.p1)) {
+        inferredVictoryOfficer = r.p1;
+      }
+    }
+  }
+  const routVictoryOnly = inferredVictoryOfficer === null && hasRoutVictoryTrigger;
+  const commanderOfficer =
+    inferredVictoryOfficer ?? (routVictoryOnly ? null : s.enemies.find((e) => e.slot === ENEMY_COMMANDER)?.officer ?? null);
 
   if (stage && ctx) {
-    const recs = activeGroupRecords(stage, ctx);
     const seenDuels = new Set<string>();
     const seenAdj = new Set<string>();
     const seenTreasures = new Set<string>();
@@ -493,7 +513,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
         0,
       );
 
-      if (r.trigger === 7 || (r.trigger === 12 && victoryOfficer !== null && r.p1 === victoryOfficer)) {
+      if (r.trigger === 7 || (r.trigger === 12 && inferredVictoryOfficer !== null && r.p1 === inferredVictoryOfficer)) {
         hasTargetDefeatedVictory = true;
         if (bonusExp > combatVictoryBonusExp) combatVictoryBonusExp = bonusExp;
       } else if (r.trigger === 6 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
@@ -517,15 +537,16 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     }
   }
 
-  const hasCombatVictory = hasTargetDefeatedVictory || victoryOfficer !== null || exits.length === 0;
+  const hasCombatVictory = hasTargetDefeatedVictory || inferredVictoryOfficer !== null || exits.length === 0;
   const preferredVictory: 'combat-team-exp' | 'exit' = hasCombatVictory ? 'combat-team-exp' : 'exit';
 
   return {
     duels,
-    victoryOfficer,
+    victoryOfficer: inferredVictoryOfficer,
     defeatOfficer,
     combatVictoryBonusExp,
     hasCombatVictory,
+    ...(routVictoryOnly ? { routVictoryOnly: true } : {}),
     exits,
     preferredVictory,
     treasures,
@@ -592,7 +613,7 @@ export function isBattleEndingEvent(
   victorySlot: number = ENEMY_COMMANDER,
 ): boolean {
   if (ev.endsBattle) return true;
-  const cmd = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
+  const cmd = victorySlot < 45 ? (s.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
   if (cmd && cmd.officer === ev.enemyOfficer) return true;
   if (ev.unlocksMap) return false;
   if (ev.routsOfficers && ev.routsOfficers.length > 0) {

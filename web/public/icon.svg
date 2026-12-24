@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+  <rect width="192" height="192" rx="36" fill="#16140f"/>
+  <rect x="14" y="14" width="164" height="164" rx="26" fill="#8a2c1d" stroke="#e0c078" stroke-width="6"/>
+  <text x="96" y="126" text-anchor="middle" font-family="serif" font-weight="700" font-size="96" fill="#fff5df">英</text>
+</svg>
