@@ -175,12 +175,19 @@ export function unitTacticChoices(
     }
   }
 
-  // 2) Confusion on closest/most dangerous unconfused enemy (skip confusing an enemy we can already 1-hit melee-kill!)
+  // 2) Confusion on closest/most dangerous enemy (skip confusing an enemy we can already 1-hit melee-kill;
+  //    during late-battle safe farming, also allow #15..#17 on already-confused enemies for guaranteed +8 EXP/turn!)
   const confs = avail.filter((t) => t >= 15 && t <= 17).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+  const allowConfusedFarm = Boolean(!suppressExpFarm && strategy.farming && !inActiveFight && needsExp(u));
   for (const t of confs) {
     const targets = inShape(TACTIC_POWER[t] | 0x80, false)
-      .filter((e) => (e.flags & UnitFlag.Confused) === 0 && (!meleeKillHere || e.slot !== meleeKillHere.slot))
-      .sort((a, b) => (b.cls === CLASS_SORCERER ? 1 : 0) - (a.cls === CLASS_SORCERER ? 1 : 0) || (leader ? dist(a, leader) - dist(b, leader) : 0));
+      .filter((e) => (allowConfusedFarm || (e.flags & UnitFlag.Confused) === 0) && (!meleeKillHere || e.slot !== meleeKillHere.slot))
+      .sort(
+        (a, b) =>
+          ((a.flags & UnitFlag.Confused) !== 0 ? 1 : 0) - ((b.flags & UnitFlag.Confused) !== 0 ? 1 : 0) ||
+          (b.cls === CLASS_SORCERER ? 1 : 0) - (a.cls === CLASS_SORCERER ? 1 : 0) ||
+          (leader ? dist(a, leader) - dist(b, leader) : 0),
+      );
     if (targets.length) {
       push({ slot: u.slot, tactic: t, target: targets[0].slot, exp: 8, text: `${u.name}: [선견 혼란] #${t} → ${targets[0].name} (+8 EXP)` });
       break;
@@ -188,16 +195,15 @@ export function unitTacticChoices(
   }
 
   // 2b) Morale-drop tactics (#18 견제 / #19 도발 / #20 위압) — used by cavalry, infantry, bandits & casters:
-  //     Always grants +8 EXP, drops enemy morale (can rout low-morale foes cleanly in active combat),
-  //     and during late-battle safe farming guards e.morale > 45 so we never accidentally rout the last spared enemy!
-  //     When suppressExpFarm (inFinish) is active, combat units ONLY cast morale-drop when it instantly routs a target!
+  //     Always grants +8 EXP; in active combat can rout low-morale foes, and in late-battle safe farming
+  //     only guards confused enemies with morale <= 25 (non-confused enemies never rout from morale 0, and Classic DOS clamps >= 1).
   const moraleDrops = avail.filter((t) => t >= 18 && t <= 20).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
   if (moraleDrops.length && !meleeKillHere) {
     const myReach = classReach(u.cls);
     for (const t of moraleDrops) {
       const routThresh = t === 18 ? 20 : t === 19 ? 40 : 75;
       const targets = inShape(TACTIC_POWER[t] | 0x80, false)
-        .filter((e) => (inActiveFight ? e.morale > 0 : e.morale > 45))
+        .filter((e) => (inActiveFight ? e.morale > 0 : (e.flags & UnitFlag.Confused) === 0 || e.morale > 25))
         .sort((a, b) => {
           if (inActiveFight) {
             const aRout = a.morale <= routThresh ? 1 : 0;
@@ -587,6 +593,54 @@ export function unitOrderChoices(
   const cells = reachableCells(u, s, terrain, occupied, emptyClaimed);
 
   const combatCrisis = isCombatCrisis(s.ours.length, s.enemies.length);
+
+  // 0a) Active MAP_CHIP switch objective (lowering a drawbridge or opening a gate — always high priority!)
+  if (stageIntel?.mapSwitches?.length && cells.length) {
+    for (const sw of stageIntel.mapSwitches) {
+      if (sw.officer !== 0x400 && sw.officer !== u.officer) continue;
+      const sx = Math.floor((sw.x1 + sw.x2) / 2);
+      const sy = Math.floor((sw.y1 + sw.y2) / 2);
+      const bestSw = cells
+        .slice()
+        .sort(
+          (a, b) =>
+            (b.x >= sw.x1 && b.x <= sw.x2 && b.y >= sw.y1 && b.y <= sw.y2 ? 1 : 0) -
+              (a.x >= sw.x1 && a.x <= sw.x2 && a.y >= sw.y1 && a.y <= sw.y2 ? 1 : 0) ||
+            dist(a, { x: sx, y: sy }) - dist(b, { x: sx, y: sy }) ||
+            tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y),
+        )[0];
+      if (bestSw) {
+        add({
+          slot: u.slot,
+          mode: MODE_MOVE_ONLY,
+          target: NONE,
+          tx: bestSw.x,
+          ty: bestSw.y,
+          text: `${u.name}: 적교·성문 개방 이동 (${bestSw.x},${bestSw.y})`,
+        });
+      }
+    }
+  }
+
+  // 0b) During FINISH, non-attacking supports (군악대/수송대) adjacent to the boss must step aside to open melee slots!
+  if (inFinish && (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) && cells.length) {
+    const cmd = victorySlot !== NONE ? s.enemies.find((e) => e.slot === victorySlot) : undefined;
+    if (cmd && dist(u, cmd) === 1) {
+      const aside = cells
+        .filter((c) => dist(c, cmd) === 2)
+        .sort((a, b) => tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y) || tmap.defAt(b.idx) - tmap.defAt(a.idx))[0];
+      if (aside) {
+        add({
+          slot: u.slot,
+          mode: MODE_MOVE_ONLY,
+          target: NONE,
+          tx: aside.x,
+          ty: aside.y,
+          text: `${u.name}: 보스 근접칸 비우기 (${aside.x},${aside.y})`,
+        });
+      }
+    }
+  }
 
   // 0) Exit objective choices (always on escape-only stages, AND as emergency fallback in inFinish or squad crisis on dual-victory stages!)
   if ((stageIntel?.preferredVictory === 'exit' || inFinish || combatCrisis) && stageIntel && stageIntel.exits.length > 0) {

@@ -411,9 +411,9 @@ export function useTacticBookItem(
   const u = s.units[userSlot];
   if (!u || u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) return res;
   const o = officerOf(s, userSlot);
-  if (itemIdx < 0 || itemIdx >= o.items.length) return res;
+  if (!Number.isInteger(itemIdx) || itemIdx < 0 || itemIdx >= o.items.length) return res;
   const id = o.items[itemIdx];
-  if (id < 0x22 || id > 0x2a) return res;
+  if (typeof id !== 'number' || id < 0x22 || id > 0x2a) return res;
   const element = 2 - Math.trunc((id - 0x22) / 3);
   const power = (id - 0x22) % 3;
   if (element === 0 && WEATHER_TYPE[s.weather] === RAIN) return res;

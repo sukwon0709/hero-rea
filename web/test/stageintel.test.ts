@@ -8,6 +8,7 @@ import {
   isEventDeferred,
   isInAmbushZone,
   isInExitZone,
+  isInMapSwitchZone,
   isInTreasureZone,
 } from '../src/stageintel';
 
@@ -800,7 +801,104 @@ describe('stageintel live script analyzer', () => {
     expect(intel.duels).toHaveLength(1);
     expect(intel.duels[0].endsBattle).toBe(true);
   });
+
+  it('detects scripted turn GAME_OVER deadlines (trigger 9 -> GAME_OVER) and describes them', () => {
+    const stage: Stage = {
+      chapter: 3,
+      index: 4,
+      data: new Uint8Array(400),
+      blocks: [
+        {
+          index: 0,
+          offset: 0,
+          records: [
+            { index: 0, trigger: 9, group: 0, resident: false, p1: 12, p2: 0, p3: 0, code: 100 },
+            { index: 1, trigger: 9, group: 0, resident: false, p1: 18, p2: 0, p3: 0, code: 120 },
+          ],
+          groupStarts: [0],
+        },
+      ],
+      commands: new Map<number, Command>([
+        [100, { op: 0x28, name: 'BATTLE_END', size: 1 } as unknown as Command],
+        [101, { op: 0x05, name: 'GAME_OVER', size: 1 } as unknown as Command],
+        [102, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+        [120, { op: 0x05, name: 'GAME_OVER', size: 1 } as unknown as Command],
+        [121, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+      ]),
+    };
+
+    const s = parseState(makeDumpWithContext({ chapter: 3, stage: 4 }))!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.scriptDeadline).toBe(12);
+    expect(describeStageIntel(intel, s).some((line) => line.includes('12턴'))).toBe(true);
+  });
+
+  it('detects trigger 6/11 MAP_CHIP switches and matches coordinates via isInMapSwitchZone', () => {
+    const stage: Stage = {
+      chapter: 2,
+      index: 2,
+      data: new Uint8Array(400),
+      blocks: [
+        {
+          index: 0,
+          offset: 0,
+          records: [
+            { index: 0, trigger: 6, group: 0, resident: false, p1: 0, p2: 6 | (4 << 8), p3: 0, code: 100 },
+            { index: 1, trigger: 11, group: 0, resident: false, p1: 0x400, p2: 8 | (2 << 8), p3: 9 | (3 << 8), code: 120 },
+          ],
+          groupStarts: [0],
+        },
+      ],
+      commands: new Map<number, Command>([
+        [100, { op: 0x22, name: 'MAP_CHIP', size: 4, x: 6, y: 5, tile: 1 } as unknown as Command],
+        [104, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+        [120, { op: 0x22, name: 'MAP_CHIP', size: 4, x: 8, y: 4, tile: 1 } as unknown as Command],
+        [124, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+      ]),
+    };
+
+    const s = parseState(makeDumpWithContext({ chapter: 2, stage: 2 }))!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.mapSwitches).toHaveLength(2);
+    expect(isInMapSwitchZone(intel, 0, 6, 4)).toBe(true);
+    expect(isInMapSwitchZone(intel, 1, 6, 4)).toBe(false);
+    expect(isInMapSwitchZone(intel, 1, 9, 3)).toBe(true);
+    expect(describeStageIntel(intel, s).some((line) => line.includes('개방 지점 감지'))).toBe(true);
+  });
+
+  it('detects LEAVE_GROUP chained exit victories and their DATA kind=4 team bonus EXP', () => {
+    const stage: Stage = {
+      chapter: 1,
+      index: 7,
+      data: new Uint8Array(500),
+      blocks: [
+        {
+          index: 0,
+          offset: 0,
+          records: [
+            { index: 0, trigger: 11, group: 0, resident: false, p1: 0, p2: 10 | (1 << 8), p3: 12 | (2 << 8), code: 100 },
+            { index: 1, trigger: 0, group: 1, resident: false, p1: 0, p2: 0, p3: 0, code: 200 },
+          ],
+          groupStarts: [0, 1],
+        },
+      ],
+      commands: new Map<number, Command>([
+        [100, { op: 0x0e, name: 'LEAVE_GROUP', size: 1 } as unknown as Command],
+        [101, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+        [200, { op: 0x2a, name: 'DATA', size: 5, kind: 4, arg: 50, value: 50 } as unknown as Command],
+        [205, { op: 0x28, name: 'BATTLE_END', size: 1 } as unknown as Command],
+        [206, { op: 0x00, name: 'END', size: 1 } as unknown as Command],
+      ]),
+    };
+
+    const s = parseState(makeDumpWithContext({ chapter: 1, stage: 7, group: 0 }))!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.exits).toHaveLength(1);
+    expect(intel.exits[0]).toMatchObject({ officer: 0, x1: 10, y1: 1, x2: 12, y2: 2, teamBonusExp: 50 });
+    expect(isInExitZone(intel, 0, 11, 2)).toBe(true);
+  });
 });
+
 
 
 

@@ -2,6 +2,7 @@
 
 import {
   classReach,
+  decideActions,
   hasMpOverflowRisk,
   isSleepingEnemy,
   minEnemyDist,
@@ -20,7 +21,9 @@ import {
   type TacticAction,
   type TacticalMap,
 } from '../commander';
-import { castableTactics, maxHp, maxMp, type ItemLookup } from '../engine/battle/rules';
+import { healUseful } from '../engine/battle/combat';
+import { rangeCells, type Field } from '../engine/battle/hex';
+import { castableTactics, healKind, maxHp, maxMp, type ItemLookup } from '../engine/battle/rules';
 import {
   CLASS_BAND,
   CLASS_MOVE,
@@ -31,6 +34,8 @@ import {
   NONE,
   PLAYER_SLOTS,
   Status,
+  TACTIC_MP,
+  TACTIC_POWER,
   terrainDefence,
   UNIT_SLOTS,
   UnitFlag,
@@ -311,9 +316,13 @@ export function needsExp(u: Pick<BattleUnit, 'level' | 'intel'>): boolean {
   return u.level < 99 && !hasMpOverflowRisk(u);
 }
 
-/** True when our squad has collapsed into an outnumbered crisis where emergency escape takes priority. */
+/** True when our squad has collapsed or faces overwhelming odds where emergency escape takes priority. */
 export function isCombatCrisis(allyCount: number, enemyCount: number): boolean {
-  return (allyCount <= 3 && enemyCount >= allyCount + 2) || (allyCount <= 2 && enemyCount >= 2);
+  return (
+    (allyCount <= 3 && enemyCount >= allyCount + 2) ||
+    (allyCount <= 2 && enemyCount >= 2) ||
+    (enemyCount >= 6 && enemyCount >= allyCount * 2)
+  );
 }
 
 /** Shortest Manhattan distance from any healthy battle-ending duel/adjacency actor to its target (-1 if none). */
@@ -536,7 +545,7 @@ export function computeFarmResources(
   const hasBand = bandCount > 0;
   const anyNeedyAlly = s.ours.some((a) => a.troops < a.maxTroops || a.morale < 100 || (a.flags & UnitFlag.Confused) !== 0);
   const anyEnemyHighMorale = s.enemies.some((e) => {
-    if (e.morale > 45) return true;
+    if ((e.flags & UnitFlag.Confused) === 0 || e.morale > 25) return true;
     if (terrain) {
       const t = terrain[e.y * s.width + e.x];
       if (t === 8 || t === 13) return true; // village/fortress regenerates enemy morale
@@ -587,7 +596,7 @@ export function computeFarmResources(
       terrain &&
       loneFoe.mode === MODE_HOLD &&
       RECOVERY.has(terrain[loneFoe.y * s.width + loneFoe.x]) &&
-      ratio(loneFoe) >= 0.55 &&
+      ratio(loneFoe) >= 0.35 &&
       s.ours.length >= 2 &&
       s.ours.some((u) => needsExp(u) && ratio(u) >= 0.72 && classReach(u.cls) > 0 && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY),
   );
@@ -797,7 +806,11 @@ export function buildSnapshot(
         priorityOfficers: prioritySet,
       },
     );
-    initUrgencyWeight.set(slot, urg.weight);
+    const earlySnowballMul =
+      (slot === s.leader && o.level < 40) || ((o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY) && o.level < 24)
+        ? 1.2
+        : 1.0;
+    initUrgencyWeight.set(slot, urg.weight * earlySnowballMul);
   }
   const farmRes = computeFarmResources(s, mapTerrain);
   const bossDuelDist = computeBossDuelDist(s, intel, victorySlot);
@@ -805,6 +818,13 @@ export function buildSnapshot(
   for (let i = 0; i < UNIT_SLOTS; i++) {
     if (units[i].status === Status.Field) activeSlots.push(i);
   }
+
+  const effectiveTurnLimit =
+    intel?.scriptDeadline && intel.scriptDeadline > 1
+      ? s.turnLimit > 0
+        ? Math.min(s.turnLimit, intel.scriptDeadline - 1)
+        : intel.scriptDeadline - 1
+      : s.turnLimit;
 
   return {
     width: w,
@@ -814,7 +834,7 @@ export function buildSnapshot(
     weather: s.weather ?? 0,
     closeup: s.closeup ?? false,
     turn: s.turn,
-    turnLimit: s.turnLimit,
+    turnLimit: effectiveTurnLimit,
     leader: s.leader,
     victorySlot,
     vipSlot,
@@ -933,6 +953,150 @@ export function snapshotToBattleState(
 }
 
 /**
+ * Planner-only full-squad tactic augmentation (leaves commander.ts `decideActions` untouched for evolver parity):
+ * starts with `decideActions` (emergency heals/cures + late-battle farming) and layers on safe +8/+12 EXP standing
+ * tactics for every unacted `needsExp` unit that is NOT `MODE_MOVE_ONLY` during `strategy.farming && !inFinish`.
+ * Non-combat supports (군악대/수송대) cast every turn they hold; casters/backliners/holding units cast when they
+ * aren't skipping an adjacent attack. Classic DOS `aiblob.asm` executes these cleanly in DGROUP.
+ */
+export function augmentPlannerActions(
+  s: BattleState,
+  strategy: Strategy,
+  orders: Order[],
+  vipSlot: number = NONE,
+  inFinish = false,
+): TacticAction[] {
+  const actions = decideActions(s, strategy, orders, vipSlot).filter((a) => {
+    const u = s.bySlot.get(a.slot);
+    if (!u) return true;
+    const isHealerOrSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || canCastHpHeal(u, s.learnTable);
+    if (!isHealerOrSupport) return true;
+    const tgt = s.bySlot.get(a.target);
+    if (tgt && (tgt.slot !== u.slot || minEnemyDist(s, u) <= 3) && (ratio(tgt) < 0.72 || (tgt.flags & UnitFlag.Confused) !== 0)) return true;
+    const hurtPrio = findPriorityWoundedAlly(s, vipSlot, u.slot);
+    return !(hurtPrio && dist(u, hurtPrio) > 4);
+  });
+  if (!strategy.farming || inFinish || !s.enemies.length || actions.length >= 15) return actions;
+
+  const orderBySlot = new Map(orders.map((o) => [o.slot, o]));
+  const used = new Set(actions.map((a) => a.slot));
+  const gridField = { width: s.width, height: s.height } as Field;
+  const allies = [...s.bySlot.values()].filter((u) => u.slot < PLAYER_SLOTS);
+  const lateSpared = s.enemies.length <= 2;
+
+  const unitsInShape = (u: BattleUnit, shape: number, wantAllies: boolean): BattleUnit[] => {
+    const cells = new Set(rangeCells(gridField, u.x, u.y, shape, wantAllies).map(([x, y]) => y * s.width + x));
+    const pool = wantAllies ? allies : s.enemies;
+    return pool.filter((t) => cells.has(t.y * s.width + t.x));
+  };
+
+  const canHeal = (t: BattleUnit, tactic: number) =>
+    healUseful(
+      healKind(tactic),
+      { cls: t.cls, level: t.level, hp: t.troops } as Parameters<typeof healUseful>[1],
+      t.morale,
+      (t.flags & UnitFlag.Confused) !== 0,
+    );
+
+  const anyAllyHurt = allies.some((a) => ratio(a) < 0.72);
+
+  for (const u of s.ours) {
+    if (actions.length >= 15) break;
+    if (used.has(u.slot) || !needsExp(u) || u.mp < 4) continue;
+    if (u.flags & (UnitFlag.Confused | UnitFlag.Acted)) continue;
+    const ord = orderBySlot.get(u.slot);
+    if (ord && ord.mode === MODE_MOVE_ONLY) continue;
+
+    const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
+    const isHealerOrSupport = isSupport || canCastHpHeal(u, s.learnTable);
+    const isCaster = u.cls === CLASS_SORCERER;
+    const holding = !ord || ord.mode === MODE_HOLD;
+    const reach = classReach(u.cls);
+    const foeInAtkReach = reach > 0 && s.enemies.some((e) => dist(u, e) <= reach);
+
+    // Never reward a stranded support/healer (far from squad or wounded 유비/VIP) for idling in place to cast filler heals!
+    if (isHealerOrSupport) {
+      const hurtLeaderOrVip = findPriorityWoundedAlly(s, vipSlot, u.slot);
+      if (hurtLeaderOrVip && dist(u, hurtLeaderOrVip) > 4) continue;
+      if (isSupport && !lateSpared) {
+        const rear = squadRearCentroid(s, u.slot);
+        if (rear && dist(u, rear) > 5) continue;
+      }
+    }
+
+    // During active combat (>2 foes), never interrupt an advancing/attacking fighter unless it is holding!
+    if (!isSupport && !lateSpared && !holding) {
+      if (foeInAtkReach) continue;
+      if (!isCaster && u.slot !== s.leader) continue;
+    }
+
+    const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
+    if (!avail.length) continue;
+
+    const singleHeals = avail.filter((t) => t >= 21 && t <= 29).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+    const hpHealsOnly = singleHeals.filter((t) => t >= 24);
+    const areaHeals = avail.filter((t) => t >= 30 && t <= 35).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
+    const debuffs = avail
+      .filter((t) => t >= 15 && t <= 20)
+      .sort((a, b) => (a <= 17 ? 0 : 1) - (b <= 17 ? 0 : 1) || TACTIC_MP[a] - TACTIC_MP[b]);
+
+    let pick: TacticAction | null = null;
+    const expSup = isSupport ? 12 : 8;
+
+    // 1) Support single heals (+12 EXP for 군악대/수송대, +8 EXP for 유비/others)
+    if (isSupport || anyAllyHurt || holding || u.slot === s.leader) {
+      if (anyAllyHurt) {
+        for (const t of hpHealsOnly) {
+          const needy = unitsInShape(u, TACTIC_POWER[t] | 0x80, true)
+            .filter((a) => ratio(a) < 0.82 && canHeal(a, t))
+            .sort((a, b) => (a.slot === s.leader || a.slot === vipSlot ? -1 : 0) - (b.slot === s.leader || b.slot === vipSlot ? -1 : 0) || ratio(a) - ratio(b))[0];
+          if (needy) {
+            pick = { slot: u.slot, tactic: t, target: needy.slot, exp: expSup, text: `${u.name}: [육성 치유] #${t} → ${needy.name} (+${expSup} EXP)` };
+            break;
+          }
+        }
+      }
+      if (!pick) {
+        for (const t of singleHeals) {
+          const needy = unitsInShape(u, TACTIC_POWER[t] | 0x80, true).find((a) => canHeal(a, t));
+          if (needy) {
+            pick = { slot: u.slot, tactic: t, target: needy.slot, exp: expSup, text: `${u.name}: [육성 보조] #${t} → ${needy.name} (+${expSup} EXP)` };
+            break;
+          }
+        }
+      }
+    }
+
+    // 2) Guaranteed +8 EXP area heals (#30..#35 — always succeed even at 100% HP/morale!)
+    if (!pick && areaHeals.length) {
+      const t = areaHeals[0];
+      pick = { slot: u.slot, tactic: t, target: u.slot, exp: 8, text: `${u.name}: [육성 광역] #${t} (+8 EXP)` };
+    }
+
+    // 3) Guaranteed +8 EXP debuffs (#15..#17 confusion first, then #18..#20 morale drop with morale-rout guard)
+    if (!pick && debuffs.length) {
+      for (const t of debuffs) {
+        const foes = unitsInShape(u, TACTIC_POWER[t] | 0x80, false);
+        const foe =
+          t <= 17
+            ? foes.find((e) => (e.flags & UnitFlag.Confused) === 0) ?? (lateSpared ? foes[0] : undefined)
+            : foes.find((e) => !lateSpared || (e.flags & UnitFlag.Confused) === 0 || e.morale > 25);
+        if (foe) {
+          pick = { slot: u.slot, tactic: t, target: foe.slot, exp: 8, text: `${u.name}: [육성 방해] #${t} → ${foe.name} (+8 EXP)` };
+          break;
+        }
+      }
+    }
+
+    if (pick) {
+      actions.push(pick);
+      used.add(u.slot);
+    }
+  }
+  return actions;
+}
+
+/**
  * Computes how many turns before turnLimit the squad must switch from EXP farming to decisive victory
  * (boss kill or emergency escape), accounting for terrain-slowed average squad march distance on large maps.
  */
@@ -956,15 +1120,18 @@ export function computeDynamicFinishTurns(
     }
     // Safe Full-Turn Drain (2099+): when ONLY the lone boss remains, no ambushes exist, the squad still has
     // active farming resources (군악대 / MP / chipper), and 3+ healthy fighters are already staged beside the boss,
-    // tighten finishTurns to exact kill window + 1 buffer so the squad drains 3..5 extra full farming turns safely!
-    if (hasFarmRes && initMinCmdDist <= 3 && initAvgCmdDist <= 5 && fighterCount >= 3) {
-      const killTurns = (bossOnRecovery ? 2 : 1) + (bossHpRatio > 0.7 ? 2 : bossHpRatio > 0.35 ? 1 : 0);
-      return Math.max(3, Math.min(baseFinishTurns + 1, killTurns + 1));
+    // tighten finishTurns to exact kill window + safety buffer (extra buffer for fortress-regenerating bosses!).
+    if (hasFarmRes && initMinCmdDist <= 3 && initAvgCmdDist <= 5 && fighterCount >= (bossOnRecovery ? 4 : 3)) {
+      const killTurns = (bossOnRecovery ? 5 : 1) + (bossHpRatio > 0.7 ? 2 : bossHpRatio > 0.35 ? 1 : 0);
+      const buf = bossOnRecovery ? 3 : 1;
+      const floor = bossOnRecovery ? 8 : 3;
+      return Math.max(floor, Math.min(Math.max(floor, baseFinishTurns + (bossOnRecovery ? 6 : 2)), killTurns + buf));
     }
-    const fastSteps = Math.ceil(initMinCmdDist / 2.4) + (bossOnRecovery ? 3 : 2);
-    const avgFast = Math.ceil(initAvgCmdDist / 2.6) + (bossOnRecovery ? 2 : 1);
+    const regenExtra = bossOnRecovery ? (fighterCount < 4 ? 6 : 4) : 2;
+    const fastSteps = Math.ceil(initMinCmdDist / 2.4) + regenExtra;
+    const avgFast = Math.ceil(initAvgCmdDist / 2.6) + (bossOnRecovery ? 4 : 1);
     const cap = turnLimit > 0 ? Math.max(baseFinishTurns + 1, Math.floor(turnLimit * 0.5)) : baseFinishTurns + 1;
-    return Math.max(baseFinishTurns + 1, Math.min(12, cap, Math.max(fastSteps, avgFast)));
+    return Math.max(baseFinishTurns + 1, Math.min(13, cap, Math.max(fastSteps, avgFast)));
   }
   const avgSteps = Math.ceil(initAvgCmdDist / 2.2) + 4;
   const minSteps = Math.ceil(initMinCmdDist / 2.6) + 3;

@@ -71,6 +71,7 @@ import {
   type StageIntel,
 } from '../stageintel';
 import {
+  augmentPlannerActions,
   buildSnapshot,
   canCastHpHeal,
   computeDynamicFinishTurns,
@@ -357,6 +358,8 @@ function rolloutStepOrders(
           (t) => t >= 15 && t <= 20,
         ),
     );
+    const foeMeleeCounterRisk =
+      Boolean(foe && (foe.flags & UnitFlag.Confused) === 0 && classReach(foe.cls) === 1 && ratio(foe) < 0.55);
     const bandAnchors: { slot: number; x: number; y: number; stepped: boolean }[] = [];
     for (let bi = 0; bi < bands.length; bi++) {
       const b = bands[bi];
@@ -364,21 +367,23 @@ function rolloutStepOrders(
       let ay = b.y;
       let stepped = false;
       const tooCloseToOtherBand = bandAnchors.some((prev) => Math.abs(prev.x - b.x) + Math.abs(prev.y - b.y) <= 2);
-      const wantCloser = bi === 0 && Boolean(foe && isSleepingEnemy(foe) && anyDebuffFarmerRoll && dist(b, foe) > 4);
+      const wantCloser = bi === 0 && Boolean(foe && anyDebuffFarmerRoll && dist(b, foe) > 2);
       if (wantCloser || tooCloseToOtherBand) {
         const bCells = reachableCells(b, bs, terrain, occupiedRoll, claimedRoll);
         const safeB = bCells
-          .filter((c) => !foe || dist(c, foe) >= 3)
+          .filter((c) => !foe || dist(c, foe) >= 2)
           .reduce(
             (a, c) => {
               const sc = (x: { x: number; y: number; idx: number }) => {
-                const diagAlign =
-                  wantCloser && foe && dist(x, foe) === 3 && Math.abs(x.x - foe.x) <= 2 && Math.abs(x.y - foe.y) <= 2 ? 20 : 0;
+                // Diagonal dist-2 (|dx|=1,|dy|=1) is 100% immune to melee while its '+' cross recharges
+                // TWO cardinal 3x3 (#15/#18) tiles AND TWO outer tiles every single turn!
+                const diag2 =
+                  wantCloser && foe && Math.abs(x.x - foe.x) === 1 && Math.abs(x.y - foe.y) === 1 ? 38 : 0;
                 const sepBonus = bandAnchors.reduce((acc, prev) => {
                   const pd = Math.abs(prev.x - x.x) + Math.abs(prev.y - x.y);
                   return acc + (pd >= 3 && pd <= 5 ? 30 : pd <= 2 ? -55 : -Math.max(0, pd - 6) * 4);
                 }, 0);
-                return diagAlign + sepBonus - (wantCloser && foe ? Math.abs(dist(x, foe) - 3) * 14 : 0);
+                return diag2 + sepBonus - (wantCloser && foe ? Math.abs(dist(x, foe) - 2) * 14 : 0);
               };
               return sc(c) > sc(a) ? c : a;
             },
@@ -486,11 +491,15 @@ function rolloutStepOrders(
           }
         }
       }
-      if (foe && dist(u, foe) === 1) {
+      if (foe && dist(u, foe) === 1 && (foeMeleeCounterRisk || !isSleepingEnemy(foe))) {
         const uCells = reachableCells(u, bs, terrain, occupiedRoll, claimedRoll);
         const stepOut = uCells
           .filter((c) => dist(c, foe) >= 2)
-          .sort((a, b) => dist(b, foe) - dist(a, foe))[0];
+          .sort((a, b) => {
+            const aDiag = Math.abs(a.x - foe.x) === 1 && Math.abs(a.y - foe.y) === 1 ? 0 : 1;
+            const bDiag = Math.abs(b.x - foe.x) === 1 && Math.abs(b.y - foe.y) === 1 ? 0 : 1;
+            return aDiag - bDiag || dist(a, foe) - dist(b, foe);
+          })[0];
         if (stepOut) {
           claimedRoll.add(stepOut.idx);
           bySlot.set(u.slot, {
@@ -888,7 +897,7 @@ function runSingleRollout(
   const snapRemaining = snap.turnLimit > 0 ? snap.turnLimit - (snap.turn + 1) : Infinity;
   const snapHasFarmRes =
     (snap.initHasBand && snap.initFarmableBandPotential > 0) ||
-    (snap.initPlayerCount >= 2 && snap.initFarmableMp >= 12) ||
+    (snap.initPlayerCount >= 2 && snap.initFarmableMp >= 4) ||
     snap.initChipFarmReady;
   const snapDynamicFinish = computeDynamicFinishTurns(
     snap.initCmdDist,
@@ -911,22 +920,37 @@ function runSingleRollout(
   const activeDuels = intel?.duels ?? [];
   const activeAdjEvents = intel?.adjEvents ?? [];
   const activeTreasures = intel?.treasures ?? [];
+  const activeSwitches = intel?.mapSwitches ?? [];
   const hasFutureTurnAmbushSnap = snap.hasFutureTurnAmbush;
+  const initLeaderHpRatio = hasLeader
+    ? officers[units[snap.leader].officer].hp / Math.max(1, snap.initLeaderHp)
+    : 1;
+  const initVipHpRatio = hasVip
+    ? officers[units[snap.vipSlot].officer].hp / Math.max(1, maxHp(officers[units[snap.vipSlot].officer]))
+    : 1;
+  const bossNotSpawnedYet = Boolean(
+    intel && intel.victoryOfficer !== null && !intel.routVictoryOnly && snap.victorySlot === NONE,
+  );
   const snapSafeFarmEligible =
     strategy.farming &&
     !snapInFinish &&
+    !bossNotSpawnedYet &&
     snap.turnLimit > 0 &&
     snapRemaining >= snapDynamicFinish + 2 &&
     !snap.hasAreaAmbush &&
     !hasFutureTurnAmbushSnap &&
     activeTreasures.length === 0 &&
+    activeSwitches.length === 0 &&
     !snap.imminentReinforcement &&
-    snap.initEnemyCount <= Math.max(1, fp.spareEnemies) &&
+    snap.initEnemyCount <= Math.max(3, fp.spareEnemies) &&
     snap.initCmdDist < 12 &&
+    initLeaderHpRatio >= 0.72 &&
+    initVipHpRatio >= 0.72 &&
     snapHasFarmRes;
   const triggeredDuels = new Set<number>();
   const triggeredAdj = new Set<number>();
   const collectedTreasures = new Set<number>();
+  const triggeredSwitches = new Set<number>();
   let prematureDuelCount = 0;
   let prematureDuelMissedEnemies = 0;
   let readyFinishDuels = 0;
@@ -1106,6 +1130,15 @@ function runSingleRollout(
       }
     }
 
+    // 2b) Active MAP_CHIP switch cells (lowering a drawbridge or opening a gate — tracked in ALL phases!)
+    for (let si = 0; si < activeSwitches.length; si++) {
+      if (triggeredSwitches.has(si)) continue;
+      const sw = activeSwitches[si];
+      if ((sw.officer === 0x400 || sw.officer === actorOffId) && u.x >= sw.x1 && u.x <= sw.x2 && u.y >= sw.y1 && u.y <= sw.y2) {
+        triggeredSwitches.add(si);
+      }
+    }
+
     // 3) Area ambush / garrison wake-up warning: evaluate ONLY the first unit to cross an untriggered ambush line
     //    (once a healthy frontline tank springs the trap on ply 1, follow-up allies on ply 2-3 must NOT be penalized
     //    into stalling outside the zone!). Penalize heavily if tripped while engaged, wounded, or by leader/frail support.
@@ -1141,7 +1174,7 @@ function runSingleRollout(
           break;
         }
       }
-      if (leaderLow || anyAllyLow || engagedMobile || fragileScout) trippedWoundedAmbush = true;
+      if (!snapInFinish && (leaderLow || anyAllyLow || engagedMobile || fragileScout)) trippedWoundedAmbush = true;
     }
 
     // 4) Exit victory zone check (unitAt / unitInArea -> BATTLE_END):
@@ -1331,7 +1364,9 @@ function runSingleRollout(
         snap.initCmdX,
         snap.initCmdY,
       );
-      actions = decideActions(bs, strategy, orders, snap.vipSlot);
+      actions = snapSafeFarmEligible
+        ? augmentPlannerActions(bs, strategy, orders, snap.vipSlot, snapInFinish)
+        : decideActions(bs, strategy, orders, snap.vipSlot);
       itemActions = decideItemActions(bs, orders, actions, snap.vipSlot);
       preMoves = [];
     }
@@ -1532,7 +1567,7 @@ function runSingleRollout(
   );
   const hasFarmResource =
     (hasAliveBand && snap.initFarmableBandPotential > 0) ||
-    (snap.initPlayerCount >= 2 && snap.initFarmableMp >= 12) ||
+    (snap.initPlayerCount >= 2 && snap.initFarmableMp >= 4) ||
     snap.initChipFarmReady;
   const dynamicFinishTurns = computeDynamicFinishTurns(
     snap.initCmdDist,
@@ -1554,17 +1589,17 @@ function runSingleRollout(
   const safeFarmingWindow =
     strategy.farming &&
     !inFinish &&
+    !bossNotSpawnedYet &&
     snap.turnLimit > 0 &&
     remaining >= dynamicFinishTurns + 2 &&
-    !snap.hasAreaAmbush &&
     !hasFutureTurnAmbush &&
-    activeTreasures.length === 0 &&
+    activeSwitches.length === 0 &&
     !snap.imminentReinforcement &&
     hasFarmResource &&
     snap.initEnemyCount <= Math.max(1, fp.spareEnemies) &&
     snap.initCmdDist < 12 &&
-    leaderMinHpRatio >= 0.72 &&
-    vipMinHpRatio >= 0.72 &&
+    leaderMinHpRatio >= 0.65 &&
+    vipMinHpRatio >= 0.65 &&
     allyDeaths === 0 &&
     allyConfused === 0;
 
@@ -1758,11 +1793,11 @@ function runSingleRollout(
         if (hurtTgt) {
           const isPrio = hurtTgt.slot === snap.leader || hurtTgt.slot === snap.vipSlot;
           const excess = Math.max(0, dist(u, hurtTgt) - 2);
-          posScore -= excess * (isPrio ? 1_600 : 750);
+          posScore -= excess * (isPrio ? 2_600 : 900);
         }
       }
       if (u.cls === CLASS_BAND && !safeFarmingWindow && endCentroid && !nearConfusedPriority) {
-        const excess = Math.max(0, dist(u, endCentroid) - 3);
+        const excess = Math.max(0, dist(u, endCentroid) - (strategy.farming && !inFinish ? 4 : 3));
         posScore -= excess * 650;
       }
 
@@ -1891,6 +1926,8 @@ function runSingleRollout(
         const movers = endBs.ours.filter(
           (u) =>
             !hasMpOverflowRisk(u) &&
+            u.cls !== CLASS_BAND &&
+            u.cls !== CLASS_SUPPLY &&
             !((u.slot === snap.leader || u.slot === snap.vipSlot) && ratio(u) < (finalCrunch ? 0.4 : inFinish ? 0.55 : 0.65)),
         );
         const ref = movers.length ? movers : endBs.ours;
@@ -1960,17 +1997,22 @@ function runSingleRollout(
               const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
               const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
               const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
-              const exitFeasible = escapeTurnsNeeded <= remaining + 4;
+              const exitFeasible = escapeTurnsNeeded <= remaining + 6;
               const squadCollapsed = isCombatCrisis(endPlayerCount, endEnemyCount);
+              const routEscapeNow =
+                !endCmd &&
+                Boolean(intel.routVictoryOnly) &&
+                endEnemyCount >= 4 &&
+                remaining <= Math.max(escapeTurnsNeeded + 3, Math.ceil(endEnemyCount * 1.7));
               const combatTooSlow = endCmd
                 ? endMinWalkCmdDist > remaining * 2.5 + 1 ||
                   (remaining <= Math.max(4, escapeTurnsNeeded + 1) && ratio(endCmd) > 0.45) ||
                   (remaining <= 3 && ratio(endCmd) > 0.25) ||
                   (squadCollapsed && ratio(endCmd) > 0.35)
                 : squadCollapsed ||
-                  (endEnemyCount >= 4 && remaining <= Math.max(escapeTurnsNeeded + 2, 7)) ||
-                  (endEnemyCount >= 2 && remaining <= escapeTurnsNeeded + 1);
-              if (exitFeasible && (squadCollapsed || (inFinish && combatTooSlow))) {
+                  routEscapeNow ||
+                  (endEnemyCount >= 2 && remaining <= escapeTurnsNeeded + 2);
+              if (squadCollapsed || (exitFeasible && (routEscapeNow || (inFinish && combatTooSlow)))) {
                 const runnerPullCancel = inFinish
                   ? endCmd
                     ? cmdDistOf(runner) * (ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_600 : 1_250) : 0)
@@ -2067,12 +2109,37 @@ function runSingleRollout(
   const normalAdj = Math.max(0, triggeredAdj.size - prematureAdjCount - readyFinishAdj - deferredFarmAdj);
   const healthyTeam = leaderMinHpRatio >= 0.35 && allyDeaths === 0;
   const uncollectedTreasures = Math.max(0, activeTreasures.length - collectedTreasures.size);
+  let switchApproachScore = 0;
+  for (let si = 0; si < activeSwitches.length; si++) {
+    if (triggeredSwitches.has(si)) continue;
+    const sw = activeSwitches[si];
+    const sx = Math.floor((sw.x1 + sw.x2) / 2);
+    const sy = Math.floor((sw.y1 + sw.y2) / 2);
+    let bestStart = 999;
+    let bestEnd = 999;
+    for (const ps of snap.playerSlots) {
+      const pu = units[ps];
+      const su = snap.units[ps];
+      if (pu.status !== Status.Field) continue;
+      const offId = snap.officerIds[su.officer];
+      if (sw.officer !== 0x400 && sw.officer !== offId) continue;
+      const sd = Math.abs(su.x - sx) + Math.abs(su.y - sy);
+      const ed = Math.abs(pu.x - sx) + Math.abs(pu.y - sy);
+      if (sd < bestStart) bestStart = sd;
+      if (ed < bestEnd) bestEnd = ed;
+    }
+    if (bestStart < 999 && bestEnd < 999) {
+      switchApproachScore += (bestStart - bestEnd) * 4_500;
+    }
+  }
   score +=
     normalDuels * 55_000 +
     readyFinishDuels * 65_000 +
     normalAdj * 45_000 +
     readyFinishAdj * 55_000 +
     unlockEventsTriggered * 35_000 +
+    triggeredSwitches.size * 90_000 +
+    switchApproachScore +
     (!inFinish ? collectedTreasures.size * 38_000 : 0) -
     missedDuels * 45_000 -
     missedAdj * 38_000 -
@@ -2115,13 +2182,28 @@ function runSingleRollout(
       snap.imminentReinforcement &&
       remaining >= dynamicFinishTurns + 5 &&
       healthyTeam;
+    const prematureFarmEnd =
+      strategy.farming &&
+      !inFinish &&
+      !bossNotSpawnedYet &&
+      !wonViaExit &&
+      snap.turnLimit > 0 &&
+      remaining >= dynamicFinishTurns + 3 &&
+      !hasFutureTurnAmbush &&
+      activeSwitches.length === 0 &&
+      !snap.imminentReinforcement &&
+      hasFarmResource &&
+      healthyTeam &&
+      leaderMinHpRatio >= 0.65 &&
+      vipMinHpRatio >= 0.65 &&
+      allyConfused === 0;
     if (wonViaExit && intel?.preferredVictory === 'combat-team-exp') {
       // Emergency escape during finish phase: beats timeout (-600k) decisively while still preferring combat win (+240k)!
       score += 175_000;
       if (inFinish || !healthyTeam) desiredWin = true;
-    } else if (safeFarmingWindow) {
+    } else if (safeFarmingWindow || prematureFarmEnd) {
       // Discourage ending 10+ turns early while safe band/caster EXP farming is active (victory bonus waits cleanly for inFinish!)
-      score -= 18_000;
+      score -= 22_000;
       prematureEnd = true;
     } else if (prematureBossKill) {
       // Do NOT reward early boss kills while non-boss enemies remain to be routed for team EXP!
@@ -2139,7 +2221,7 @@ function runSingleRollout(
       desiredWin = !strategy.farming;
     }
   } else if (safeFarmingWindow) {
-    score += 26_000;
+    score += 32_000;
   }
 
   const initHasBoss = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;
@@ -2169,11 +2251,11 @@ function runSingleRollout(
   score += allyHealNet * (finalCrunch ? 2.5 : 6.0);
   score -= allyConfused * 2_800;
   score += enemyConfused * 2_400;
-  // MP conservation: breaks ties cleanly in favor of 0-MP melee kills while never blocking high-value 소용돌이/heals!
-  score -= mpSpent * (safeFarmingWindow ? 10 : 35);
+  // MP conservation: keep negligible during farming so #30/#33/#15/#18 EXP casts are never penalized vs walking!
+  score -= mpSpent * (safeFarmingWindow ? 2 : strategy.farming && !inFinish ? 6 : 35);
 
-  const expWeight = safeFarmingWindow ? 185 : strategy.farming && !inFinish ? 140 : finalCrunch ? 2 : 6;
-  const lvWeight = safeFarmingWindow ? 6_000 : strategy.farming && !inFinish ? 5_200 : finalCrunch ? 80 : 250;
+  const expWeight = safeFarmingWindow ? 620 : strategy.farming && !inFinish ? 185 : finalCrunch ? 2 : 6;
+  const lvWeight = safeFarmingWindow ? 14_000 : strategy.farming && !inFinish ? 6_000 : finalCrunch ? 80 : 250;
   score += weightedExpGained * expWeight + weightedLevelsGained * lvWeight;
   score += posScore + progressScore - stallPenalty - itemsCost;
 
