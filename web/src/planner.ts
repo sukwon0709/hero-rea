@@ -1393,46 +1393,66 @@ function rolloutStepOrders(
       if (ratio(actor) < minHp) return false;
       return true;
     };
+    const readyEntries: { actor: BattleUnit; rival: BattleUnit; label: string; unlocksMap: boolean; d: number }[] = [];
+    const protectedRivalSlots = new Set<number>();
+    const collect = (
+      ev: { actorOfficer: number; enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[]; unlocksMap?: boolean },
+      label: string,
+    ) => {
+      const rival = bs.enemies.find((e) => e.officer === ev.enemyOfficer);
+      if (!rival) return;
+      protectedRivalSlots.add(rival.slot);
+      if (isEventDeferred(ev, bs, victorySlot, false, Boolean(strategy.farming), hasMixed)) return;
+      const actor =
+        ev.actorOfficer === 0x400
+          ? bs.ours.slice().sort((a, b) => dist(a, rival) - dist(b, rival))[0]
+          : bs.ours.find((u) => u.officer === ev.actorOfficer);
+      if (actor && !hasMpOverflowRisk(actor) && safeDuelDive(actor, rival)) {
+        readyEntries.push({ actor, rival, label, unlocksMap: Boolean(ev.unlocksMap), d: dist(actor, rival) });
+      }
+    };
     const duels = intel.duels ?? [];
     for (let i = 0; i < duels.length; i++) {
-      if (triggeredDuels.has(i)) continue;
-      const d = duels[i];
-      if (isEventDeferred(d, bs, victorySlot, false, Boolean(strategy.farming), hasMixed)) continue;
-      const rival = bs.enemies.find((e) => e.officer === d.enemyOfficer);
-      const actor =
-        d.actorOfficer === 0x400
-          ? bs.ours.slice().sort((a, b) => (rival ? dist(a, rival) - dist(b, rival) : 0))[0]
-          : bs.ours.find((u) => u.officer === d.actorOfficer);
-      if (actor && rival && !hasMpOverflowRisk(actor) && safeDuelDive(actor, rival)) {
-        bySlot.set(actor.slot, {
-          slot: actor.slot,
-          mode: MODE_MOVE,
-          target: rival.slot,
-          tx: rival.x,
-          ty: rival.y,
-          text: `${actor.name}: 일기토 추격`,
-        });
-      }
+      if (!triggeredDuels.has(i)) collect(duels[i], '일기토');
     }
     const adjs = intel.adjEvents ?? [];
     for (let i = 0; i < adjs.length; i++) {
-      if (triggeredAdj.has(i)) continue;
-      const ev = adjs[i];
-      if (isEventDeferred(ev, bs, victorySlot, false, Boolean(strategy.farming), hasMixed)) continue;
-      const rival = bs.enemies.find((e) => e.officer === ev.enemyOfficer);
-      const actor =
-        ev.actorOfficer === 0x400
-          ? bs.ours.slice().sort((a, b) => (rival ? dist(a, rival) - dist(b, rival) : 0))[0]
-          : bs.ours.find((u) => u.officer === ev.actorOfficer);
-      if (actor && rival && !hasMpOverflowRisk(actor) && safeDuelDive(actor, rival)) {
-        bySlot.set(actor.slot, {
-          slot: actor.slot,
-          mode: MODE_MOVE,
-          target: rival.slot,
-          tx: rival.x,
-          ty: rival.y,
-          text: `${actor.name}: 특수 인접 추격`,
-        });
+      if (!triggeredAdj.has(i)) collect(adjs[i], '특수 인접');
+    }
+    readyEntries.sort((a, b) => (b.unlocksMap ? 1 : 0) - (a.unlocksMap ? 1 : 0) || a.d - b.d);
+    const chosenActorSlots = new Set<number>();
+    for (const e of readyEntries) {
+      if (chosenActorSlots.has(e.actor.slot)) continue;
+      chosenActorSlots.add(e.actor.slot);
+      bySlot.set(e.actor.slot, {
+        slot: e.actor.slot,
+        mode: MODE_MOVE,
+        target: e.rival.slot,
+        tx: e.rival.x,
+        ty: e.rival.y,
+        text: `${e.actor.name}: ${e.label} 추격`,
+      });
+    }
+    // Keep non-actor teammates from accidentally focus-firing any active duel/adjEvent rival
+    if (protectedRivalSlots.size > 0) {
+      const safeFoes = bs.enemies.filter((e) => !protectedRivalSlots.has(e.slot));
+      for (const u of bs.ours) {
+        if (chosenActorSlots.has(u.slot)) continue;
+        const cur = bySlot.get(u.slot);
+        if (!cur || !protectedRivalSlots.has(cur.target)) continue;
+        if (safeFoes.length > 0) {
+          const alt = safeFoes.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
+          bySlot.set(u.slot, {
+            slot: u.slot,
+            mode: MODE_MOVE,
+            target: alt.slot,
+            tx: alt.x,
+            ty: alt.y,
+            text: `${u.name}: 일기토 대상 보존 우회`,
+          });
+        } else {
+          bySlot.set(u.slot, { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 일기토 대기` });
+        }
       }
     }
   }
@@ -1650,6 +1670,7 @@ function runSingleRollout(
   let prematureAdjMissedEnemies = 0;
   let readyFinishAdj = 0;
   let deferredFarmAdj = 0;
+  let unlockEventsTriggered = 0;
   let trippedWoundedAmbush = false;
   let leaderMinHpRatio = 1;
   let vipMinHpRatio = 1;
@@ -1726,8 +1747,11 @@ function runSingleRollout(
           const otherAlive = countOtherEnemies(es);
           const aliveRouted = countAliveRouted(d.routsOfficers);
           const isBattleEnd = Boolean(d.endsBattle || es === snap.victorySlot);
-          const hasGenericMulti = !d.routsOfficers?.length && (d.removesCount ?? 0) >= 2;
-          if (isBattleEnd || hasGenericMulti) {
+          const isMapUnlock = Boolean(d.unlocksMap && !isBattleEnd);
+          const hasGenericMulti = !isMapUnlock && !d.routsOfficers?.length && (d.removesCount ?? 0) >= 2;
+          if (isMapUnlock) {
+            unlockEventsTriggered++;
+          } else if (isBattleEnd || hasGenericMulti) {
             if (strategy.farming && !snapInFinish && otherAlive > 0) {
               prematureDuelCount++;
               prematureDuelMissedEnemies = Math.max(prematureDuelMissedEnemies, otherAlive);
@@ -1757,7 +1781,7 @@ function runSingleRollout(
       }
     }
 
-    // 1b) Active non-duel beneficial adjacency events (persuasion / defection / enemy halve / item)
+    // 1b) Active non-duel beneficial adjacency events (persuasion / defection / enemy halve / item / MAP_CHIP unlock)
     for (let ai = 0; ai < activeAdjEvents.length; ai++) {
       if (triggeredAdj.has(ai)) continue;
       const ev = activeAdjEvents[ai];
@@ -1771,8 +1795,11 @@ function runSingleRollout(
           const otherAlive = countOtherEnemies(es);
           const aliveRouted = countAliveRouted(ev.routsOfficers);
           const isBattleEnd = Boolean(ev.endsBattle || es === snap.victorySlot);
-          const hasGenericMulti = !ev.routsOfficers?.length && (ev.removesCount ?? 0) >= 2;
-          if (isBattleEnd || hasGenericMulti) {
+          const isMapUnlock = Boolean(ev.unlocksMap && !isBattleEnd);
+          const hasGenericMulti = !isMapUnlock && !ev.routsOfficers?.length && (ev.removesCount ?? 0) >= 2;
+          if (isMapUnlock) {
+            unlockEventsTriggered++;
+          } else if (isBattleEnd || hasGenericMulti) {
             if (strategy.farming && !snapInFinish && otherAlive > 0) {
               prematureAdjCount++;
               prematureAdjMissedEnemies = Math.max(prematureAdjMissedEnemies, otherAlive);
@@ -2247,6 +2274,8 @@ function runSingleRollout(
 
   let missedDuels = 0;
   let missedAdj = 0;
+  let missedUnlockEvents = 0;
+  let untriggeredRivalDmg = 0;
   let eventApproachScore = 0;
   {
     const hasMobileEnd = units.slice(PLAYER_SLOTS).some((e) => e.status === Status.Field && !isSleepingEnemy(e));
@@ -2260,60 +2289,89 @@ function runSingleRollout(
       }
       return false;
     };
-    for (let di = 0; di < activeDuels.length; di++) {
-      if (triggeredDuels.has(di)) continue;
-      const d = activeDuels[di];
-      const actorUnit = units
-        .slice(0, PLAYER_SLOTS)
-        .find((u) => u.status === Status.Field && (d.actorOfficer === 0x400 || snap.officerIds[u.officer] === d.actorOfficer));
-      const rivalUnit = units
-        .slice(PLAYER_SLOTS)
-        .find((u) => u.status === Status.Field && snap.officerIds[u.officer] === d.enemyOfficer);
-      const isEndingDuel = Boolean(
-        d.endsBattle ||
-          (rivalUnit && rivalUnit.slot === snap.victorySlot) ||
-          (!d.routsOfficers?.length && (d.removesCount ?? 0) >= 2),
-      );
-      const waitingOnRouted = hasAliveRoutedEnd(d.routsOfficers);
-      if (actorUnit && !rivalUnit) {
-        if (leaderMinHpRatio >= 0.65 && allyDeaths === 0 && (!inFinish || isEndingDuel)) missedDuels++;
-      } else if (actorUnit && rivalUnit && !won) {
-        if (isEndingDuel) {
-          // Defer commander/battle-ending duels until ALL other enemies are routed & safe farming completes (or inFinish begins)!
-          if (!safeFarmingWindow && (inFinish || !strategy.farming || nonBossEnemiesLeft === 0)) {
-            eventApproachScore -= dist(actorUnit, rivalUnit) * 1_200;
-          }
-        } else if (!inFinish && !waitingOnRouted && !(endMixedNow && isSleepingEnemy(rivalUnit))) {
-          eventApproachScore -= dist(actorUnit, rivalUnit) * 800;
-        }
+    const damagedRivalSlots = new Set<number>();
+    // Per-actor best (closest, unlocksMap-preferred) approach target so an actor with 2..3 simultaneous duels
+    // (e.g. 유비 <-> 송헌/위속/후성 on opposite sides of the map) sprints cleanly to the nearest one instead of
+    // suffering a geometric-median tug-of-war cancellation!
+    const actorBestApproach = new Map<number, { priority: number; dist: number; weight: number }>();
+    const recordApproach = (actorSlot: number, priority: number, d: number, weight: number) => {
+      const cur = actorBestApproach.get(actorSlot);
+      if (!cur || priority > cur.priority || (priority === cur.priority && d < cur.dist)) {
+        actorBestApproach.set(actorSlot, { priority, dist: d, weight });
       }
-    }
-    for (let ai = 0; ai < activeAdjEvents.length; ai++) {
-      if (triggeredAdj.has(ai)) continue;
-      const ev = activeAdjEvents[ai];
+    };
+    const evalEvent = (
+      ev: {
+        actorOfficer: number;
+        enemyOfficer: number;
+        endsBattle?: boolean;
+        removesCount?: number;
+        routsOfficers?: number[];
+        unlocksMap?: boolean;
+      },
+      isDuel: boolean,
+    ) => {
       const actorUnit = units
         .slice(0, PLAYER_SLOTS)
         .find((u) => u.status === Status.Field && (ev.actorOfficer === 0x400 || snap.officerIds[u.officer] === ev.actorOfficer));
       const rivalUnit = units
         .slice(PLAYER_SLOTS)
         .find((u) => u.status === Status.Field && snap.officerIds[u.officer] === ev.enemyOfficer);
-      const isEndingAdj = Boolean(
-        ev.endsBattle ||
-          (rivalUnit && rivalUnit.slot === snap.victorySlot) ||
-          (!ev.routsOfficers?.length && (ev.removesCount ?? 0) >= 2),
+      const isBattleEnd = Boolean(ev.endsBattle || (rivalUnit && rivalUnit.slot === snap.victorySlot));
+      const isMapUnlock = Boolean(ev.unlocksMap && !isBattleEnd);
+      const isEnding = Boolean(
+        isBattleEnd || (!isMapUnlock && !ev.routsOfficers?.length && (ev.removesCount ?? 0) >= 2),
       );
-      const waitingOnRouted = hasAliveRoutedEnd(ev.routsOfficers);
+      const waitingOnRouted = !isMapUnlock && hasAliveRoutedEnd(ev.routsOfficers);
       if (actorUnit && !rivalUnit) {
-        if (leaderMinHpRatio >= 0.65 && allyDeaths === 0 && (!inFinish || isEndingAdj)) missedAdj++;
+        if (isMapUnlock) {
+          missedUnlockEvents++;
+          if (isDuel) missedDuels++;
+          else missedAdj++;
+        } else if (leaderMinHpRatio >= 0.45 && allyDeaths === 0 && (!inFinish || isEnding)) {
+          if (isDuel) missedDuels++;
+          else missedAdj++;
+        }
       } else if (actorUnit && rivalUnit && !won) {
-        if (isEndingAdj) {
-          if (!safeFarmingWindow && (inFinish || !strategy.farming || nonBossEnemiesLeft === 0)) {
-            eventApproachScore -= dist(actorUnit, rivalUnit) * 1_100;
+        // Penalize softening a protected duel/adjEvent rival so teammates don't chip them into counterattack death
+        if (!damagedRivalSlots.has(rivalUnit.slot) && (!inFinish || isMapUnlock || rivalUnit.slot !== snap.victorySlot)) {
+          const initRival = snap.units[rivalUnit.slot];
+          if (initRival?.status === Status.Field) {
+            const hpLost = Math.max(0, snap.officers[initRival.officer].hp - officers[rivalUnit.officer].hp);
+            if (hpLost > 0) {
+              damagedRivalSlots.add(rivalUnit.slot);
+              untriggeredRivalDmg += hpLost;
+            }
           }
-        } else if (!inFinish && !waitingOnRouted && !(endMixedNow && isSleepingEnemy(rivalUnit))) {
-          eventApproachScore -= dist(actorUnit, rivalUnit) * 800;
+        }
+        if (isMapUnlock) {
+          recordApproach(actorUnit.slot, 2, dist(actorUnit, rivalUnit), 1_400);
+        } else if (isEnding) {
+          // Defer commander/battle-ending duels until ALL other enemies are routed & safe farming completes (or inFinish begins)!
+          if (!safeFarmingWindow && (inFinish || !strategy.farming || nonBossEnemiesLeft === 0)) {
+            recordApproach(actorUnit.slot, 1, dist(actorUnit, rivalUnit), isDuel ? 1_200 : 1_100);
+          }
+        } else if (!inFinish && !waitingOnRouted) {
+          const sleepingPack =
+            endMixedNow &&
+            isSleepingEnemy(rivalUnit) &&
+            units
+              .slice(PLAYER_SLOTS)
+              .filter((e) => e.status === Status.Field && e.slot !== rivalUnit.slot && dist(e, rivalUnit) <= 3).length >= 2;
+          if (!sleepingPack) {
+            recordApproach(actorUnit.slot, 1, dist(actorUnit, rivalUnit), 800);
+          }
         }
       }
+    };
+    for (let di = 0; di < activeDuels.length; di++) {
+      if (!triggeredDuels.has(di)) evalEvent(activeDuels[di], true);
+    }
+    for (let ai = 0; ai < activeAdjEvents.length; ai++) {
+      if (!triggeredAdj.has(ai)) evalEvent(activeAdjEvents[ai], false);
+    }
+    for (const ap of actorBestApproach.values()) {
+      eventApproachScore -= ap.dist * ap.weight;
     }
     if (!inFinish) {
       for (let ti = 0; ti < activeTreasures.length; ti++) {
@@ -2664,9 +2722,12 @@ function runSingleRollout(
     readyFinishDuels * 65_000 +
     normalAdj * 45_000 +
     readyFinishAdj * 55_000 +
+    unlockEventsTriggered * 35_000 +
     (!inFinish ? collectedTreasures.size * 38_000 : 0) -
     missedDuels * 45_000 -
     missedAdj * 38_000 -
+    missedUnlockEvents * 40_000 -
+    untriggeredRivalDmg * 9.5 -
     lostEventActors * 65_000 +
     eventApproachScore;
   if (prematureDuelCount > 0) {
@@ -3570,8 +3631,9 @@ function unitOrderChoices(
   // - If `u` is NOT the actor for an active duel/adjEvent, avoid killing/focusing that rival!
   const deferredRivalsForMe: BattleUnit[] = [];
   const protectedDuelRivals = new Set<number>();
+  let hasProtectedUnlockRival = false;
   const registerEvent = (
-    ev: { actorOfficer: number; enemyOfficer: number; endsBattle?: boolean; removesCount?: number },
+    ev: { actorOfficer: number; enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[]; unlocksMap?: boolean },
     label: string,
   ) => {
     const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
@@ -3597,8 +3659,27 @@ function unitOrderChoices(
         });
       } else {
         const enemiesNearRival = s.enemies.filter((e) => e.slot !== rival.slot && dist(e, rival) <= 3).length;
-        const unsafeSoloDive = !inFinish && enemiesNearRival >= 3 && ratio(u) < 0.78;
+        const unsafeSoloDive = !inFinish && !ev.unlocksMap && enemiesNearRival >= 3 && ratio(u) < 0.78;
         if (!unsafeSoloDive) {
+          // Side-grunt-immune MODE_MOVE_ONLY sprint toward the duel rival so MAIN.EXE doesn't get distracted!
+          const curDist = dist(u, rival);
+          const marchStep = cells
+            .filter((c) => dist(c, rival) < curDist)
+            .sort(
+              (a, b) =>
+                dist(a, rival) - dist(b, rival) ||
+                tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
+            )[0];
+          if (marchStep) {
+            add({
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: marchStep.x,
+              ty: marchStep.y,
+              text: `${u.name}: ${label} 돌파 이동 (${marchStep.x},${marchStep.y})`,
+            });
+          }
           add({
             slot: u.slot,
             mode: MODE_MOVE,
@@ -3613,6 +3694,7 @@ function unitOrderChoices(
       deferredRivalsForMe.push(rival);
     } else if (!isMe) {
       protectedDuelRivals.add(rival.slot);
+      if (ev.unlocksMap) hasProtectedUnlockRival = true;
     }
   };
   for (const d of stageIntel?.duels ?? []) registerEvent(d, '일기토');
@@ -3719,9 +3801,16 @@ function unitOrderChoices(
     Boolean(commander) &&
     nonBossAll.length > 0 &&
     dist(u, commander!) <= Math.min(...nonBossAll.map((e) => dist(u, e)));
+  const nearestFoe = s.enemies.length
+    ? s.enemies.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a))
+    : undefined;
+  const nearestIsProtectedDuelRival =
+    Boolean(nearestFoe && protectedDuelRivals.has(nearestFoe.slot)) &&
+    (!inFinish || hasProtectedUnlockRival);
   const blockNearestAttack =
     deferredRivalsForMe.length > 0 ||
     bossCloserThanNonBoss ||
+    nearestIsProtectedDuelRival ||
     (isProtected && ratio(u) < 0.72);
   if ((!isSupport || inFinish) && !blockNearestAttack) {
     add({ slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 가까운 적 교전` });
@@ -5015,27 +5104,49 @@ function buildMacroPlans(
   }
 
   // 10) Ready Duel & Special Adjacency Event steering macro plan
-  //     Defers battle-ending/boss duels & persuasions until non-boss enemies are routed & safe farming completes (or inFinish)!
-  const allAdjTriggers: { actorOfficer: number; enemyOfficer: number; endsBattle?: boolean; removesCount?: number; label: string }[] = [
+  //     Protects ALL active duel/adjEvent rivals (even when one actor has 2..3 simultaneous duels!) from teammate kills,
+  //     steers each actor to their closest unlocksMap-prioritized rival, and defers battle-ending/boss duels until non-boss foes are cleared!
+  const allAdjTriggers: {
+    actorOfficer: number;
+    enemyOfficer: number;
+    endsBattle?: boolean;
+    removesCount?: number;
+    routsOfficers?: number[];
+    unlocksMap?: boolean;
+    label: string;
+  }[] = [
     ...(stageIntel?.duels ?? []).map((d) => ({ ...d, label: '일기토' })),
     ...(stageIntel?.adjEvents ?? []).map((ev) => ({ ...ev, label: '특수 인접' })),
   ];
+  const allProtectedRivalSlots = new Set<number>();
   if (allAdjTriggers.length) {
     const rivalSlots = new Set<number>();
-    const actorTarget = new Map<number, { rival: BattleUnit; label: string }>();
+    const readyList: { actor: BattleUnit; rival: BattleUnit; label: string; unlocksMap: boolean; d: number }[] = [];
     for (const ev of allAdjTriggers) {
+      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+      if (!rival) continue;
+      // Protect EVERY active duel/adjEvent rival (not just the first per actor!) so teammates never kill the 2nd/3rd target!
+      if (!inFinish || ev.unlocksMap || isBattleEndingEvent(ev, s, victorySlot)) {
+        allProtectedRivalSlots.add(rival.slot);
+        rivalSlots.add(rival.slot);
+      }
       if (isEventDeferred(ev, s, victorySlot, inFinish, Boolean(strategy.farming), isolateSleepingEarly)) continue;
       if (safeFarmAtTurn0 && isBattleEndingEvent(ev, s, victorySlot)) continue;
-      // During inFinish, only steer battle-ending / commander duels & persuasions
-      if (inFinish && !isBattleEndingEvent(ev, s, victorySlot)) continue;
-      const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
+      // During inFinish, steer battle-ending / commander duels AND map-unlock (drawbridge/gate) events
+      if (inFinish && !ev.unlocksMap && !isBattleEndingEvent(ev, s, victorySlot)) continue;
       const actor =
         ev.actorOfficer === 0x400
-          ? s.ours.slice().sort((a, b) => (rival ? dist(a, rival) - dist(b, rival) : 0))[0]
+          ? s.ours.slice().sort((a, b) => dist(a, rival) - dist(b, rival))[0]
           : s.ours.find((u) => u.officer === ev.actorOfficer);
-      if (rival && actor && !actorTarget.has(actor.slot)) {
-        actorTarget.set(actor.slot, { rival, label: ev.label });
-        rivalSlots.add(rival.slot);
+      if (actor) {
+        readyList.push({ actor, rival, label: ev.label, unlocksMap: Boolean(ev.unlocksMap), d: dist(actor, rival) });
+      }
+    }
+    readyList.sort((a, b) => (b.unlocksMap ? 1 : 0) - (a.unlocksMap ? 1 : 0) || a.d - b.d);
+    const actorTarget = new Map<number, { rival: BattleUnit; label: string }>();
+    for (const item of readyList) {
+      if (!actorTarget.has(item.actor.slot)) {
+        actorTarget.set(item.actor.slot, { rival: item.rival, label: item.label });
       }
     }
     if (actorTarget.size > 0) {
@@ -5057,6 +5168,24 @@ function buildMacroPlans(
               tx: adj.x,
               ty: adj.y,
               text: `${u.name}: ${label} 인접 돌입 (${adj.x},${adj.y})`,
+            };
+          }
+          const curDist = dist(u, rival);
+          const marchStep = cells
+            .filter((c) => dist(c, rival) < curDist)
+            .sort(
+              (a, b) =>
+                dist(a, rival) - dist(b, rival) ||
+                tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
+            )[0];
+          if (marchStep) {
+            return {
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: marchStep.x,
+              ty: marchStep.y,
+              text: `${u.name}: ${label} 돌파 이동 (${marchStep.x},${marchStep.y})`,
             };
           }
           return {
@@ -5091,7 +5220,9 @@ function buildMacroPlans(
 
   // 11) Non-boss enemy sweep for maximum team EXP before finishing the boss (or triggering a boss duel)
   if (strategy.farming && !inFinish && s.enemies.length >= 2) {
-    const nonBoss = s.enemies.filter((e) => e.slot !== victorySlot);
+    const nonBossAllMacro = s.enemies.filter((e) => e.slot !== victorySlot);
+    const nonBossUnprotected = nonBossAllMacro.filter((e) => !allProtectedRivalSlots.has(e.slot));
+    const nonBoss = nonBossUnprotected.length > 0 ? nonBossUnprotected : nonBossAllMacro;
     if (nonBoss.length >= 1) {
       const sweepClaimed = new Set<number>();
       const sweepOrders: Order[] = s.ours.map((u) => {
