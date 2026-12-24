@@ -508,4 +508,137 @@ describe('stageintel live script analyzer', () => {
     expect(isEventDeferred(intel.duels[0], s, 15, false, true, false)).toBe(false);
     expect(describeStageIntel(intel, s).join('\n')).toContain('접근·유도 우선');
   });
+
+  it('detects 3-flag MAP_CHIP + GOTO_BLOCK drawbridge duels as unlocksMap (never endsBattle/deferred even on the 3rd duel)', () => {
+    const stage = makeStage(
+      [
+        { index: 0, trigger: 4, group: 0, resident: false, p1: 0, p2: 6, p3: 0, code: 100 },
+        { index: 1, trigger: 4, group: 0, resident: false, p1: 0, p2: 7, p3: 0, code: 200 },
+        { index: 2, trigger: 4, group: 0, resident: false, p1: 0, p2: 8, p3: 0, code: 300 },
+        { index: 3, trigger: 0, group: 0, resident: false, p1: 0, p2: 0, p3: 0, code: 400 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x10, name: 'DUEL', size: 5, a: 0, b: 6 } as unknown as Command,
+            { op: 0x0b, name: 'REMOVE', size: 3, officer: 6 } as unknown as Command,
+            { op: 0x14, name: 'SET_FLAG', size: 3, flag: 10, clear: 0 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          200,
+          [
+            { op: 0x10, name: 'DUEL', size: 5, a: 0, b: 7 } as unknown as Command,
+            { op: 0x0b, name: 'REMOVE', size: 3, officer: 7 } as unknown as Command,
+            { op: 0x14, name: 'SET_FLAG', size: 3, flag: 11, clear: 0 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          300,
+          [
+            { op: 0x10, name: 'DUEL', size: 5, a: 0, b: 8 } as unknown as Command,
+            { op: 0x0b, name: 'REMOVE', size: 3, officer: 8 } as unknown as Command,
+            { op: 0x14, name: 'SET_FLAG', size: 3, flag: 12, clear: 0 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          400,
+          [
+            { op: 0x22, name: 'IF', size: 5, set: [10, 11, 12], clear: [], skip: 2 } as unknown as Command,
+            { op: 0x26, name: 'MAP_CHIP', size: 4, a: 10, b: 5, c: 1 } as unknown as Command,
+            { op: 0x0f, name: 'GOTO_BLOCK', size: 2, block: 1 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const putEnemy = (ds: Uint8Array, slot: number, off: number, x: number, y: number, mode = 2) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+    };
+
+    // Case 1: Turn 1 (0 of 3 flags set) — all 3 duels must be recognized as unlocksMap & non-ending
+    const buf0 = makeDumpWithContext();
+    const ds0 = buf0.subarray(1);
+    putEnemy(ds0, 16, 6, 4, 5, 2); // sleeping gatekeeper 1
+    putEnemy(ds0, 17, 7, 8, 5, 2); // sleeping gatekeeper 2
+    putEnemy(ds0, 18, 8, 12, 5, 2); // sleeping gatekeeper 3
+    const s0 = parseState(buf0)!;
+    const intel0 = analyzeStageIntel(s0, stage)!;
+    expect(intel0.duels).toHaveLength(3);
+    for (const d of intel0.duels) {
+      expect(d.unlocksMap).toBe(true);
+      expect(d.endsBattle).toBe(false);
+      expect(isEventDeferred(d, s0, 15, false, true, true)).toBe(false);
+    }
+    expect(describeStageIntel(intel0, s0).join('\n')).toContain('지형·적교 개방 일기토 우선');
+
+    // Case 2: After 2 of 3 duels completed (flags 10 & 11 set) — the 3rd duel triggers MAP_CHIP + GOTO_BLOCK,
+    // yet MUST STILL have endsBattle=false, unlocksMap=true, and isEventDeferred=false!
+    const buf2 = makeDumpWithContext({ setFlags: [10, 11] });
+    const ds2 = buf2.subarray(1);
+    putEnemy(ds2, 18, 8, 12, 5, 2);
+    const s2 = parseState(buf2)!;
+    const intel2 = analyzeStageIntel(s2, stage)!;
+    expect(intel2.duels).toHaveLength(1);
+    expect(intel2.duels[0].enemyOfficer).toBe(8);
+    expect(intel2.duels[0].unlocksMap).toBe(true);
+    expect(intel2.duels[0].endsBattle).toBe(false);
+    expect(isEventDeferred(intel2.duels[0], s2, 15, false, true, true)).toBe(false);
+  });
+
+  it('detects non-duel trigger-4 adjacency persuasion that unlocks MAP_CHIP via SET_FLAG as kind=unlock', () => {
+    const stage = makeStage(
+      [
+        { index: 0, trigger: 4, group: 0, resident: false, p1: 0, p2: 6, p3: 0, code: 100 },
+        { index: 1, trigger: 0, group: 0, resident: false, p1: 0, p2: 0, p3: 0, code: 200 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x14, name: 'SET_FLAG', size: 3, flag: 20, clear: 0 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          200,
+          [
+            { op: 0x22, name: 'IF', size: 5, set: [20], clear: [], skip: 1 } as unknown as Command,
+            { op: 0x26, name: 'MAP_CHIP', size: 4, a: 7, b: 3, c: 1 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const buf = makeDumpWithContext();
+    const ds = buf.subarray(1);
+    const r16 = 0xe2a2 + 16 * 14;
+    ds[r16] = 6;
+    ds[r16 + 3] = 7;
+    ds[r16 + 4] = 5;
+    ds[r16 + 5] = 0xff;
+    ds[r16 + 9] = 2;
+    ds[r16 + 0xb] = 2;
+    ds[r16 + 0xc] = 100;
+    const s = parseState(buf)!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.adjEvents).toHaveLength(1);
+    expect(intel.adjEvents![0].kind).toBe('unlock');
+    expect(intel.adjEvents![0].unlocksMap).toBe(true);
+    expect(describeStageIntel(intel, s).join('\n')).toContain('지형·적교 개방');
+  });
 });
+

@@ -31,6 +31,8 @@ export interface DuelOpportunity {
   removesCount?: number;
   /** Additional enemy officer IDs (besides enemyOfficer) routed/removed when this duel triggers. */
   routsOfficers?: number[];
+  /** True if this duel directly or via SET_FLAG chains into MAP_CHIP (lowering a drawbridge / opening a gate). */
+  unlocksMap?: boolean;
 }
 
 export interface ExitObjective {
@@ -59,14 +61,16 @@ export interface AdjacencyEvent {
   actorOfficer: number;
   /** Adjacent target enemy officer ID. */
   enemyOfficer: number;
-  /** Effect kind: 'defect' (UNIT_FORCE), 'remove' (enemy leaves), 'halve' (enemy halved), 'item' (ADD_ITEM). */
-  kind: 'defect' | 'remove' | 'halve' | 'item';
+  /** Effect kind: 'defect' (UNIT_FORCE), 'remove' (enemy leaves), 'halve' (enemy halved), 'item' (ADD_ITEM), 'unlock' (MAP_CHIP). */
+  kind: 'defect' | 'remove' | 'halve' | 'item' | 'unlock';
   /** True if triggering this event ends the battle or defeats the enemy commander. */
   endsBattle?: boolean;
   /** Number of on-field enemy officers removed/defected/retreated by this event. */
   removesCount?: number;
   /** Additional enemy officer IDs (besides enemyOfficer) routed/removed when this event triggers. */
   routsOfficers?: number[];
+  /** True if this event directly or via SET_FLAG chains into MAP_CHIP (lowering a drawbridge / opening a gate). */
+  unlocksMap?: boolean;
 }
 
 export interface AmbushWarning {
@@ -210,21 +214,23 @@ function countEnemySpawns(cmds: Command[], ourOfficers: Set<number>): number {
   return count;
 }
 
-/** Checks whether a command list directly ends the battle or removes/routs multiple enemies. */
+/** Checks whether a command list directly ends the battle, unlocks map tiles (MAP_CHIP), or removes/routs enemies. */
 function inspectTerminationCommands(
   cmds: Command[],
   enemyOfficers: Set<number>,
-): { endsBattle: boolean; removed: Set<number> } {
+): { endsBattle: boolean; unlocksMap: boolean; removed: Set<number> } {
   const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
+  // Note: GOTO_BLOCK switches script blocks inside a multi-phase battle (e.g. lowering a drawbridge / Phase 2),
+  // just like LEAVE_GROUP — ONLY BATTLE_END, NEXT_CHAPTER, and ENDING actually terminate the battle!
   const endsBattle =
     !hasGameOver &&
     cmds.some(
       (c) =>
         c.name === 'BATTLE_END' ||
-        c.name === 'GOTO_BLOCK' ||
         c.name === 'NEXT_CHAPTER' ||
         c.name === 'ENDING',
     );
+  const unlocksMap = !hasGameOver && cmds.some((c) => c.name === 'MAP_CHIP');
   const removed = new Set<number>();
   for (const c of cmds) {
     if ((c.name === 'REMOVE' || c.name === 'UNIT_FORCE') && enemyOfficers.has(c.officer)) {
@@ -234,12 +240,35 @@ function inspectTerminationCommands(
       removed.add(c.officer);
     }
   }
-  return { endsBattle, removed };
+  return { endsBattle, unlocksMap, removed };
+}
+
+/** True when a record has an IF guard requiring any flag in `setFlags` whose guarded body executes MAP_CHIP. */
+function recordFlagUnlocksMap(stage: Stage, codeOffset: number, setFlags: number[]): boolean {
+  if (!setFlags.length) return false;
+  let pc = codeOffset;
+  let matchRemaining = 0;
+  for (let steps = 0; steps < 256; steps++) {
+    const c = stage.commands.get(pc);
+    if (!c) break;
+    pc += c.size;
+    if (c.name === 'END') break;
+    if (c.name === 'IF') {
+      if (c.set.some((f) => setFlags.includes(f))) {
+        matchRemaining = Math.max(matchRemaining, c.skip > 0 ? c.skip : 256);
+      }
+      continue;
+    }
+    if (c.name === 'MAP_CHIP' && matchRemaining > 0) return true;
+    if (matchRemaining > 0) matchRemaining--;
+    if (c.name === 'GOTO_BLOCK' || c.name === 'NEXT_CHAPTER' || c.name === 'GAME_OVER' || c.name === 'ENDING') break;
+  }
+  return false;
 }
 
 /**
  * Classifies whether a duel or adjacency event ends the battle, defeats the enemy commander,
- * or routs multiple enemies (including via chained defeat trigger 12 or SET_FLAG records).
+ * unlocks map tiles (MAP_CHIP drawbridge/gate), or routs multiple enemies (including via chained trigger 12 or SET_FLAG records).
  */
 function analyzeEventTermination(
   cmds: Command[],
@@ -249,12 +278,13 @@ function analyzeEventTermination(
   recs: EventRecord[],
   stage: Stage,
   flags: Uint8Array,
-): { endsBattle: boolean; removesCount: number; routsOfficers: number[] } {
+): { endsBattle: boolean; unlocksMap: boolean; removesCount: number; routsOfficers: number[] } {
   const direct = inspectTerminationCommands(cmds, enemyOfficers);
   let endsBattle = direct.endsBattle || (commanderOfficer !== null && targetOfficer === commanderOfficer);
+  let unlocksMap = direct.unlocksMap;
   const removed = new Set(direct.removed);
 
-  // Check chained trigger 12 (targetOfficer defeated) records in the same active group
+  // Check chained trigger 12 (targetOfficer defeated) and SET_FLAG-gated records in the same active group
   const setFlags = cmds
     .filter((c): c is Extract<Command, { name: 'SET_FLAG' }> => c.name === 'SET_FLAG' && c.clear === 0)
     .map((c) => c.flag);
@@ -266,6 +296,9 @@ function analyzeEventTermination(
   }
 
   for (const r2 of recs) {
+    if (!unlocksMap && setFlags.length > 0 && recordFlagUnlocksMap(stage, r2.code, setFlags)) {
+      unlocksMap = true;
+    }
     const isChainedDefeat = r2.trigger === 12 && r2.p1 === targetOfficer;
     const checkWithFlags = isChainedDefeat || setFlags.length > 0;
     if (!checkWithFlags) continue;
@@ -278,12 +311,13 @@ function analyzeEventTermination(
     }
     const sub = inspectTerminationCommands(cmds2, enemyOfficers);
     if (sub.endsBattle) endsBattle = true;
+    if (sub.unlocksMap) unlocksMap = true;
     for (const off of sub.removed) removed.add(off);
   }
 
   if (commanderOfficer !== null && removed.has(commanderOfficer)) endsBattle = true;
   const routsOfficers = [...removed].filter((off) => off !== targetOfficer);
-  return { endsBattle, removesCount: removed.size, routsOfficers };
+  return { endsBattle, unlocksMap, removesCount: removed.size, routsOfficers };
 }
 
 /**
@@ -345,10 +379,12 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                 endsBattle: term.endsBattle,
                 removesCount: term.removesCount,
                 ...(term.routsOfficers.length ? { routsOfficers: term.routsOfficers } : {}),
+                ...(term.unlocksMap ? { unlocksMap: true } : {}),
               });
             }
           } else {
-            // Non-duel beneficial adjacency events: defection/recruit, enemy leaves, enemy halved, or free item
+            // Non-duel beneficial adjacency events: defection/recruit, enemy leaves, enemy halved, free item, or MAP_CHIP unlock
+            const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, flags);
             const kind: AdjacencyEvent['kind'] | null = cmds.some((c) => c.name === 'UNIT_FORCE' && c.officer === r.p2)
               ? 'defect'
               : cmds.some((c) => c.name === 'REMOVE' && c.officer === r.p2)
@@ -357,12 +393,13 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                   ? 'halve'
                   : cmds.some((c) => c.name === 'ADD_ITEM')
                     ? 'item'
-                    : null;
+                    : term.unlocksMap
+                      ? 'unlock'
+                      : null;
             if (kind) {
               const key = `${r.p1}:${r.p2}:${kind}`;
               if (!seenAdj.has(key)) {
                 seenAdj.add(key);
-                const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, flags);
                 adjEvents.push({
                   actorOfficer: r.p1,
                   enemyOfficer: r.p2,
@@ -370,6 +407,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                   endsBattle: term.endsBattle,
                   removesCount: term.removesCount,
                   ...(term.routsOfficers.length ? { routsOfficers: term.routsOfficers } : {}),
+                  ...(term.unlocksMap ? { unlocksMap: true } : {}),
                 });
               }
             }
@@ -549,13 +587,14 @@ export function hasImminentTurnAmbush(
 
 /** True if triggering this duel/adjacency event ends the battle, targets the victory commander, or routs 2+ enemies. */
 export function isBattleEndingEvent(
-  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[] },
+  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[]; unlocksMap?: boolean },
   s: BattleState,
   victorySlot: number = ENEMY_COMMANDER,
 ): boolean {
   if (ev.endsBattle) return true;
   const cmd = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
   if (cmd && cmd.officer === ev.enemyOfficer) return true;
+  if (ev.unlocksMap) return false;
   if (ev.routsOfficers && ev.routsOfficers.length > 0) {
     return Boolean(cmd && ev.routsOfficers.includes(cmd.officer));
   }
@@ -567,10 +606,11 @@ export function isBattleEndingEvent(
  * 1) The event ends the battle / defeats the enemy commander while other enemies are still alive (`farming && !inFinish`).
  * 2) A non-ending multi-rout sub-event has additional officers in `routsOfficers` still alive on the field —
  *    once those specific routed wingmen are cleared, the sub-duel immediately unlocks!
- * 3) The rival is a sleeping garrison unit while active mobile enemies are still being fought (`isolateSleeping`).
+ * 3) The rival is a sleeping garrison unit inside a guarded pack (>=2 other enemies within dist 3) while mobile foes fight (`isolateSleeping`).
+ * Map-unlocking events (`unlocksMap`, e.g. lowering a drawbridge via MAP_CHIP) are NEVER deferred unless they directly end the battle.
  */
 export function isEventDeferred(
-  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[] },
+  ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[]; unlocksMap?: boolean },
   s: BattleState,
   victorySlot: number,
   inFinish: boolean,
@@ -584,12 +624,16 @@ export function isEventDeferred(
   if (otherEnemies.length > 0 && isBattleEndingEvent(ev, s, victorySlot)) {
     return true;
   }
+  if (ev.unlocksMap) return false;
   if (ev.routsOfficers && ev.routsOfficers.length > 0) {
     const aliveRouted = ev.routsOfficers.some((off) => s.enemies.some((e) => e.officer === off));
     if (aliveRouted) return true;
   }
   if (isolateSleeping && isSleepingEnemy(rival)) {
-    return true;
+    const nearbyGuards = otherEnemies.filter(
+      (e) => Math.abs(e.x - rival.x) + Math.abs(e.y - rival.y) <= 3,
+    ).length;
+    if (nearbyGuards >= 2) return true;
   }
   return false;
 }
@@ -610,11 +654,25 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
   const otherEnemyCount = (enemyOfficer: number) => s.enemies.filter((e) => e.officer !== enemyOfficer).length;
   for (const d of intel.duels) {
     const ends = isBattleEndingEvent(d, s, victorySlot);
-    const note = ends && otherEnemyCount(d.enemyOfficer) > 0 ? '적 소탕 후 마무리 일기토 예약' : '접근·유도 우선';
+    const note =
+      ends && otherEnemyCount(d.enemyOfficer) > 0
+        ? '적 소탕 후 마무리 일기토 예약'
+        : d.unlocksMap
+          ? '지형·적교 개방 일기토 우선'
+          : '접근·유도 우선';
     lines.push(`일기토 감지: ${nameOf(d.actorOfficer)} ↔ ${nameOf(d.enemyOfficer)} (${note})`);
   }
   for (const ev of intel.adjEvents ?? []) {
-    const label = ev.kind === 'defect' ? '아군 전향' : ev.kind === 'remove' ? '즉시 퇴각' : ev.kind === 'halve' ? '적군 반감' : '아이템';
+    const label =
+      ev.kind === 'defect'
+        ? '아군 전향'
+        : ev.kind === 'remove'
+          ? '즉시 퇴각'
+          : ev.kind === 'halve'
+            ? '적군 반감'
+            : ev.kind === 'unlock'
+              ? '지형·적교 개방'
+              : '아이템';
     const ends = isBattleEndingEvent(ev, s, victorySlot);
     const tail = ends && otherEnemyCount(ev.enemyOfficer) > 0 ? ' [적 소탕 후 마무리]' : '';
     lines.push(`특수 인접 이벤트(${label}): ${nameOf(ev.actorOfficer)} ↔ ${nameOf(ev.enemyOfficer)}${tail}`);

@@ -1692,7 +1692,82 @@ describe('multi-turn lookahead planner', () => {
     // With a Turn-30 reinforcement wave pending, 관우 should finish off the lone Phase-1 enemy instead of stalling!
     expect(res.best.avgEnemyKills).toBeGreaterThanOrEqual(0.9);
   });
+
+  it('protects ALL 3 simultaneous unlocksMap duel rivals from teammates and steers the actor decisively to the closest one', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 19;
+    const ds = file.subarray(1);
+    ds[0xe194] = 18;
+    ds[0xe195] = 16;
+    ds[0xe198] = 5; // Turn 6/45
+    ds[0xe199] = 45;
+    ds[0x3ad5] = 0b11; // slots 0 (유비), 1 (관우)
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 96;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 9, 9, 1, 16, 2600, 0, 7); // 유비 at center (9,9)
+    putU(1, 1, 13, 9, 6, 17, 2600, 0, 7); // 관우 right next to 3rd duel rival at (14,9)!
+    // Distant enemy commander behind drawbridge
+    putU(15, 10, 9, 1, 7, 17, 2600, 0, 2);
+    // 3 simultaneous unlocksMap duel rivals on West, North, and East of 유비:
+    putU(16, 11, 5, 9, 6, 15, 1200, 0, 2); // West rival (dist 4 from 유비)
+    putU(17, 12, 9, 5, 6, 15, 1200, 0, 2); // North rival (dist 4 from 유비)
+    putU(18, 13, 14, 9, 6, 15, 400, 0, 2); // East rival (dist 5 from 유비, adjacent to 관우, 1-hit killable!)
+    // Regular non-duel grunt nearby 관우
+    putU(19, 14, 13, 11, 1, 15, 1200, 0, 1);
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    const terrain = new Uint8Array(18 * 16);
+    const stageIntel = {
+      duels: [
+        { actorOfficer: 0, enemyOfficer: 11, givesItem: false, defeatsEnemy: true, endsBattle: false, removesCount: 1, unlocksMap: true },
+        { actorOfficer: 0, enemyOfficer: 12, givesItem: false, defeatsEnemy: true, endsBattle: false, removesCount: 1, unlocksMap: true },
+        { actorOfficer: 0, enemyOfficer: 13, givesItem: false, defeatsEnemy: true, endsBattle: false, removesCount: 1, unlocksMap: true },
+      ],
+      victoryOfficer: 10,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 0,
+      hasCombatVictory: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp' as const,
+      treasures: [],
+      adjEvents: [],
+      ambushes: [],
+    };
+
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 500, maxDepth: 3, stageIntel });
+    const oLiu = res.orders.find((o) => o.slot === 0)!;
+    const oGuan = res.orders.find((o) => o.slot === 1)!;
+    // 1) 유비 must decisively move toward one of the 3 rivals (no 3-way tug-of-war staying at (9,9)!)
+    expect(oLiu.tx !== 9 || oLiu.ty !== 9 || oLiu.target === 16 || oLiu.target === 17 || oLiu.target === 18).toBe(true);
+    // 2) 관우 must NOT target or kill the 3rd duel rival (slot 18) even though it's adjacent and 1-hit killable!
+    expect(oGuan.target).not.toBe(18);
+    expect(oGuan.target).not.toBe(17);
+    expect(oGuan.target).not.toBe(16);
+  });
 });
+
 
 
 
