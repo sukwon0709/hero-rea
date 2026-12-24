@@ -2305,6 +2305,86 @@ describe('multi-turn lookahead planner', () => {
     expect(exposed.avgAllyDmg).toBe(0);
     expect(safe.score).toBeGreaterThan(exposed.score);
   });
+
+  it('penalizes leader or frail band face-checking an untriggered area ambush while allowing a healthy frontline tank to open it first', () => {
+    const file = makeFullDump();
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 12;
+    ds[0xe198] = 3;
+    ds[0xe199] = 24;
+    ds[0xe19a] = 0;
+    ds[0x3ad5] = 0b11; // slots 0 (유비) and 1 (관우 tank)
+
+    // Slot 0: 유비 at (5, 5), 100% HP
+    const put = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    put(0, 1, 5, 5, 1, 14, 1000, 7); // 유비
+    put(1, 2, 5, 6, 6, 15, 1200, 7); // 관우 (healthy cavalry tank)
+    put(15, 20, 14, 5, 1, 16, 1500, 2); // sleeping boss at (14, 5)
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 12).fill(0);
+    const stageIntel: StageIntel = {
+      victoryOfficer: 20,
+      defeatOfficer: 1,
+      hasCombatVictory: true,
+      combatVictoryBonusExp: 50,
+      exits: [],
+      ambushes: [{ kind: 'area', officer: 0x400, x1: 7, y1: 0, x2: 15, y2: 11, turn: 0, spawnCount: 3 }],
+      preferredVictory: 'combat-team-exp',
+    };
+
+    const [leaderChecks, tankChecks] = evaluatePlanCandidates(
+      s,
+      terrain,
+      EVOLVED_STRATEGY,
+      [
+        {
+          label: 'leader_face_checks',
+          orders: [
+            { slot: 0, mode: MODE_MOVE_ONLY, target: 255, tx: 8, ty: 5, text: 'leader in' },
+            { slot: 1, mode: MODE_HOLD, target: 255, tx: 5, ty: 6, text: 'tank hold' },
+          ],
+          actions: [],
+          itemActions: [],
+          preMoves: [],
+        },
+        {
+          label: 'tank_opens_cleanly',
+          orders: [
+            { slot: 0, mode: MODE_HOLD, target: 255, tx: 5, ty: 5, text: 'leader hold' },
+            { slot: 1, mode: MODE_MOVE_ONLY, target: 255, tx: 8, ty: 6, text: 'tank in' },
+          ],
+          actions: [],
+          itemActions: [],
+          preMoves: [],
+        },
+      ],
+      1,
+      [101],
+      { stageIntel },
+    );
+    expect(tankChecks.score).toBeGreaterThan(leaderChecks.score + 100_000);
+  });
 });
 
 
