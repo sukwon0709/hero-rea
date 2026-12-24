@@ -415,6 +415,108 @@ function pickSafeSupportStep(
 }
 
 /**
+ * Computes a boss-breakthrough order during `inFinish` that avoids MAIN.EXE's side-grunt distraction bug:
+ * - In MAIN.EXE (`evaluateCell`), `MODE_MOVE` only adds +30 influence to the forward approach cell while any
+ *   side grunt in range scores +60..+90 physical attack, hijacking boss rushes at the frontline!
+ * - When `u` can strike `cmd` this turn -> emit `MODE_MOVE` targeting `cmd.slot` to attack immediately.
+ * - When `u` CANNOT strike `cmd` this turn -> emit `MODE_MOVE_ONLY` along the walkable `cmdDistMap` downhill
+ *   gradient so `u` sprints full speed straight toward `cmd` past distracting side grunts!
+ * - When a corridor/gate enemy physically blocks forward progress -> target that exact blocker (`차단병 돌파 격파`).
+ */
+function pickBossMarchOrder(
+  u: BattleUnit,
+  cmd: BattleUnit,
+  s: BattleState,
+  terrain: Uint8Array,
+  occupied: Set<number>,
+  claimed: Set<number>,
+  cmdDistMap: Int16Array | null,
+  attackLabel: string,
+): Order {
+  const cells = reachableCells(u, s, terrain, occupied, claimed);
+  const myReach = classReach(u.cls);
+  const canCastOff =
+    u.mp >= 4 &&
+    castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable).some((t) => t <= 14);
+  const strikeReach = Math.max(myReach, canCastOff ? (u.cls === CLASS_SORCERER ? 3 : 2) : 0);
+  const canStrikeCmd = strikeReach > 0 && cells.some((c) => dist(c, cmd) <= strikeReach);
+  if (canStrikeCmd) {
+    return {
+      slot: u.slot,
+      mode: MODE_MOVE,
+      target: cmd.slot,
+      tx: cmd.x,
+      ty: cmd.y,
+      text: `${u.name}: ${attackLabel} → ${cmd.name}`,
+    };
+  }
+  const costAt = (x: number, y: number, idx: number): number => {
+    if (cmdDistMap && cmdDistMap[idx] < EXIT_UNREACHABLE) return cmdDistMap[idx];
+    return dist({ x, y }, cmd);
+  };
+  const curCost = costAt(u.x, u.y, u.y * s.width + u.x);
+  const curManh = dist(u, cmd);
+  let bestStep: { x: number; y: number; idx: number } | null = null;
+  let bestCost = curCost;
+  let bestManh = curManh;
+  let bestDef = -1;
+  for (const c of cells) {
+    if (c.x === u.x && c.y === u.y) continue;
+    const cc = costAt(c.x, c.y, c.idx);
+    const cm = dist(c, cmd);
+    const def = terrainDefence(terrain[c.idx]) === 0xff ? 0 : terrainDefence(terrain[c.idx]);
+    const better =
+      cc < bestCost ||
+      (cc === bestCost && cm < bestManh) ||
+      (cc === bestCost && cm === bestManh && bestStep !== null && def > bestDef);
+    if (better && (cc < curCost || cm < curManh)) {
+      bestStep = c;
+      bestCost = cc;
+      bestManh = cm;
+      bestDef = def;
+    }
+  }
+  if (bestStep) {
+    claimed.add(bestStep.idx);
+    return {
+      slot: u.slot,
+      mode: MODE_MOVE_ONLY,
+      target: NONE,
+      tx: bestStep.x,
+      ty: bestStep.y,
+      text: `${u.name}: 보스 돌파 행군 (${bestStep.x},${bestStep.y})`,
+    };
+  }
+  // Corridor/gate is plugged: strike the enemy directly blocking the path to `cmd`!
+  const movePts = CLASS_MOVE[u.cls] ?? 4;
+  const gateBlocker = s.enemies
+    .filter((e) => {
+      if (e.slot === cmd.slot) return false;
+      const ec = costAt(e.x, e.y, e.y * s.width + e.x);
+      return ec < curCost && dist(u, e) <= movePts + Math.max(1, strikeReach);
+    })
+    .sort((a, b) => costAt(a.x, a.y, a.y * s.width + a.x) - costAt(b.x, b.y, b.y * s.width + b.x) || ratio(a) - ratio(b))[0];
+  if (gateBlocker) {
+    return {
+      slot: u.slot,
+      mode: MODE_MOVE,
+      target: gateBlocker.slot,
+      tx: gateBlocker.x,
+      ty: gateBlocker.y,
+      text: `${u.name}: 차단병 돌파 격파 → ${gateBlocker.name}`,
+    };
+  }
+  return {
+    slot: u.slot,
+    mode: MODE_MOVE,
+    target: cmd.slot,
+    tx: cmd.x,
+    ty: cmd.y,
+    text: `${u.name}: ${attackLabel} → ${cmd.name}`,
+  };
+}
+
+/**
  * Computes safe non-killing EXP farming potential for the current squad:
  * - `hasBand`: an alive 군악대 (CLASS_BAND) can recharge MP indefinitely in a '+' cross.
  * - `farmableMp`: total current MP across `needsExp` units that have a castable non-killing EXP tactic
@@ -811,6 +913,9 @@ function rolloutStepOrders(
   vipSlot: number = NONE,
   safeFarmEligible = false,
   exitTarget: { x: number; y: number } | null = null,
+  cmdDistMap: Int16Array | null = null,
+  initCmdX: number = -1,
+  initCmdY: number = -1,
 ): Order[] {
   const base = decide(bs, terrain, strategy);
   const mobile = bs.enemies.filter((e) => !isSleepingEnemy(e));
@@ -921,6 +1026,8 @@ function rolloutStepOrders(
       const finOccupied = new Set([...bs.bySlot.values()].map((x) => x.y * bs.width + x.x));
       const finClaimed = new Set<number>();
       const finCentroid = squadRearCentroid(bs);
+      const activeCmdMap =
+        cmdDistMap && Math.abs(cmd.x - initCmdX) + Math.abs(cmd.y - initCmdY) <= 1 ? cmdDistMap : null;
       for (const u of bs.ours) {
         if (u.slot === exitRunnerSlot) continue;
         if (hasMpOverflowRisk(u)) continue;
@@ -980,14 +1087,7 @@ function rolloutStepOrders(
           }
           continue;
         }
-        bySlot.set(u.slot, {
-          slot: u.slot,
-          mode: MODE_MOVE,
-          target: cmd.slot,
-          tx: cmd.x,
-          ty: cmd.y,
-          text: `${u.name}: 마무리 보스 집중 → ${cmd.name}`,
-        });
+        bySlot.set(u.slot, pickBossMarchOrder(u, cmd, bs, terrain, finOccupied, finClaimed, activeCmdMap, '마무리 보스 집중'));
       }
     }
     return bs.ours.map((u) => bySlot.get(u.slot)!);
@@ -1524,12 +1624,16 @@ function runSingleRollout(
     (snap.initHasBand && snap.initFarmableBandPotential > 0) ||
     (snap.initPlayerCount >= 2 && snap.initFarmableMp >= 12) ||
     snap.initChipFarmReady;
+  const hasFutureTurnAmbushSnap = Boolean(
+    intel?.ambushes?.some((a) => a.kind === 'turn' && (a.turn === 0 || a.turn > snap.turn + 1)),
+  );
   const snapSafeFarmEligible =
     strategy.farming &&
     !snapInFinish &&
     snap.turnLimit > 0 &&
     snapRemaining >= snapDynamicFinish + 2 &&
     !snap.hasAreaAmbush &&
+    !hasFutureTurnAmbushSnap &&
     activeTreasures.length === 0 &&
     !snap.imminentReinforcement &&
     snap.initEnemyCount <= Math.max(1, fp.spareEnemies) &&
@@ -1556,6 +1660,7 @@ function runSingleRollout(
   let vipDied = false;
   let turnsSimulated = 0;
   let hitTurnLimit = false;
+  const initHasVictoryUnit = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;
 
   const checkFlags = () => {
     if (hasLeader && units[snap.leader].status !== Status.Field) {
@@ -1566,7 +1671,7 @@ function runSingleRollout(
       vipDied = true;
       vipMinHpRatio = 0;
     }
-    const cmdDead = snap.victorySlot < UNIT_SLOTS && units[snap.victorySlot].status !== Status.Field;
+    const cmdDead = initHasVictoryUnit && units[snap.victorySlot].status !== Status.Field;
     let aliveEnemies = 0;
     for (let i = PLAYER_SLOTS; i < UNIT_SLOTS; i++) {
       if (units[i].status === Status.Field) aliveEnemies++;
@@ -1902,6 +2007,9 @@ function runSingleRollout(
         snap.vipSlot,
         snapSafeFarmEligible,
         snap.exitTarget,
+        snap.cmdDistMap,
+        snap.initCmdX,
+        snap.initCmdY,
       );
       actions = decideActions(bs, strategy, orders, snap.vipSlot);
       itemActions = decideItemActions(bs, orders, actions, snap.vipSlot);
@@ -2117,12 +2225,16 @@ function runSingleRollout(
     (hasAliveBand && snap.initFarmableBandPotential > 0) ||
     (snap.initPlayerCount >= 2 && snap.initFarmableMp >= 12) ||
     snap.initChipFarmReady;
+  const hasFutureTurnAmbush = Boolean(
+    intel?.ambushes?.some((a) => a.kind === 'turn' && (a.turn === 0 || a.turn > snap.turn + 1)),
+  );
   const safeFarmingWindow =
     strategy.farming &&
     !inFinish &&
     snap.turnLimit > 0 &&
     remaining >= dynamicFinishTurns + 2 &&
     !snap.hasAreaAmbush &&
+    !hasFutureTurnAmbush &&
     activeTreasures.length === 0 &&
     !snap.imminentReinforcement &&
     hasFarmResource &&
@@ -2425,10 +2537,10 @@ function runSingleRollout(
         // never let half the squad camp on forests while only 2 units march!
         if (inFinish && endCmd) {
           progressScore =
-            -endSumWalkCmdDist * (finalCrunch ? 1_100 : 800) -
-            endMinWalkCmdDist * 1_600 +
+            -endSumWalkCmdDist * (finalCrunch ? 1_600 : 1_250) -
+            endMinWalkCmdDist * 2_200 +
             (1 - ratio(endCmd)) * (finalCrunch ? 170_000 : 110_000) +
-            bossDmg * (finalCrunch ? 36 : 22);
+            bossDmg * (finalCrunch ? 36 : 24);
           // Dual-victory emergency fallback: when the boss is unreachable OR still healthy as we reach
           // the point-of-no-return for escaping, strongly steer the exit runner along the true walkable
           // Dijkstra path (`exitDistMap`) so obstacles never trap the runner in a Manhattan cul-de-sac!
@@ -2455,7 +2567,7 @@ function runSingleRollout(
                     (remaining <= 3 && ratio(endCmd) > 0.25));
                 if (bossTooSlow) {
                   // Cancel runner's own pull toward the boss so runner sprints cleanly around obstacles to exit!
-                  const runnerCmdWeight = ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 800) : 0;
+                  const runnerCmdWeight = ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_600 : 1_250) : 0;
                   progressScore += cmdDistOf(runner) * runnerCmdWeight - exitDist * 3_500;
                 }
               }
@@ -2611,13 +2723,13 @@ function runSingleRollout(
   score -= allyDeaths * (finalCrunch ? 95_000 : 150_000);
   // In finish breakthrough (and especially final 4 turns), never let low-HP fear pull fighters 15 tiles away from the boss!
   score -= woundedAllyPenalty * (finalCrunch ? 0 : inFinish ? 0.25 : 1.0);
-  score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (finalCrunch ? 300 : 3_000) : 7_500);
+  score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (finalCrunch ? 200 : 800) : 7_500);
   const initHasBoss = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;
   const initNonBossCount = Math.max(0, snap.initEnemyCount - (initHasBoss ? 1 : 0));
   if (inFinish) {
-    // Boss damage is already rewarded heavily in progressScore (+22..+36/HP); keep non-boss damage minimal so
-    // the squad never gets distracted killing archers/guards instead of finishing the enemy commander!
-    score += nonBossDmg * (finalCrunch ? 0.2 : 2.5) + bossDmg * 8.0 - allyDmg * (finalCrunch ? 1.5 : 3.5);
+    // Boss damage is already rewarded heavily in progressScore (+24..+36/HP); keep non-boss damage minimal so
+    // the squad never gets distracted killing side grunts instead of marching through to finish the enemy commander!
+    score += nonBossDmg * (finalCrunch ? 0.15 : 0.6) + bossDmg * 8.0 - allyDmg * (finalCrunch ? 1.5 : 3.5);
   } else if (safeFarmingWindow) {
     score -= allyDmg * 10.5;
   } else if (strategy.farming && initNonBossCount >= 1) {
@@ -2637,8 +2749,8 @@ function runSingleRollout(
   // MP conservation: breaks ties cleanly in favor of 0-MP melee kills while never blocking high-value 소용돌이/heals!
   score -= mpSpent * (safeFarmingWindow ? 10 : 35);
 
-  const expWeight = safeFarmingWindow ? 185 : strategy.farming && !inFinish ? 140 : finalCrunch ? 2 : 25;
-  const lvWeight = safeFarmingWindow ? 6_000 : strategy.farming && !inFinish ? 5_200 : finalCrunch ? 100 : 900;
+  const expWeight = safeFarmingWindow ? 185 : strategy.farming && !inFinish ? 140 : finalCrunch ? 2 : 6;
+  const lvWeight = safeFarmingWindow ? 6_000 : strategy.farming && !inFinish ? 5_200 : finalCrunch ? 80 : 250;
   score += weightedExpGained * expWeight + levelsGained * lvWeight;
   score += posScore + progressScore - stallPenalty - itemsCost;
 
@@ -2829,7 +2941,7 @@ function unitTacticChoices(
   terrain: Uint8Array | null = null,
   items?: ItemLookup,
   vipSlot: number = NONE,
-  finalCrunch: boolean = false,
+  suppressExpFarm: boolean = false,
 ): (TacticAction | null)[] {
   const out: (TacticAction | null)[] = [null];
   if (order.mode === MODE_MOVE_ONLY || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) return out;
@@ -2941,7 +3053,7 @@ function unitTacticChoices(
   // 2b) Morale-drop tactics (#18 견제 / #19 도발 / #20 위압) — used by cavalry, infantry, bandits & casters:
   //     Always grants +8 EXP, drops enemy morale (can rout low-morale foes cleanly in active combat),
   //     and during late-battle safe farming guards e.morale > 45 so we never accidentally rout the last spared enemy!
-  //     In finalCrunch (<=4 turns left), combat units ONLY cast morale-drop when it instantly routs a target!
+  //     When suppressExpFarm (inFinish) is active, combat units ONLY cast morale-drop when it instantly routs a target!
   const moraleDrops = avail.filter((t) => t >= 18 && t <= 20).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
   if (moraleDrops.length && !meleeKillHere) {
     const myReach = classReach(u.cls);
@@ -2966,7 +3078,7 @@ function unitTacticChoices(
         });
       if (targets.length) {
         const tgt = targets[0];
-        if (finalCrunch && !isSupport && tgt.morale > routThresh) continue;
+        if (suppressExpFarm && !isSupport && tgt.morale > routThresh) continue;
         // During active combat, only offer morale drop if it can rout cleanly, targets an out-of-melee-reach enemy,
         // or the caster is a support/caster or farming (avoid cluttering frontline melee turn when standing adjacent)
         if (!inActiveFight || tgt.morale <= routThresh || dist(u, tgt) > myReach || strategy.farming) {
@@ -2984,10 +3096,10 @@ function unitTacticChoices(
   }
 
   // 3) Guaranteed +8 EXP area heal / +12 support heal when farming:
-  //    During active combat (or finalCrunch), never let frontline melee heroes (관우/장비) skip their attack/kill to cast +8 EXP 격려!
+  //    During active combat (or inFinish/suppressExpFarm), never let frontline melee heroes (관우/장비) skip marching/attacking to cast +8 EXP 격려!
   const allowFrontlineMoraleFarm =
     isSupport ||
-    (!finalCrunch && (!inActiveFight || (!meleeKillHere && (u.cls === CLASS_SORCERER || minEnemyDist(s, u) > 2))));
+    (!suppressExpFarm && (!inActiveFight || (!meleeKillHere && (u.cls === CLASS_SORCERER || minEnemyDist(s, u) > 2))));
   if (strategy.farming && needsExp(u)) {
     const areaHeals = avail.filter((t) => t >= 30 && t <= 35).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
     if (areaHeals.length && allowFrontlineMoraleFarm) {
@@ -3347,6 +3459,7 @@ function unitOrderChoices(
   vipSlot: number = NONE,
   exitDistMap: Int16Array | null = null,
   exitTarget: { x: number; y: number } | null = null,
+  cmdDistMap: Int16Array | null = null,
 ): Order[] {
   const choices: Order[] = [];
   const seen = new Set<string>();
@@ -3436,12 +3549,16 @@ function unitOrderChoices(
   const remaining = s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity;
   const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
   const isProtected = u.slot === s.leader || u.slot === vipSlot;
-  const finishFighterCrunch = inFinish && remaining <= 6 && !isProtected && !isSupport;
   const mixedAggro = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
   const imminentReinforce = Boolean(hasImminentTurnAmbush(stageIntel, s.turn, 5));
   const isolateSleeping = !inFinish && (mixedAggro || imminentReinforce);
 
   const commander = s.enemies.find((e) => e.slot === victorySlot) ?? s.enemies.find((e) => e.slot === ENEMY_COMMANDER);
+  const finishFighterCrunch =
+    inFinish &&
+    !isProtected &&
+    !isSupport &&
+    (remaining <= 6 || Boolean(commander && dist(u, commander) > Math.max(1, classReach(u.cls))));
   const nonBossAll = s.enemies.filter((e) => e.slot !== victorySlot);
   const sweepFirst = farming && !inFinish && nonBossAll.length >= 1;
 
@@ -3547,6 +3664,13 @@ function unitOrderChoices(
         text: `${u.name}: 보스 보존 이동 (${stepAway.x},${stepAway.y})`,
       });
     }
+  }
+
+  // During inFinish, emit a side-grunt-immune breakthrough march (MODE_MOVE_ONLY along walkable cmdDistMap)
+  // or direct corridor-blocker strike so MAIN.EXE's evaluateCell (+70 side grunt phys > +30 approach) never stalls the boss rush!
+  if (inFinish && commander && !isSupport && (!isProtected || ratio(u) >= 0.45)) {
+    const march = pickBossMarchOrder(u, commander, s, terrain, occupied, new Set<number>(), cmdDistMap, '보스 집중 돌파');
+    add(march);
   }
 
   // Active healer & band escort movement candidates:
@@ -4020,6 +4144,7 @@ function buildMacroPlans(
   vipSlot: number = NONE,
   exitDistMap: Int16Array | null = null,
   exitTarget: { x: number; y: number } | null = null,
+  cmdDistMap: Int16Array | null = null,
 ): CandidatePlan[] {
   const plans: CandidatePlan[] = [];
   const seen = new Set<string>();
@@ -4297,6 +4422,9 @@ function buildMacroPlans(
     (!leader || (ratio(leader) >= 0.72 && (leader.flags & UnitFlag.Confused) === 0)) &&
     (!vipUnitMacro || (ratio(vipUnitMacro) >= 0.72 && (vipUnitMacro.flags & UnitFlag.Confused) === 0)) &&
     !s.ours.some((u) => (u.flags & UnitFlag.Confused) !== 0 || ratio(u) < 0.55);
+  const hasFutureTurnAmbushMacro = Boolean(
+    stageIntel?.ambushes?.some((a) => a.kind === 'turn' && (a.turn === 0 || a.turn > s.turn + 1)),
+  );
   const safeFarmAtTurn0 =
     strategy.farming &&
     !inFinish &&
@@ -4304,6 +4432,7 @@ function buildMacroPlans(
     s.turnLimit > 0 &&
     remaining >= dynFinishMacro + 2 &&
     !hasAreaAmbushMacro &&
+    !hasFutureTurnAmbushMacro &&
     !hasUncollectedTreasure &&
     !imminentReinforceEarly &&
     hasFarmResMacro &&
@@ -5096,14 +5225,7 @@ function buildMacroPlans(
         }
         return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 지원 대기` };
       }
-      return {
-        slot: u.slot,
-        mode: MODE_MOVE,
-        target: cmd.slot,
-        tx: cmd.x,
-        ty: cmd.y,
-        text: `${u.name}: 마무리 총돌격 → ${cmd.name}`,
-      };
+      return pickBossMarchOrder(u, cmd, s, terrain, occupied, allOutClaimed, cmdDistMap, '마무리 총돌격');
     });
     push('전원 보스 총돌격', allOutOrders);
   }
@@ -5532,6 +5654,7 @@ export function planTurn(
     snap.vipSlot,
     snap.exitDistMap,
     snap.exitTarget,
+    snap.cmdDistMap,
   );
   const scored: { plan: CandidatePlan; eval: RolloutSummary; sig: string }[] = [];
   const seenSig = new Set<string>();
@@ -5627,6 +5750,7 @@ export function planTurn(
           snap.vipSlot,
           snap.exitDistMap,
           snap.exitTarget,
+          snap.cmdDistMap,
         );
         for (const ch of choices) {
           if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
@@ -5650,8 +5774,7 @@ export function planTurn(
           curPlan.orders[idx].mode === MODE_MOVE_ONLY
             ? { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 현위치 책략 시전` }
             : curPlan.orders[idx];
-        const finalCrunchPlan = inFinish && (s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity) <= 4;
-        const tacChoices = unitTacticChoices(s, u, standOrder, st, snap.terrain, snap.items, snap.vipSlot, finalCrunchPlan);
+        const tacChoices = unitTacticChoices(s, u, standOrder, st, snap.terrain, snap.items, snap.vipSlot, inFinish);
         if (tacChoices.length > 1) {
           for (const tac of tacChoices) {
             if (nowMs() >= untilMs) return { plan: curPlan, eval: curEval };
@@ -5723,12 +5846,12 @@ export function planTurn(
       snap.vipSlot,
       snap.exitDistMap,
       snap.exitTarget,
+      snap.cmdDistMap,
     );
     for (const o of orderChoices.slice(1, maxMoves)) {
       moves.push({ order: o, tactic: o.mode === MODE_MOVE_ONLY ? null : curTac, item: curItem, preMove: null });
     }
-    const finalCrunchPair = inFinish && (s.turnLimit > 0 ? s.turnLimit - (s.turn + 1) : Infinity) <= 4;
-    const tacChoices = unitTacticChoices(s, u, curOrder, st, snap.terrain, snap.items, snap.vipSlot, finalCrunchPair);
+    const tacChoices = unitTacticChoices(s, u, curOrder, st, snap.terrain, snap.items, snap.vipSlot, inFinish);
     for (const t of tacChoices.slice(1, 3)) {
       if (t) moves.push({ order: curOrder, tactic: t, item: null, preMove: null });
     }

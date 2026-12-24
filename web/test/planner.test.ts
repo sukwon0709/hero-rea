@@ -1528,7 +1528,172 @@ describe('multi-turn lookahead planner', () => {
     const oGuan = res.orders.find((o) => o.slot === 1)!;
     expect(oGuan.target === 15 || oGuan.tx > 6).toBe(true);
   });
+
+  it('uses MODE_MOVE_ONLY boss breakthrough march during inFinish so fighters sprint past adjacent side grunts toward a distant boss', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 16;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 16;
+    ds[0xe198] = 39; // Turn 40/45 (remaining 5 -> inFinish)
+    ds[0xe199] = 45;
+    ds[0x3ad5] = 0b11; // slots 0, 1
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 96;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 2, 13, 1, 16, 2400, 0, 7); // 유비 safe
+    putU(1, 1, 8, 12, 6, 17, 2600, 0, 7); // 관우 (cavalry, move 6)
+    putU(15, 10, 8, 2, 7, 17, 900, 0, 2); // Distant enemy commander 10 tiles north (>1 move away)
+    putU(16, 11, 9, 12, 1, 15, 1800, 0, 2); // Adjacent side grunt right next to 관우 (would hijack MODE_MOVE!)
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    const terrain = new Uint8Array(16 * 16);
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 450, maxDepth: 3 });
+    const oGuan = res.orders.find((o) => o.slot === 1)!;
+    // Must sprint north toward the distant commander via MODE_MOVE_ONLY (4) instead of getting hijacked by adjacent grunt!
+    expect(oGuan.mode).toBe(4);
+    expect(oGuan.ty).toBeLessThanOrEqual(8);
+  });
+
+  it('suppresses non-lethal #18 견제 and #21 격려 on combat fighters across ALL of inFinish (even when remaining > 4)', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 17;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 16;
+    ds[0xe198] = 36; // Turn 37/45 (remaining = 8 > 4, but inFinish active with finishTurns: 10)
+    ds[0xe199] = 45;
+    ds[0x3ad5] = 0b111; // slots 0, 1, 2
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 96;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 2, 13, 1, 16, 2400, 0, 7); // 유비 safe
+    putU(1, 1, 8, 11, 6, 17, 2600, 20, 7); // 관우 with #18 견제 & #21 격려
+    putU(2, 2, 9, 11, 6, 17, 2600, 20, 7); // 장비 with #18 견제 & #21 격려
+    putU(15, 10, 8, 2, 7, 17, 1200, 0, 2); // Distant commander 9 tiles north
+    putU(16, 11, 10, 11, 1, 15, 1800, 0, 2); // Healthy high-morale grunt in #18 range
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    s.learnTable[18 * 19 + 6] = 1; // #18 견제
+    s.learnTable[21 * 19 + 6] = 1; // #21 격려
+    // Slightly lower morale on slot 1 so #21 격려 would normally be castable for +8 EXP
+    s.bySlot.get(1)!.morale = 80;
+
+    const terrain = new Uint8Array(16 * 16);
+    const strat = { ...EVOLVED_STRATEGY, farmingParams: { ...(EVOLVED_STRATEGY.farmingParams ?? {}), finishTurns: 10 } };
+    const res = planTurn(s, terrain, strat, { budgetMs: 450, maxDepth: 3 });
+    // Neither fighter should waste Turn 37 on non-lethal #18 견제 or +8 EXP #21 격려!
+    expect(res.actions.some((a) => (a.slot === 1 || a.slot === 2) && (a.tactic === 18 || a.tactic === 21))).toBe(false);
+    // Both fighters should march north toward the boss (no MODE_HOLD stalling!)
+    const o1 = res.orders.find((o) => o.slot === 1)!;
+    const o2 = res.orders.find((o) => o.slot === 2)!;
+    expect(o1.ty).toBeLessThan(11);
+    expect(o2.ty).toBeLessThan(11);
+  });
+
+  it('does not stall in safeFarmingWindow when a future turn-based reinforcement wave is pending', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 18;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 14;
+    ds[0xe198] = 24; // Turn 25/45 (plenty of turns left, Turn 30 reinforcements pending!)
+    ds[0xe199] = 45;
+    ds[0x3ad5] = 0b111; // slots 0, 1, 2
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lvl: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = 0x20;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 96;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lvl;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+
+    putU(0, 0, 4, 8, 1, 15, 2400, 0, 7); // 유비
+    putU(1, 1, 6, 7, 6, 16, 2600, 0, 7); // 관우 adjacent to last Phase-1 enemy
+    putU(2, 2, 5, 8, 12, 13, 1600, 20, 7); // 미축 band with #21 격려
+    putU(16, 11, 7, 7, 1, 14, 350, 0, 2); // Lone remaining Phase-1 enemy (slot 16, non-commander, killable in 1 hit)
+
+    const s = parseState(file)!;
+    s.learnTable.fill(0xff);
+    s.learnTable[21 * 19 + 12] = 1;
+    s.bySlot.get(0)!.morale = 80;
+
+    const terrain = new Uint8Array(14 * 14);
+    const stageIntel = {
+      duels: [],
+      victoryOfficer: null,
+      defeatOfficer: null,
+      combatVictoryBonusExp: 0,
+      hasCombatVictory: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp' as const,
+      treasures: [],
+      adjEvents: [],
+      ambushes: [{ kind: 'turn' as const, officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 30, spawnCount: 15 }],
+    };
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 400, maxDepth: 3, stageIntel });
+    // With a Turn-30 reinforcement wave pending, 관우 should finish off the lone Phase-1 enemy instead of stalling!
+    expect(res.best.avgEnemyKills).toBeGreaterThanOrEqual(0.9);
+  });
 });
+
 
 
 
