@@ -488,6 +488,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
   let hasTargetDefeatedVictory = false;
 
   const ourOfficers = new Set(s.ours.map((u) => u.officer));
+  const allAllyOfficers = new Set(
+    [...s.bySlot.values()].filter((u) => u.slot < 15).map((u) => u.officer),
+  );
   const enemyOfficers = new Set(s.enemies.map((u) => u.officer));
   let inferredVictoryOfficer: number | null = victoryOfficer;
   let hasRoutVictoryTrigger = false;
@@ -504,7 +507,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       const isVictory = directVictory || leaveVictory;
       if (!isVictory) continue;
       if (r.trigger === 7) hasRoutVictoryTrigger = true;
-      else if ((r.trigger === 6 || r.trigger === 11) && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
+      else if ((r.trigger === 6 || r.trigger === 11) && (r.p1 === 0x400 || allAllyOfficers.has(r.p1))) {
         hasExitVictoryTrigger = true;
       } else if (r.trigger === 12 && inferredVictoryOfficer === null && enemyOfficers.has(r.p1)) {
         inferredVictoryOfficer = r.p1;

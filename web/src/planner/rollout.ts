@@ -359,16 +359,28 @@ function rolloutStepOrders(
         ),
     );
     const foeMeleeCounterRisk =
-      Boolean(foe && (foe.flags & UnitFlag.Confused) === 0 && classReach(foe.cls) === 1 && ratio(foe) < 0.55);
+      Boolean(foe && (foe.flags & UnitFlag.Confused) === 0 && classReach(foe.cls) === 1);
+    const bandsWantMutualBatteryRoll =
+      bands.length >= 2 &&
+      bands.every(
+        (b) =>
+          needsExp(b) &&
+          castableTactics({ cls: b.cls, level: b.level } as Parameters<typeof castableTactics>[0], 32, bs.learnTable).some(
+            (t) => t >= 30 && t <= 35,
+          ),
+      );
     const bandAnchors: { slot: number; x: number; y: number; stepped: boolean }[] = [];
     for (let bi = 0; bi < bands.length; bi++) {
       const b = bands[bi];
       let ax = b.x;
       let ay = b.y;
       let stepped = false;
-      const tooCloseToOtherBand = bandAnchors.some((prev) => Math.abs(prev.x - b.x) + Math.abs(prev.y - b.y) <= 2);
+      const alreadyPaired = bandsWantMutualBatteryRoll && bandAnchors.some((prev) => Math.abs(prev.x - b.x) + Math.abs(prev.y - b.y) === 1);
+      const wantPairStep = bandsWantMutualBatteryRoll && bandAnchors.length > 0 && !alreadyPaired;
+      const tooCloseToOtherBand =
+        !bandsWantMutualBatteryRoll && bandAnchors.some((prev) => Math.abs(prev.x - b.x) + Math.abs(prev.y - b.y) <= 2);
       const wantCloser = bi === 0 && Boolean(foe && anyDebuffFarmerRoll && dist(b, foe) > 2);
-      if (wantCloser || tooCloseToOtherBand) {
+      if (wantCloser || wantPairStep || tooCloseToOtherBand) {
         const bCells = reachableCells(b, bs, terrain, occupiedRoll, claimedRoll);
         const safeB = bCells
           .filter((c) => !foe || dist(c, foe) >= 2)
@@ -381,6 +393,9 @@ function rolloutStepOrders(
                   wantCloser && foe && Math.abs(x.x - foe.x) === 1 && Math.abs(x.y - foe.y) === 1 ? 38 : 0;
                 const sepBonus = bandAnchors.reduce((acc, prev) => {
                   const pd = Math.abs(prev.x - x.x) + Math.abs(prev.y - x.y);
+                  if (bandsWantMutualBatteryRoll) {
+                    return acc + (pd === 1 ? 65 : pd === 2 ? -25 : -pd * 12);
+                  }
                   return acc + (pd >= 3 && pd <= 5 ? 30 : pd <= 2 ? -55 : -Math.max(0, pd - 6) * 4);
                 }, 0);
                 return diag2 + sepBonus - (wantCloser && foe ? Math.abs(dist(x, foe) - 2) * 14 : 0);
@@ -1586,6 +1601,13 @@ function runSingleRollout(
   const finalCrunch = inFinish && snap.turnLimit > 0 && remaining <= 5;
   const urgentPush = inFinish || (snap.turnLimit > 0 && remaining <= dynamicFinishTurns + 3);
   const hasFutureTurnAmbush = snap.hasFutureTurnAmbush;
+  const hasAreaFarmer = snap.playerSlots.some((slot) => {
+    const u = units[slot];
+    if (u.status !== Status.Field) return false;
+    const o = officers[u.officer];
+    if (!needsExp({ level: o.level, intel: o.intel })) return false;
+    return castableTactics(o, Math.max(u.mp, hasAliveBand ? 16 : u.mp), snap.learn).some((t) => t >= 30 && t <= 35);
+  });
   const safeFarmingWindow =
     strategy.farming &&
     !inFinish &&
@@ -1597,7 +1619,7 @@ function runSingleRollout(
     !snap.imminentReinforcement &&
     hasFarmResource &&
     snap.initEnemyCount <= Math.max(1, fp.spareEnemies) &&
-    snap.initCmdDist < 12 &&
+    (snap.initCmdDist < 12 || hasAreaFarmer) &&
     leaderMinHpRatio >= 0.65 &&
     vipMinHpRatio >= 0.65 &&
     allyDeaths === 0 &&
@@ -1872,12 +1894,27 @@ function runSingleRollout(
       }
     }
     if (safeFarmingWindow && bands.length >= 2) {
-      // Encourage 2-3 군악대 to spread >=3 tiles apart so their '+' crosses stay disjoint (8..12 simultaneous recharges!)
+      // Two Lv.24+ 군악대 (both knowing #30..#35) at dist===1 mutually recharge each other's MP infinitely (+Lv/10+1/turn)
+      // while feeding 6 adjacent farmers; <Lv.24 bands (without #30) spread >=3 tiles apart for disjoint '+' crosses (8 recharges).
       for (let i = 0; i < bands.length; i++) {
         for (let j = i + 1; j < bands.length; j++) {
           const bDist = dist(bands[i], bands[j]);
-          if (bDist <= 2) posScore -= (3 - bDist) * 1_600;
-          else if (bDist <= 5) posScore += 900;
+          const bothAreaBands =
+            (needsExp(bands[i]) || needsExp(bands[j])) &&
+            castableTactics({ cls: bands[i].cls, level: bands[i].level } as Parameters<typeof castableTactics>[0], 32, snap.learn).some(
+              (t) => t >= 30 && t <= 35,
+            ) &&
+            castableTactics({ cls: bands[j].cls, level: bands[j].level } as Parameters<typeof castableTactics>[0], 32, snap.learn).some(
+              (t) => t >= 30 && t <= 35,
+            );
+          if (bothAreaBands) {
+            if (bDist === 1) posScore += 2_200;
+            else if (bDist === 2) posScore -= 1_200;
+            else if (bDist <= 5) posScore += 900;
+          } else {
+            if (bDist <= 2) posScore -= (3 - bDist) * 1_600;
+            else if (bDist <= 5) posScore += 900;
+          }
         }
       }
     }
@@ -2132,6 +2169,29 @@ function runSingleRollout(
       switchApproachScore += (bestStart - bestEnd) * 4_500;
     }
   }
+  const phaseAmbushes = bossNotSpawnedYet && !won ? (intel?.ambushes ?? []).filter((a) => a.kind === 'area') : [];
+  if (phaseAmbushes.length > 0) {
+    for (const amb of phaseAmbushes) {
+      const ax = Math.floor((amb.x1 + amb.x2) / 2);
+      const ay = Math.floor((amb.y1 + amb.y2) / 2);
+      let bestStart = 999;
+      let bestEnd = 999;
+      for (const ps of snap.playerSlots) {
+        const pu = units[ps];
+        const su = snap.units[ps];
+        if (pu.status !== Status.Field) continue;
+        const offId = snap.officerIds[su.officer];
+        if (amb.officer !== 0x400 && amb.officer !== offId) continue;
+        const sd = Math.abs(su.x - ax) + Math.abs(su.y - ay);
+        const ed = Math.abs(pu.x - ax) + Math.abs(pu.y - ay);
+        if (sd < bestStart) bestStart = sd;
+        if (ed < bestEnd) bestEnd = ed;
+      }
+      if (bestStart < 999 && bestEnd < 999) {
+        switchApproachScore += (bestStart - bestEnd) * 4_500;
+      }
+    }
+  }
   score +=
     normalDuels * 55_000 +
     readyFinishDuels * 65_000 +
@@ -2203,7 +2263,7 @@ function runSingleRollout(
       if (inFinish || !healthyTeam) desiredWin = true;
     } else if (safeFarmingWindow || prematureFarmEnd) {
       // Discourage ending 10+ turns early while safe band/caster EXP farming is active (victory bonus waits cleanly for inFinish!)
-      score -= 22_000;
+      score -= 60_000;
       prematureEnd = true;
     } else if (prematureBossKill) {
       // Do NOT reward early boss kills while non-boss enemies remain to be routed for team EXP!
@@ -2221,7 +2281,7 @@ function runSingleRollout(
       desiredWin = !strategy.farming;
     }
   } else if (safeFarmingWindow) {
-    score += 32_000;
+    score += 45_000;
   }
 
   const initHasBoss = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;

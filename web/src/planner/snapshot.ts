@@ -682,11 +682,14 @@ export function buildSnapshot(
     u.mp = bu.mp;
 
     if (bu.slot < PLAYER_SLOTS) {
-      playerSlots.push(bu.slot);
-      initPlayerHp += o.hp;
-      initPlayerMp += bu.mp;
-      initPlayerCount++;
-      initExpTotal.set(bu.slot, o.level * 100 + o.exp);
+      const isControlled = controlledMask === 0 || (controlledMask & (1 << bu.slot)) !== 0;
+      if (isControlled) {
+        playerSlots.push(bu.slot);
+        initPlayerHp += o.hp;
+        initPlayerMp += bu.mp;
+        initPlayerCount++;
+        initExpTotal.set(bu.slot, o.level * 100 + o.exp);
+      }
       if (bu.slot === s.leader) initLeaderHp = Math.max(1, maxHp(o));
     } else {
       initEnemyHp += o.hp;
