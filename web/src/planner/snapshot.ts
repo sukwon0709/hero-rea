@@ -1035,10 +1035,14 @@ export function augmentPlannerActions(
       }
     }
 
-    // During active combat (>2 foes), never interrupt an advancing/attacking fighter unless it is holding!
-    if (!isSupport && !lateSpared && !holding) {
-      if (foeInAtkReach) continue;
-      if (!isCaster && u.slot !== s.leader) continue;
+    // During active combat (>2 foes), never override a fighter's physical attack/kill when an enemy is in reach,
+    // and never interrupt an advancing/attacking fighter unless it is holding!
+    if (!isSupport && !lateSpared) {
+      if (!isCaster && foeInAtkReach) continue;
+      if (!holding) {
+        if (foeInAtkReach) continue;
+        if (!isCaster && u.slot !== s.leader) continue;
+      }
     }
 
     const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
