@@ -196,6 +196,7 @@ export interface SimSnapshot {
   exitRunnerMove: number;
   exitTarget: { x: number; y: number } | null;
   cmdDistMap: Int16Array | null;
+  routDistMap: Int16Array | null;
   initCmdX: number;
   initCmdY: number;
   bossDuelDist: number;
@@ -492,6 +493,27 @@ export function pickBossMarchOrder(
       bestCost = cc;
       bestManh = cm;
       bestDef = def;
+    }
+  }
+  // If forward progress is genuinely plugged along a wall/river detour (curCost >= curManh + 4, advancing <= 1 cost)
+  // and that ahead blocker is strikeable THIS turn, strike them immediately instead of inching 1 tile passively!
+  if (cmdDistMap && strikeReach > 0 && (!bestStep || (curCost - bestCost <= 1 && curCost >= curManh + 4))) {
+    const reachBlocker = s.enemies
+      .filter((e) => {
+        if (e.slot === cmd.slot) return false;
+        const ec = costAt(e.x, e.y, e.y * s.width + e.x);
+        return ec < curCost && cells.some((c) => dist(c, e) <= strikeReach);
+      })
+      .sort((a, b) => costAt(a.x, a.y, a.y * s.width + a.x) - costAt(b.x, b.y, b.y * s.width + b.x) || ratio(a) - ratio(b))[0];
+    if (reachBlocker) {
+      return {
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: reachBlocker.slot,
+        tx: reachBlocker.x,
+        ty: reachBlocker.y,
+        text: `${u.name}: 차단병 돌파 격파 → ${reachBlocker.name}`,
+      };
     }
   }
   if (bestStep) {
@@ -1275,6 +1297,7 @@ export function buildSnapshot(
   }
 
   let cmdDistMap: Int16Array | null = null;
+  let routDistMap: Int16Array | null = null;
   const initCmdX = cmdUnit ? cmdUnit.x : -1;
   const initCmdY = cmdUnit ? cmdUnit.y : -1;
   if (cmdUnit) {
@@ -1284,6 +1307,14 @@ export function buildSnapshot(
     if (rawCmdMap[cmdUnit.y * w + cmdUnit.x] < EXIT_UNREACHABLE) {
       cmdDistMap = rawCmdMap;
     }
+  } else if (s.enemies.length > 0) {
+    routDistMap = computeExitDistMap(
+      w,
+      h,
+      mapTerrain,
+      0,
+      s.enemies.map((e) => ({ x1: e.x, y1: e.y, x2: e.x, y2: e.y })),
+    );
   }
 
   const initAvgPlayerLevel =
@@ -1410,6 +1441,7 @@ export function buildSnapshot(
     exitRunnerMove,
     exitTarget,
     cmdDistMap,
+    routDistMap,
     initCmdX,
     initCmdY,
     bossDuelDist,
@@ -1739,6 +1771,8 @@ export function computeDynamicFinishTurns(
   fighterCount = 0,
   hasFarmRes = false,
   bossDuelDist = -1,
+  routEnemyCount = 0,
+  routStaticOnly = false,
 ): number {
   if (onlyBossLeft && !hasAreaAmbush) {
     if (bossDuelDist >= 0) {
@@ -1771,6 +1805,15 @@ export function computeDynamicFinishTurns(
   const minSteps = Math.ceil(initMinCmdDist / 2.8) + 2;
   const extra = (bossOnRecovery ? 2 : 0) + (hasAreaAmbush && initMinCmdDist > 6 ? 2 : 0);
   let travelTurns = Math.max(avgSteps, minSteps) + extra;
+  if (routEnemyCount >= 4) {
+    const capMax = routStaticOnly ? 12 : 9;
+    const capFracRout = routStaticOnly ? 0.40 : 0.32;
+    const routCap = turnLimit > 0 ? Math.min(capMax, Math.max(baseFinishTurns + 2, Math.floor(turnLimit * capFracRout))) : capMax;
+    const routTurns = routStaticOnly
+      ? Math.min(routCap, Math.ceil(routEnemyCount * 0.95) + Math.ceil(initAvgCmdDist / 5) + 1)
+      : Math.min(routCap, Math.ceil(routEnemyCount * 0.65) + Math.ceil(initMinCmdDist / 4) + 1);
+    travelTurns = Math.max(travelTurns, routTurns);
+  }
   // When a live duel actor can end the stage by stepping adjacent to the boss, finishing ignores boss HP
   // and fortress regeneration — keep the finish window tight so the squad sweeps all other enemies first!
   if (bossDuelDist >= 0) {

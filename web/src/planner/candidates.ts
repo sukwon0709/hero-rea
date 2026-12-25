@@ -607,7 +607,25 @@ export function unitOrderChoices(
   // 0a) Active MAP_CHIP switch objective (lowering a drawbridge or opening a gate — always high priority!)
   if (stageIntel?.mapSwitches?.length && cells.length) {
     for (const sw of stageIntel.mapSwitches) {
-      if (sw.officer !== 0x400 && sw.officer !== u.officer) continue;
+      if (sw.officer !== 0x400 && sw.officer !== u.officer) {
+        // Non-actor ally standing inside a switch cell blocks the switch actor (e.g. 유비) — step off immediately!
+        if (u.x >= sw.x1 && u.x <= sw.x2 && u.y >= sw.y1 && u.y <= sw.y2) {
+          const stepOff = cells
+            .filter((c) => !(c.x >= sw.x1 && c.x <= sw.x2 && c.y >= sw.y1 && c.y <= sw.y2))
+            .sort((a, b) => tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y) || dist(a, u) - dist(b, u))[0];
+          if (stepOff) {
+            add({
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: stepOff.x,
+              ty: stepOff.y,
+              text: `${u.name}: 적교·성문 개방 비켜주기 (${stepOff.x},${stepOff.y})`,
+            });
+          }
+        }
+        continue;
+      }
       const sx = Math.floor((sw.x1 + sw.x2) / 2);
       const sy = Math.floor((sw.y1 + sw.y2) / 2);
       const bestSw = cells
@@ -885,9 +903,19 @@ export function unitOrderChoices(
   }
 
   // During inFinish, emit a side-grunt-immune breakthrough march (MODE_MOVE_ONLY along walkable cmdDistMap)
-  // or direct corridor-blocker strike so MAIN.EXE's evaluateCell (+70 side grunt phys > +30 approach) never stalls the boss rush!
-  if (inFinish && commander && !isSupport && (!isProtected || ratio(u) >= 0.45)) {
-    const march = pickBossMarchOrder(u, commander, s, terrain, occupied, new Set<number>(), cmdDistMap, '보스 집중 돌파');
+  // or direct corridor-blocker strike so MAIN.EXE's evaluateCell (+70 side grunt phys > +30 approach) never stalls the rush!
+  const finishGoal = commander ?? (s.enemies.length > 0 ? s.enemies.reduce((a, b) => (dist(u, b) < dist(u, a) ? b : a)) : null);
+  if (inFinish && finishGoal && !isSupport && (!isProtected || ratio(u) >= 0.45)) {
+    const march = pickBossMarchOrder(
+      u,
+      finishGoal,
+      s,
+      terrain,
+      occupied,
+      new Set<number>(),
+      cmdDistMap,
+      commander ? '보스 집중 돌파' : '적 소탕 돌파',
+    );
     add(march);
   }
 
@@ -943,10 +971,20 @@ export function unitOrderChoices(
   const nearestIsProtectedDuelRival =
     Boolean(nearestFoe && protectedDuelRivals.has(nearestFoe.slot)) &&
     (!inFinish || hasProtectedUnlockRival);
+  const isolatedProtNearSleep =
+    !inFinish &&
+    isProtected &&
+    tmap.hasSleepingEnemies &&
+    tmap.hasMobileEnemies &&
+    (() => {
+      const rear = squadRearCentroid(s, u.slot);
+      return Boolean(rear && dist(u, rear) >= 5 && s.enemies.filter((e) => isSleepingEnemy(e) && dist(u, e) <= 10).length >= 2);
+    })();
   const blockNearestAttack =
     deferredRivalsForMe.length > 0 ||
     bossCloserThanNonBoss ||
     nearestIsProtectedDuelRival ||
+    isolatedProtNearSleep ||
     (isProtected && ratio(u) < 0.72);
   if ((!isSupport || inFinish) && !blockNearestAttack) {
     add({ slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 가까운 적 교전` });

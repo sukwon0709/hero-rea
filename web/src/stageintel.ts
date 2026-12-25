@@ -625,7 +625,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
             seenAmbushes.add(key);
             ambushes.push({ kind: 'defeat', officer: r.p1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 0, spawnCount: enemySpawns });
           }
-        } else if (r.trigger === 6 || r.trigger === 11) {
+        } else if ((r.trigger === 6 || r.trigger === 11) && !cmds.some((c) => c.name === 'MAP_CHIP')) {
           const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
           if (actorOk) {
             const x1 = (r.p2 >> 8) & 0xff;

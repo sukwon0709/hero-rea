@@ -172,6 +172,8 @@ export function planTurn(
     snap.initFighterCount,
     hasFarmResPlan,
     snap.bossDuelDist,
+    snap.victorySlot === NONE && opts.stageIntel?.routVictoryOnly ? snap.initEnemyCount : 0,
+    snap.staticDefenders,
   );
   const inFinish = !st.farming || remaining <= dynFinish || !s.ours.some(needsExp);
   const bossNotSpawnedYet = Boolean(
@@ -259,7 +261,7 @@ export function planTurn(
     snap.vipSlot,
     snap.exitDistMap,
     snap.exitTarget,
-    snap.cmdDistMap,
+    inFinish ? (snap.cmdDistMap ?? snap.routDistMap) : snap.cmdDistMap,
   );
   const scored: { plan: CandidatePlan; eval: RolloutSummary; sig: string }[] = [];
   const seenSig = new Set<string>();
@@ -343,7 +345,7 @@ export function planTurn(
         snap.vipSlot,
         snap.exitDistMap,
         snap.exitTarget,
-        snap.cmdDistMap,
+        inFinish ? (snap.cmdDistMap ?? snap.routDistMap) : snap.cmdDistMap,
       );
       cachedOrderChoices.set(u.slot, baseList);
       return baseList;

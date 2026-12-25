@@ -961,8 +961,41 @@ describe('stageintel live script analyzer', () => {
     const sHealthy = parseState(buf)!;
     expect(isEventDeferred(intel.adjEvents![0], sHealthy, 0xff, false, true, false)).toBe(true);
   });
+
+  it('classifies trigger 6/11 records containing both MAP_CHIP and REINFORCE as mapSwitches and excludes them from avoidable ambushes', () => {
+    const stage = makeStage(
+      [
+        // Event 0: trigger 11 (unitInArea) any player in (10,4)-(12,5) -> MAP_CHIP (lower drawbridge) + REINFORCE (defenders)
+        { index: 0, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (10 << 8) | 4, p3: (12 << 8) | 5, code: 100 },
+        // Event 1: trigger 11 (unitInArea) pure ambush without MAP_CHIP -> must STILL be reported as an area ambush
+        { index: 1, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (2 << 8) | 1, p3: (4 << 8) | 3, code: 200 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x26, name: 'MAP_CHIP', size: 4, x: 11, y: 6, tile: 1 } as unknown as Command,
+            { op: 0x22, name: 'REINFORCE', size: 7, officer: 20, x: 11, y: 7, facing: 0, mode: 1 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          200,
+          [
+            { op: 0x22, name: 'REINFORCE', size: 7, officer: 21, x: 3, y: 2, facing: 0, mode: 1 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const s = parseState(makeDumpWithContext())!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.mapSwitches).toHaveLength(1);
+    expect(isInMapSwitchZone(intel, 0, 11, 4)).toBe(true);
+    // Mandatory MAP_CHIP switch must NOT be double-classified as an avoidable area ambush
+    expect(isInAmbushZone(intel, 0, 11, 4)).toBe(false);
+    // Pure REINFORCE ambush without MAP_CHIP remains classified as an ambush
+    expect(isInAmbushZone(intel, 0, 3, 2)).toBe(true);
+  });
 });
-
-
-
-
