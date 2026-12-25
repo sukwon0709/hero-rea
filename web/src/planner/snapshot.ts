@@ -594,11 +594,10 @@ export function computeFarmResources(
   const chipFarmReady = Boolean(
     loneFoe &&
       terrain &&
-      loneFoe.mode === MODE_HOLD &&
       RECOVERY.has(terrain[loneFoe.y * s.width + loneFoe.x]) &&
       ratio(loneFoe) >= 0.35 &&
       s.ours.length >= 2 &&
-      s.ours.some((u) => needsExp(u) && ratio(u) >= 0.72 && classReach(u.cls) > 0 && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY),
+      s.ours.some((u) => needsExp(u) && ratio(u) >= 0.65 && classReach(u.cls) > 0 && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY),
   );
   return { hasBand, bandCount, farmableMp, bandPotential, chipFarmReady };
 }
