@@ -48,6 +48,7 @@ import {
   tryCure,
 } from '../engine/battle/rules';
 import {
+  CLASS_ATTACK_TYPE,
   CLASS_BAND,
   CLASS_MOVE,
   CLASS_SORCERER,
@@ -79,13 +80,19 @@ import {
   computeExitDistMap,
   dist,
   EXIT_UNREACHABLE,
+  findLurableSandbag,
   findPriorityWoundedAlly,
+  inPhysicalAttackRange,
   isCombatCrisis,
   makeRolloutSummary,
   needsExp,
   pickBossMarchOrder,
+  pickChipFarmTarget,
+  pickFarmTankSponge,
+  pickMpOverflowSafeOrder,
   pickSafeSupportStep,
   ratio,
+  selectSafeChippers,
   snapshotToBattleState,
   squadRearCentroid,
   type CandidatePlan,
@@ -142,6 +149,9 @@ function rolloutStepOrders(
   const sleeping = bs.enemies.filter((e) => isSleepingEnemy(e));
   const hasMixed = mobile.length > 0 && sleeping.length > 0;
   const bySlot = new Map(base.map((o) => [o.slot, { ...o }]));
+  for (const u of bs.ours) {
+    if (hasMpOverflowRisk(u)) bySlot.set(u.slot, pickMpOverflowSafeOrder(u, bs, terrain));
+  }
   const leader = bs.bySlot.get(bs.leader);
   const vip = vipSlot !== NONE && vipSlot !== bs.leader ? bs.bySlot.get(vipSlot) : undefined;
   const leaderHealthy = (!leader || ratio(leader) >= 0.65) && (!vip || ratio(vip) >= 0.65);
@@ -191,6 +201,14 @@ function rolloutStepOrders(
       }
     }
   };
+
+  // 0a0) Crisis escape continuity: when ply 0 initiated an emergency escape on a dual-victory stage
+  //      during a severe squad crisis (e.g. 4 vs 23), sustain the escape sprint on plies 1..3 so
+  //      유비/runner NEVER turns around 1 turn before the exit zone!
+  if (!inFinish && escapeMode && intel && intel.exits.length > 0 && isCombatCrisis(bs.ours.length, bs.enemies.length)) {
+    applyEscapeOrders(intel.exits[0]);
+    return bs.ours.map((u) => bySlot.get(u.slot)!);
+  }
 
   // 0a) Finish phase override: guarantee ply 1..3 actually sustain boss focus-fire (or emergency escape)
   //     instead of falling back to mid-battle boss-sparing or cross-map retreats on low morale!
@@ -317,12 +335,27 @@ function rolloutStepOrders(
   const fpRoll = { ...DEFAULT_FARMING_PARAMS, ...(strategy.farmingParams ?? {}) };
   // Safe end-of-battle EXP farming posture on ply >= 1: hold position around 군악대 / safe tiles
   // so multi-turn lookahead evaluates the full farming EXP stream without accidentally killing the last spared enemy!
-  if (safeFarmEligible && strategy.farming && bs.enemies.length <= Math.max(1, fpRoll.spareEnemies) && leaderHealthy) {
+  const chipInfoRoll = pickChipFarmTarget(bs, terrain, intel, victorySlot);
+  const loneStaticRoll = bs.enemies.length === 1 && isSleepingEnemy(bs.enemies[0]);
+  const foeCandRoll = chipInfoRoll?.isNonBossSandbag ? chipInfoRoll.target : bs.enemies[0];
+  const hasLiveFarmRoll = Boolean(
+    chipInfoRoll ||
+      bs.ours.some((u) => u.cls === CLASS_BAND && (u.flags & UnitFlag.Confused) === 0) ||
+      bs.ours.some((u) => needsExp(u) && !hasMpOverflowRisk(u) && u.mp >= 4 && (u.flags & UnitFlag.Confused) === 0) ||
+      (foeCandRoll && RECOVERY.has(terrain[foeCandRoll.y * bs.width + foeCandRoll.x])),
+  );
+  if (
+    (safeFarmEligible || Boolean(chipInfoRoll?.isNonBossSandbag)) &&
+    hasLiveFarmRoll &&
+    strategy.farming &&
+    (bs.enemies.length <= Math.max(1, fpRoll.spareEnemies) || Boolean(chipInfoRoll?.isNonBossSandbag)) &&
+    (leaderHealthy || loneStaticRoll)
+  ) {
     const bands = bs.ours.filter((u) => u.cls === CLASS_BAND);
     const bandSlotSet = new Set(bands.map((b) => b.slot));
     const occupiedRoll = new Set([...bs.bySlot.values()].map((u) => u.y * bs.width + u.x));
     const claimedRoll = new Set<number>();
-    const foe = bs.enemies[0];
+    const foe = chipInfoRoll?.isNonBossSandbag ? chipInfoRoll.target : bs.enemies[0];
     const foeIdx = foe ? foe.y * bs.width + foe.x : -1;
     const foeOnRec = Boolean(foe && foe.mode === MODE_HOLD && foeIdx >= 0 && RECOVERY.has(terrain[foeIdx]));
     const hasBossEvent = Boolean(
@@ -333,35 +366,51 @@ function rolloutStepOrders(
         ),
     );
     const chipper =
-      foe && foeOnRec && ratio(foe) >= 0.65 && !hasBossEvent
-        ? bs.ours
-            .filter(
-              (u) =>
-                u.slot !== bs.leader &&
-                u.slot !== vipSlot &&
-                u.cls !== CLASS_BAND &&
-                u.cls !== CLASS_SUPPLY &&
-                !hasMpOverflowRisk(u) &&
-                needsExp(u) &&
-                ratio(u) >= 0.72 &&
-                classReach(u.cls) > 0 &&
-                !castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, bs.learnTable).some(
-                  (t) => t >= 15 && t <= 35,
-                ),
-            )
-            .sort((a, b) => a.level - b.level || dist(a, foe) - dist(b, foe))[0]
+      foe && foeOnRec && !hasBossEvent && bands.length === 0
+        ? selectSafeChippers(bs, terrain, foe, vipSlot, intel, victorySlot)[0]
         : undefined;
     const anyDebuffFarmerRoll = bs.ours.some(
       (u) =>
         u.cls !== CLASS_BAND &&
         needsExp(u) &&
         !hasMpOverflowRisk(u) &&
-        castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], Math.max(u.mp, 32), bs.learnTable).some(
-          (t) => t >= 15 && t <= 20,
-        ),
+        castableTactics(
+          { cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0],
+          bands.length > 0 ? Math.max(u.mp, 32) : u.mp,
+          bs.learnTable,
+        ).some((t) => t >= 15 && t <= 20),
     );
     const foeMeleeCounterRisk =
       Boolean(foe && (foe.flags & UnitFlag.Confused) === 0 && classReach(foe.cls) === 1);
+    const spongeTankRoll = foe ? pickFarmTankSponge(bs, terrain, foe, vipSlot, intel, victorySlot) : null;
+    let spongeSpotRoll: { slot: number; x: number; y: number; stepped: boolean } | null = null;
+    if (spongeTankRoll && foe) {
+      const alreadyAdj = dist(spongeTankRoll, foe) === 1;
+      const onRecNow = RECOVERY.has(terrain[spongeTankRoll.y * bs.width + spongeTankRoll.x]);
+      if (alreadyAdj && !onRecNow) {
+        spongeSpotRoll = { slot: spongeTankRoll.slot, x: spongeTankRoll.x, y: spongeTankRoll.y, stepped: false };
+        claimedRoll.add(spongeTankRoll.y * bs.width + spongeTankRoll.x);
+      } else {
+        const spCells = reachableCells(spongeTankRoll, bs, terrain, occupiedRoll, claimedRoll);
+        const adjCells = spCells.filter((c) => dist(c, foe) === 1);
+        const supRef = bands[0] ?? bs.ours.find((x) => x.cls === CLASS_SUPPLY) ?? spongeTankRoll;
+        const pickSp = (adjCells.length ? adjCells : spCells).reduce((best, c) => {
+          const sc = (x: { x: number; y: number; idx: number }) => {
+            const df = dist(x, foe);
+            const nonRec = RECOVERY.has(terrain[x.idx]) ? -16 : 12;
+            return (df === 1 ? 120 : -df * 22) + nonRec - dist(x, supRef) * 4;
+          };
+          return sc(c) > sc(best) ? c : best;
+        });
+        claimedRoll.add(pickSp.idx);
+        spongeSpotRoll = {
+          slot: spongeTankRoll.slot,
+          x: pickSp.x,
+          y: pickSp.y,
+          stepped: pickSp.x !== spongeTankRoll.x || pickSp.y !== spongeTankRoll.y,
+        };
+      }
+    }
     const bandsWantMutualBatteryRoll =
       bands.length >= 2 &&
       bands.some(
@@ -397,8 +446,14 @@ function rolloutStepOrders(
       const wantPairStep = bandsWantMutualBatteryRoll && bandAnchors.length > 0 && !alreadyPaired;
       const tooCloseToOtherBand =
         !bandsWantMutualBatteryRoll && bandAnchors.some((prev) => Math.abs(prev.x - b.x) + Math.abs(prev.y - b.y) <= 2);
+      const wantSpongeAlign =
+        bi === 0 &&
+        Boolean(
+          spongeSpotRoll &&
+            (Math.max(Math.abs(b.x - spongeSpotRoll.x), Math.abs(b.y - spongeSpotRoll.y)) > 1 || (foe && dist(b, foe) <= 1)),
+        );
       const wantCloser = bi === 0 && Boolean(foe && anyDebuffFarmerRoll && dist(b, foe) > 2);
-      if (wantCloser || wantPairStep || tooCloseToOtherBand) {
+      if (wantSpongeAlign || wantCloser || wantPairStep || tooCloseToOtherBand) {
         const bCells = reachableCells(b, bs, terrain, occupiedRoll, claimedRoll);
         const safeB = bCells
           .filter((c) => !foe || dist(c, foe) >= 2)
@@ -406,9 +461,17 @@ function rolloutStepOrders(
             (a, c) => {
               const sc = (x: { x: number; y: number; idx: number }) => {
                 // Diagonal dist-2 (|dx|=1,|dy|=1) is 100% immune to melee while its '+' cross recharges
-                // TWO cardinal 3x3 (#15/#18) tiles AND TWO outer tiles every single turn!
+                // TWO cardinal 3x3 (#15/#18) tiles AND touches spongeSpotRoll for #21 (+12 EXP/turn)!
                 const diag2 =
-                  wantCloser && foe && Math.abs(x.x - foe.x) === 1 && Math.abs(x.y - foe.y) === 1 ? 38 : 0;
+                  (wantCloser || wantSpongeAlign) && foe && Math.abs(x.x - foe.x) === 1 && Math.abs(x.y - foe.y) === 1 ? 38 : 0;
+                const spongeAdj =
+                  bi === 0 && spongeSpotRoll
+                    ? dist(x, spongeSpotRoll) === 1
+                      ? 72
+                      : Math.max(Math.abs(x.x - spongeSpotRoll.x), Math.abs(x.y - spongeSpotRoll.y)) <= 1
+                        ? 50
+                        : -dist(x, spongeSpotRoll) * 14
+                    : 0;
                 const sepBonus = bandAnchors.reduce((acc, prev) => {
                   const pd = Math.abs(prev.x - x.x) + Math.abs(prev.y - x.y);
                   if (bandsWantMutualBatteryRoll) {
@@ -416,7 +479,7 @@ function rolloutStepOrders(
                   }
                   return acc + (pd >= 3 && pd <= 5 ? 30 : pd <= 2 ? -55 : -Math.max(0, pd - 6) * 4);
                 }, 0);
-                return diag2 + sepBonus - (wantCloser && foe ? Math.abs(dist(x, foe) - 2) * 14 : 0);
+                return diag2 + spongeAdj + sepBonus - (wantCloser && foe ? Math.abs(dist(x, foe) - 2) * 14 : 0);
               };
               return sc(c) > sc(a) ? c : a;
             },
@@ -451,6 +514,21 @@ function rolloutStepOrders(
     const crossSpots = [...crossSpotMap.values()];
     for (const u of bs.ours) {
       if (hasMpOverflowRisk(u)) continue;
+      if (spongeSpotRoll && u.slot === spongeSpotRoll.slot) {
+        if (spongeSpotRoll.stepped) {
+          bySlot.set(u.slot, {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: spongeSpotRoll.x,
+            ty: spongeSpotRoll.y,
+            text: `${u.name}: 탱커 스펀지 배치 (${spongeSpotRoll.x},${spongeSpotRoll.y})`,
+          });
+        } else {
+          bySlot.set(u.slot, { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 탱커 스펀지 대기` });
+        }
+        continue;
+      }
       if (bandSlotSet.has(u.slot)) {
         const ba = bandAnchorBySlot.get(u.slot)!;
         if (ba.stepped) {
@@ -466,6 +544,33 @@ function rolloutStepOrders(
           bySlot.set(u.slot, { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 파밍 중심 대기` });
         }
         continue;
+      }
+      if (u.cls === CLASS_SUPPLY && spongeSpotRoll && foe && needsExp(u)) {
+        const inBox = Math.max(Math.abs(u.x - spongeSpotRoll.x), Math.abs(u.y - spongeSpotRoll.y)) <= 1 && dist(u, foe) >= 2;
+        if (!inBox) {
+          const sCells = reachableCells(u, bs, terrain, occupiedRoll, claimedRoll);
+          const pickSup = sCells.reduce((best, c) => {
+            const sc = (x: { x: number; y: number; idx: number }) => {
+              const df = dist(x, foe);
+              const box = Math.max(Math.abs(x.x - spongeSpotRoll!.x), Math.abs(x.y - spongeSpotRoll!.y)) <= 1 && df >= 2 ? 96 : -dist(x, spongeSpotRoll!) * 20;
+              const adjB = bandAnchors.some((ba) => dist(x, ba) === 1) ? 40 : 0;
+              return box + adjB - (df <= 1 ? 95 : 0);
+            };
+            return sc(c) > sc(best) ? c : best;
+          });
+          if (pickSup.x !== u.x || pickSup.y !== u.y) {
+            claimedRoll.add(pickSup.idx);
+            bySlot.set(u.slot, {
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: pickSup.x,
+              ty: pickSup.y,
+              text: `${u.name}: 스펀지 치유 합류 (${pickSup.x},${pickSup.y})`,
+            });
+            continue;
+          }
+        }
       }
       if (chipper && foe && u.slot === chipper.slot) {
         bySlot.set(u.slot, {
@@ -579,55 +684,278 @@ function rolloutStepOrders(
           }
         }
       }
-      // Safe recovery-tile chip-farming on regenerating foes (fortress/village/barracks — works for MODE_HOLD, MODE_WAIT like 원소, etc.):
-      // let 1..2 healthy non-duel fighters safely chip for +8..+16 combatExp while the foe regenerates!
-      if (foe && RECOVERY.has(terrain[foe.y * bs.width + foe.x]) && ratio(foe) >= 0.45) {
-        const isEndingActor = (x: BattleUnit) =>
-          Boolean(
-            intel &&
-              [...(intel.duels ?? []), ...(intel.adjEvents ?? [])].some(
-                (ev) =>
-                  ev.enemyOfficer === foe.officer &&
-                  (ev.actorOfficer === 0x400 || ev.actorOfficer === x.officer) &&
-                  isBattleEndingEvent(ev, bs, victorySlot),
-              ),
+      // Safe recovery-tile sandbag & pre-duel static boss chip-farming (exact physicalDamage overkill guard):
+      // let 1..2 healthy non-duel fighters safely chip for +8..+16 combatExp without killing the target early!
+      if (foe && chipInfoRoll && chipInfoRoll.target.slot === foe.slot) {
+        const chipEligible = selectSafeChippers(
+          bs,
+          terrain,
+          foe,
+          vipSlot,
+          intel,
+          victorySlot,
+          (x, avail) => inDebuffRangeRoll(x.x, x.y, avail),
+        );
+        if (chipEligible.some((c) => c.slot === u.slot)) {
+          const canHoldStrike =
+            inPhysicalAttackRange(u, foe) &&
+            !bs.enemies.some((e) => e.slot !== foe.slot && inPhysicalAttackRange(u, e));
+          bySlot.set(
+            u.slot,
+            canHoldStrike
+              ? {
+                  slot: u.slot,
+                  mode: MODE_HOLD,
+                  target: NONE,
+                  tx: u.x,
+                  ty: u.y,
+                  text: `${u.name}: ${chipInfoRoll.isPreDuelBoss ? '일기토 전 보스 제자리 견제' : '요새 제자리 안전 짤짤이'} → ${foe.name}`,
+                }
+              : {
+                  slot: u.slot,
+                  mode: MODE_MOVE,
+                  target: foe.slot,
+                  tx: foe.x,
+                  ty: foe.y,
+                  text: `${u.name}: ${chipInfoRoll.isPreDuelBoss ? '일기토 전 보스 견제 파밍' : '요새 안전 짤짤이 파밍'} → ${foe.name}`,
+                },
           );
-        if (!isEndingActor(u) && needsExp(u) && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY && !hasMpOverflowRisk(u) && classReach(u.cls) > 0) {
-          const maxChippers = ratio(foe) >= 0.72 ? 2 : 1;
-          const chipEligible = bs.ours
-            .filter((x) => {
-              if (!needsExp(x) || x.cls === CLASS_BAND || x.cls === CLASS_SUPPLY || hasMpOverflowRisk(x) || classReach(x.cls) <= 0) return false;
-              const isProt = x.slot === bs.leader || x.slot === vipSlot;
-              if (isProt && classReach(x.cls) === 1 && foe.level > x.level + 2) return false;
-              const minHp = isProt ? 0.9 : 0.65;
-              if (ratio(x) < minHp || isEndingActor(x)) return false;
-              const xNow = castableTactics({ cls: x.cls, level: x.level } as Parameters<typeof castableTactics>[0], x.mp, bs.learnTable);
-              return !xNow.some((t) => t >= 30 && t <= 35) && !inDebuffRangeRoll(x.x, x.y, xNow);
-            })
-            .sort(
-              (a, b) =>
-                (classReach(b.cls) >= 2 ? 1 : 0) - (classReach(a.cls) >= 2 ? 1 : 0) ||
-                a.level - b.level ||
-                dist(a, foe) - dist(b, foe),
-            )
-            .slice(0, maxChippers);
-          if (chipEligible.some((c) => c.slot === u.slot)) {
-            bySlot.set(u.slot, {
-              slot: u.slot,
-              mode: MODE_MOVE,
-              target: foe.slot,
-              tx: foe.x,
-              ty: foe.y,
-              text: `${u.name}: 요새 안전 짤짤이 파밍 → ${foe.name}`,
-            });
+          continue;
+        }
+      }
+      if (ratio(u) < 0.72 && foe && (!RECOVERY.has(terrain[u.y * bs.width + u.x]) || dist(u, foe) <= 1)) {
+        const uCells = reachableCells(u, bs, terrain, occupiedRoll, claimedRoll);
+        const recSpot = uCells
+          .filter((c) => RECOVERY.has(terrain[c.idx]) && dist(c, foe) >= 2)
+          .sort((a, b) => dist(a, foe) - dist(b, foe))[0];
+        if (recSpot) {
+          claimedRoll.add(recSpot.idx);
+          bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: recSpot.x, ty: recSpot.y, text: `${u.name}: 착즙 회복 이동` });
+          continue;
+        }
+        let bestRec: { x: number; y: number; d: number } | null = null;
+        for (let ry0 = 0; ry0 < bs.height; ry0++) {
+          for (let rx0 = 0; rx0 < bs.width; rx0++) {
+            const ridx = ry0 * bs.width + rx0;
+            if (!RECOVERY.has(terrain[ridx]) || occupiedRoll.has(ridx) || claimedRoll.has(ridx)) continue;
+            if (Math.abs(rx0 - foe.x) + Math.abs(ry0 - foe.y) < 2) continue;
+            const d = Math.abs(rx0 - u.x) + Math.abs(ry0 - u.y);
+            if (!bestRec || d < bestRec.d) bestRec = { x: rx0, y: ry0, d };
+          }
+        }
+        if (bestRec) {
+          const towardRec = uCells
+            .filter((c) => dist(c, foe) >= 2 && dist(c, bestRec!) < bestRec!.d)
+            .sort((a, b) => dist(a, bestRec!) - dist(b, bestRec!))[0];
+          if (towardRec) {
+            claimedRoll.add(towardRec.idx);
+            bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: towardRec.x, ty: towardRec.y, text: `${u.name}: 착즙 회복 접근` });
             continue;
           }
+        }
+        if (dist(u, foe) <= 1) {
+          const safeStep = uCells
+            .filter((c) => dist(c, foe) >= 2)
+            .sort((a, b) => dist(b, foe) - dist(a, foe))[0];
+          if (safeStep) {
+            claimedRoll.add(safeStep.idx);
+            bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: safeStep.x, ty: safeStep.y, text: `${u.name}: 착즙 안전 이격` });
+            continue;
+          }
+        }
+      }
+      const reachHold = classReach(u.cls);
+      if (foe && reachHold > 0 && dist(u, foe) <= reachHold && (Boolean(chipInfoRoll) || ratio(foe) < 0.65)) {
+        const uCells = reachableCells(u, bs, terrain, occupiedRoll, claimedRoll);
+        const stepOut = uCells
+          .filter((c) => dist(c, foe) > reachHold)
+          .sort(
+            (a, b) =>
+              (RECOVERY.has(terrain[b.idx]) ? 1 : 0) - (RECOVERY.has(terrain[a.idx]) ? 1 : 0) ||
+              dist(a, foe) - dist(b, foe),
+          )[0];
+        if (stepOut) {
+          claimedRoll.add(stepOut.idx);
+          bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: stepOut.x, ty: stepOut.y, text: `${u.name}: 착즙 과딜 방지 이격` });
+          continue;
         }
       }
       // Standing units hold in place so augmentPlannerActions casts area heals / buffs / debuffs (+8/+12 EXP) without melee-killing the boss!
       bySlot.set(u.slot, { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 안전 파밍 대기` });
     }
     return bs.ours.map((u) => bySlot.get(u.slot)!);
+  }
+  const lurableRoll =
+    strategy.farming && !inFinish && leaderHealthy && bs.enemies.length >= 2 && bs.enemies.length <= 3
+      ? findLurableSandbag(bs, terrain, victorySlot)
+      : null;
+  if (lurableRoll) {
+    const { enemy: sandbagFoe, rx, ry, distToRec } = lurableRoll;
+    const cmdFoe = bs.enemies.find((e) => e.slot === victorySlot);
+    const otherNonBoss = bs.enemies.find((e) => e.slot !== victorySlot && e.slot !== sandbagFoe.slot);
+    const lureOcc = new Set([...bs.bySlot.values()].map((u) => u.y * bs.width + u.x));
+    const lureClaim = new Set<number>([ry * bs.width + rx]);
+    const foeMove = CLASS_MOVE[sandbagFoe.cls] ?? 4;
+    const foePullReach = foeMove + Math.max(1, classReach(sandbagFoe.cls));
+    const farFromRec = distToRec > Math.max(2, foeMove - 1);
+    const foeIsWeak = Math.trunc(sandbagFoe.maxTroops / 5) * 2 >= sandbagFoe.troops;
+    const softeners =
+      !farFromRec && !foeIsWeak
+        ? selectSafeChippers(bs, terrain, sandbagFoe, vipSlot, intel, victorySlot)
+        : [];
+    const softenerSlots = new Set(softeners.map((x) => x.slot));
+    const baitUnit =
+      softeners.length === 0
+        ? bs.ours
+            .filter((u) => u.slot !== bs.leader && u.slot !== vipSlot && !hasMpOverflowRisk(u) && ratio(u) >= 0.55)
+            .sort((a, b) => dist(a, sandbagFoe) - dist(b, sandbagFoe))[0] ??
+          bs.ours
+            .filter((u) => !hasMpOverflowRisk(u) && ratio(u) >= 0.7)
+            .sort((a, b) => dist(a, sandbagFoe) - dist(b, sandbagFoe))[0]
+        : undefined;
+    const inCorridor = (cx: number, cy: number): boolean => {
+      if (cx === rx && cy === ry) return true;
+      const minX = Math.min(sandbagFoe.x, rx) - 1;
+      const maxX = Math.max(sandbagFoe.x, rx) + 1;
+      const minY = Math.min(sandbagFoe.y, ry) - 1;
+      const maxY = Math.max(sandbagFoe.y, ry) + 1;
+      return cx >= minX && cx <= maxX && cy >= minY && cy <= maxY && Math.abs(cx - sandbagFoe.x) + Math.abs(cy - sandbagFoe.y) <= distToRec;
+    };
+    const pullTarget = { x: rx, y: ry };
+    const minRecDist = !farFromRec && foeIsWeak ? 2 : 1;
+    for (const u of bs.ours) {
+      if (hasMpOverflowRisk(u)) continue;
+      if (otherNonBoss && dist(u, otherNonBoss) <= 5 && u.slot !== bs.leader) {
+        bySlot.set(u.slot, {
+          slot: u.slot,
+          mode: MODE_MOVE,
+          target: otherNonBoss.slot,
+          tx: otherNonBoss.x,
+          ty: otherNonBoss.y,
+          text: `${u.name}: 회복 샌드백 보존 소탕`,
+        });
+        continue;
+      }
+      if (softenerSlots.has(u.slot)) {
+        bySlot.set(u.slot, {
+          slot: u.slot,
+          mode: MODE_MOVE,
+          target: sandbagFoe.slot,
+          tx: sandbagFoe.x,
+          ty: sandbagFoe.y,
+          text: `${u.name}: 회복 지형 유인 약화`,
+        });
+        continue;
+      }
+      if (baitUnit && u.slot === baitUnit.slot) {
+        const maxWakeDist = foeIsWeak ? foeMove : foePullReach;
+        const uCells = reachableCells(u, bs, terrain, lureOcc, lureClaim);
+        const baitSpot =
+          uCells
+            .filter(
+              (c) =>
+                dist(c, pullTarget) >= minRecDist &&
+                dist(c, sandbagFoe) >= 2 &&
+                dist(c, sandbagFoe) <= maxWakeDist &&
+                (!cmdFoe || dist(c, cmdFoe) >= 2) &&
+                (!foeIsWeak || !inCorridor(c.x, c.y)),
+            )
+            .sort((a, b) => dist(a, pullTarget) - dist(b, pullTarget))[0] ??
+          uCells
+            .filter(
+              (c) =>
+                dist(c, pullTarget) >= minRecDist &&
+                dist(c, sandbagFoe) >= 2 &&
+                dist(c, sandbagFoe) <= foePullReach &&
+                (!cmdFoe || dist(c, cmdFoe) >= 2),
+            )
+            .sort((a, b) => dist(a, pullTarget) - dist(b, pullTarget))[0];
+        if (baitSpot) {
+          lureClaim.add(baitSpot.idx);
+          bySlot.set(u.slot, {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: baitSpot.x,
+            ty: baitSpot.y,
+            text: `${u.name}: 회복 지형 유인 미끼`,
+          });
+          continue;
+        }
+      }
+      const tooCloseToRec = dist(u, pullTarget) < minRecDist;
+      const blockingPath = !farFromRec && foeIsWeak && inCorridor(u.x, u.y);
+      if (farFromRec || tooCloseToRec || dist(u, sandbagFoe) <= 1 || (cmdFoe && dist(u, cmdFoe) <= 1) || blockingPath) {
+        const uCells = reachableCells(u, bs, terrain, lureOcc, lureClaim);
+        const stepOff = uCells
+          .filter(
+            (c) =>
+              dist(c, pullTarget) >= minRecDist &&
+              dist(c, sandbagFoe) >= 2 &&
+              (!cmdFoe || dist(c, cmdFoe) >= 2) &&
+              (!foeIsWeak || !inCorridor(c.x, c.y)),
+          )
+          .sort(
+            (a, b) =>
+              Math.abs(dist(a, pullTarget) - 2) - Math.abs(dist(b, pullTarget) - 2) ||
+              dist(b, sandbagFoe) - dist(a, sandbagFoe),
+          )[0] ??
+          uCells
+            .filter((c) => dist(c, pullTarget) >= minRecDist && dist(c, sandbagFoe) >= 2 && (!cmdFoe || dist(c, cmdFoe) >= 2))
+            .sort((a, b) => dist(b, sandbagFoe) - dist(a, sandbagFoe))[0];
+        if (stepOff) {
+          lureClaim.add(stepOff.idx);
+          bySlot.set(u.slot, {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: stepOff.x,
+            ty: stepOff.y,
+            text: `${u.name}: 회복 지형 유인 이격`,
+          });
+          continue;
+        }
+      }
+      bySlot.set(u.slot, { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 회복 지형 유인 대기` });
+    }
+    return bs.ours.map((u) => bySlot.get(u.slot)!);
+  }
+  if (
+    strategy.farming &&
+    !inFinish &&
+    leaderHealthy &&
+    bs.enemies.length >= 3 &&
+    !bs.ours.some((u) => u.cls === CLASS_BAND && (u.flags & UnitFlag.Confused) === 0)
+  ) {
+    const cmdFoe = victorySlot !== NONE ? bs.enemies.find((e) => e.slot === victorySlot) : undefined;
+    const recNonBoss =
+      cmdFoe && cmdFoe.mode === MODE_HOLD && !RECOVERY.has(terrain[cmdFoe.y * bs.width + cmdFoe.x])
+        ? bs.enemies.find((e) => e.slot !== cmdFoe.slot && RECOVERY.has(terrain[e.y * bs.width + e.x]))
+        : undefined;
+    const otherNonBosses = recNonBoss
+      ? bs.enemies.filter((e) => e.slot !== victorySlot && e.slot !== recNonBoss.slot)
+      : [];
+    if (recNonBoss && otherNonBosses.length > 0) {
+      const keepOcc = new Set([...bs.bySlot.values()].map((u) => u.y * bs.width + u.x));
+      const keepClaim = new Set<number>();
+      for (const u of bs.ours) {
+        if (hasMpOverflowRisk(u)) continue;
+        const foe = otherNonBosses.reduce((a, e) => (dist(u, e) < dist(u, a) ? e : a));
+        const reachU = Math.max(1, classReach(u.cls));
+        if (dist(u, recNonBoss) <= reachU) {
+          const stepAway = reachableCells(u, bs, terrain, keepOcc, keepClaim)
+            .filter((c) => dist(c, recNonBoss) > reachU && (!cmdFoe || dist(c, cmdFoe) >= 2))
+            .sort((a, b) => dist(a, foe) - dist(b, foe))[0];
+          if (stepAway) {
+            keepClaim.add(stepAway.idx);
+            bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: stepAway.x, ty: stepAway.y, text: `${u.name}: 회복 샌드백 보존 우회` });
+            continue;
+          }
+        }
+        bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE, target: foe.slot, tx: foe.x, ty: foe.y, text: `${u.name}: 회복 샌드백 보존 소탕` });
+      }
+      return bs.ours.map((u) => bySlot.get(u.slot)!);
+    }
   }
   // Steer frail non-combat supports (군악대/수송대) safely toward wounded allies, mutual-MP battery pairs, or squad rear!
   const hasSupport = bs.ours.some((u) => u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY);
@@ -755,6 +1083,34 @@ function rolloutStepOrders(
         o.target = NONE;
         o.tx = u.x;
         o.ty = u.y;
+      }
+    }
+  }
+  // When only 1 enemy remains with no live farming resource (e.g. a MODE_WAIT fortress boss just stepped off its
+  // recovery tile with 0 bands / 0 MP), engage with explicit MODE_MOVE for healthy non-support fighters so MAIN.EXE
+  // MODE_ATTACK never freezes against higher-level bosses on ply >= 1 (skip if a battle-ending duel awaits).
+  if (bs.enemies.length === 1 && !hasLiveFarmRoll) {
+    const lone = bs.enemies[0];
+    const hasEndingEvent = Boolean(
+      intel &&
+        [...(intel.duels ?? []), ...(intel.adjEvents ?? [])].some(
+          (ev) => ev.enemyOfficer === lone.officer && isBattleEndingEvent(ev, bs, victorySlot),
+        ),
+    );
+    if (!hasEndingEvent) {
+      for (const u of bs.ours) {
+        if (hasMpOverflowRisk(u) || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) continue;
+        if ((u.flags & UnitFlag.Confused) !== 0 || classReach(u.cls) <= 0) continue;
+        const isProt = u.slot === bs.leader || u.slot === vipSlot;
+        if (isProt && classReach(u.cls) === 1 && lone.level > u.level + 2) continue;
+        if (ratio(u) < (isProt ? 0.72 : 0.65)) continue;
+        const o = bySlot.get(u.slot);
+        if (o) {
+          o.mode = MODE_MOVE;
+          o.target = lone.slot;
+          o.tx = lone.x;
+          o.ty = lone.y;
+        }
       }
     }
   }
@@ -1240,7 +1596,7 @@ function runSingleRollout(
             prematureDuelMissedEnemies = Math.max(prematureDuelMissedEnemies, aliveRouted);
           }
           const ao = officers[u.officer];
-          gainExp(ao, actorOffId, ao.exp + 60);
+          gainExp(ao, actorOffId, ao.exp + 100);
           if (d.defeatsEnemy || es === snap.victorySlot) {
             unitLeaves(state, es);
           }
@@ -1549,14 +1905,18 @@ function runSingleRollout(
         snap.initCmdX,
         snap.initCmdY,
       );
-      actions =
+      actions = (
         snapSafeFarmEligible ||
         (strategy.farming &&
           !snapInFinish &&
           (bs.enemies.length <= 2 ||
             (bs.enemies.length <= bs.ours.length && bs.ours.some((u) => u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY))))
           ? augmentPlannerActions(bs, strategy, orders, snap.vipSlot, snapInFinish)
-          : decideActions(bs, strategy, orders, snap.vipSlot);
+          : decideActions(bs, strategy, orders, snap.vipSlot)
+      ).filter((a) => {
+        const u = bs.bySlot.get(a.slot);
+        return !u || !hasMpOverflowRisk(u);
+      });
       itemActions = decideItemActions(bs, orders, actions, snap.vipSlot);
       preMoves = [];
     }
@@ -1783,6 +2143,26 @@ function runSingleRollout(
     if (!needsExp({ level: o.level, intel: o.intel })) return false;
     return castableTactics(o, Math.max(u.mp, hasAliveBand ? 16 : u.mp), snap.learn).some((t) => t >= 30 && t <= 35);
   });
+  const endLeaderHp =
+    snap.leader < UNIT_SLOTS && units[snap.leader]?.status === Status.Field
+      ? officers[units[snap.leader].officer].hp
+      : 0;
+  const initLeaderMax =
+    snap.leader < UNIT_SLOTS && snap.units[snap.leader]?.status === Status.Field
+      ? Math.max(1, maxHp(snap.officers[snap.units[snap.leader].officer]))
+      : 1;
+  const initLeaderRatio = snap.initLeaderHp / initLeaderMax;
+  const leaderSafeStaticFarm =
+    snap.bossStatic && snap.initEnemyCount === 1 && endLeaderHp >= snap.initLeaderHp && endLeaderHp > 0;
+  let endHasRecNonBoss = false;
+  for (let i = PLAYER_SLOTS; i < UNIT_SLOTS; i++) {
+    const eu = units[i];
+    if (eu.status !== Status.Field || i === snap.victorySlot) continue;
+    if (RECOVERY.has(state.terrain[eu.y * snap.width + eu.x])) {
+      endHasRecNonBoss = true;
+      break;
+    }
+  }
   const safeFarmingWindow =
     strategy.farming &&
     !inFinish &&
@@ -1793,9 +2173,10 @@ function runSingleRollout(
     activeSwitches.length === 0 &&
     !snap.imminentReinforcement &&
     hasFarmResource &&
-    snap.initEnemyCount <= Math.max(1, fp.spareEnemies) &&
-    (snap.initCmdDist < 12 || hasAreaFarmer) &&
-    leaderMinHpRatio >= 0.65 &&
+    snap.initEnemyCount <= (snap.initTwoEnemySandbag ? 2 : Math.max(1, fp.spareEnemies)) &&
+    (!snap.initTwoEnemySandbag || endHasRecNonBoss) &&
+    (snap.initCmdDist < 12 || hasAreaFarmer || snap.initTwoEnemySandbag) &&
+    (leaderMinHpRatio >= 0.65 || leaderSafeStaticFarm) &&
     vipMinHpRatio >= 0.65 &&
     allyDeaths === 0 &&
     allyConfused === 0;
@@ -1864,17 +2245,17 @@ function runSingleRollout(
           missedUnlockEvents++;
           if (isDuel) missedDuels++;
           else missedAdj++;
-        } else if (leaderMinHpRatio >= 0.45 && allyDeaths === 0 && (!inFinish || isEnding)) {
+        } else if (initLeaderRatio >= 0.45 && allyDeaths === 0 && (!inFinish || isEnding)) {
           if (isDuel) missedDuels++;
           else missedAdj++;
         }
       } else if (actorUnit && rivalUnit && !won) {
         // Penalize softening a protected duel/adjEvent rival so teammates don't chip them into counterattack death,
-        // except safe chip hits on a recovery-tile rival (>=45% HP) or static boss-duel rival (>=40% HP) before the duel!
+        // except safe chip hits on a recovery-tile rival (>=45% HP) or static boss-duel rival (>=28% HP) before the duel!
         const rivalHpRatio = officers[rivalUnit.officer].hp / Math.max(1, maxHp(officers[rivalUnit.officer]));
         const rivalOnSafeRec =
           (RECOVERY.has(state.terrain[rivalUnit.y * snap.width + rivalUnit.x]) && rivalHpRatio >= 0.45) ||
-          (isBattleEnd && rivalUnit.slot === snap.victorySlot && isSleepingEnemy(rivalUnit) && rivalHpRatio >= 0.4);
+          (isBattleEnd && rivalUnit.slot === snap.victorySlot && isSleepingEnemy(rivalUnit) && rivalHpRatio >= 0.48);
         if (!rivalOnSafeRec && !damagedRivalSlots.has(rivalUnit.slot) && (!inFinish || isMapUnlock || rivalUnit.slot !== snap.victorySlot)) {
           const initRival = snap.units[rivalUnit.slot];
           if (initRival?.status === Status.Field) {
@@ -2143,11 +2524,28 @@ function runSingleRollout(
       const woundedAlly = endBs.ours
         .filter((a) => a.troops < a.maxTroops || a.morale < 100 || (a.flags & UnitFlag.Confused) !== 0)
         .sort((a, b) => ratio(a) - ratio(b))[0];
+      const spongeEnd = pickFarmTankSponge(endBs, state.terrain, lone, snap.vipSlot, intel, snap.victorySlot);
+      if (spongeEnd && foeMeleeRisk) {
+        const sd = dist(spongeEnd, lone);
+        if (sd === 1) {
+          posScore += 1_800;
+          const hasSupInBox = endBs.ours.some(
+            (x) =>
+              (x.cls === CLASS_BAND || x.cls === CLASS_SUPPLY) &&
+              needsExp(x) &&
+              dist(x, lone) >= 2 &&
+              Math.max(Math.abs(x.x - spongeEnd.x), Math.abs(x.y - spongeEnd.y)) <= 1,
+          );
+          if (hasSupInBox) posScore += 1_600;
+        } else {
+          posScore -= Math.min(sd, 10) * 260;
+        }
+      }
       for (const u of endBs.ours) {
         if (!needsExp(u) || u.cls === CLASS_BAND || u.mp < 4) continue;
         const uTacs = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, snap.learn);
         const hasArea = uTacs.some((t) => t >= 30 && t <= 35);
-        if (hasArea) continue;
+        if (hasArea && !(u.cls === CLASS_SUPPLY && spongeEnd)) continue;
         const hasDebuff = uTacs.some((t) => t >= 15 && t <= 20);
         if (hasDebuff) {
           const dx = Math.abs(u.x - lone.x);
@@ -2159,13 +2557,16 @@ function runSingleRollout(
             const p = TACTIC_POWER[t];
             return (p === 0 && cheb <= 1) || (p === 1 && manh <= 2) || (p === 2 && cheb <= 2 && manh <= 3);
           });
-          const riskyD1 = foeMeleeRisk && classReach(u.cls) === 1 && manh === 1 && !uTacs.some((t) => t >= 15 && t <= 17);
+          const riskyD1 = foeMeleeRisk && CLASS_ATTACK_TYPE[u.cls] === 0 && manh === 1 && !uTacs.some((t) => t >= 15 && t <= 17);
           if (inR && !riskyD1) posScore += 1_400;
           else if (manh > 1) posScore -= Math.min(manh, 10) * 220;
-        } else if (u.cls === CLASS_SUPPLY && u.mp >= 6 && woundedAlly) {
-          const dw = dist(u, woundedAlly);
-          if (dw <= 2) posScore += 1_200;
-          else posScore -= Math.min(dw, 12) * 240;
+        } else if (u.cls === CLASS_SUPPLY && u.mp >= 6) {
+          const healAnchor = spongeEnd ?? woundedAlly;
+          if (healAnchor) {
+            const inBox = Math.max(Math.abs(u.x - healAnchor.x), Math.abs(u.y - healAnchor.y)) <= 1 && dist(u, lone) >= 2;
+            if (inBox) posScore += 1_400;
+            else posScore -= Math.min(dist(u, healAnchor), 12) * 240;
+          }
         }
       }
     }
@@ -2230,8 +2631,8 @@ function runSingleRollout(
           progressScore =
             -endSumWalkCmdDist * (finalCrunch ? 1_600 : 1_250) -
             endMinWalkCmdDist * 2_200 +
-            (1 - ratio(endCmd)) * (finalCrunch ? 170_000 : 110_000) +
-            bossDmg * (finalCrunch ? 36 : 24);
+            (1 - ratio(endCmd)) * (finalCrunch ? 190_000 : snap.bossOnRecovery ? 145_000 : 110_000) +
+            bossDmg * (finalCrunch ? 55 : snap.bossOnRecovery ? 32 : 24);
         } else if (inFinish && !endCmd) {
           // Rout-only stage (no single commander target): press nearest enemies cohesively instead of fake-charging slot 15!
           progressScore =
@@ -2441,7 +2842,7 @@ function runSingleRollout(
     missedDuels * 45_000 -
     missedAdj * 38_000 -
     missedUnlockEvents * 40_000 -
-    untriggeredRivalDmg * 9.5 -
+    untriggeredRivalDmg * 25 -
     lostEventActors * 65_000 +
     eventApproachScore;
   if (prematureDuelCount > 0) {
@@ -2480,9 +2881,9 @@ function runSingleRollout(
       remaining >= dynamicFinishTurns + 5 &&
       healthyTeam;
     const canChipBossLater =
-      snap.bossOnRecovery &&
-      snap.bossStatic &&
-      snap.initCmdHpRatio >= 0.4 &&
+      ((snap.bossOnRecovery && snap.bossStatic && snap.initCmdHpRatio >= 0.4) ||
+        snap.initChipFarmReady ||
+        (snap.bossStatic && snap.bossDuelDist >= 0 && snap.initCmdHpRatio >= 0.65)) &&
       endPlayerCount >= 2 &&
       snap.initNeedsExpCount >= 1;
     const prematureFarmEnd =
@@ -2495,17 +2896,17 @@ function runSingleRollout(
       !hasFutureTurnAmbush &&
       activeSwitches.length === 0 &&
       !snap.imminentReinforcement &&
-      (hasFarmResource || canChipBossLater) &&
-      healthyTeam &&
-      leaderMinHpRatio >= 0.5 &&
+      (hasFarmResource || canChipBossLater || snap.initHasRecNonBoss || snap.initLurableSandbag) &&
+      !isCombatCrisis(snap.initPlayerCount, snap.initEnemyCount) &&
+      (initLeaderRatio >= 0.5 || leaderSafeStaticFarm) &&
       vipMinHpRatio >= 0.5 &&
       allyConfused === 0;
     if (wonViaExit && intel?.preferredVictory === 'combat-team-exp') {
-      // Emergency escape during finish phase: beats timeout (-600k) decisively while still preferring combat win (+240k)!
+      // Emergency escape during finish phase or combat crisis: beats timeout/wipeout decisively while preferring combat win (+240k)!
       score += 175_000;
-      if (inFinish || !healthyTeam) desiredWin = true;
+      if (inFinish || !healthyTeam || isCombatCrisis(snap.initPlayerCount, snap.initEnemyCount)) desiredWin = true;
     } else if (safeFarmingWindow || prematureFarmEnd) {
-      // Discourage ending 10+ turns early while safe band/caster EXP farming is active (victory bonus waits cleanly for inFinish!)
+      // Discourage ending 10+ turns early while safe band/caster/chip EXP farming is active (victory bonus waits cleanly for inFinish!)
       score -= 60_000;
       prematureEnd = true;
     } else if (prematureBossKill) {
@@ -2516,7 +2917,7 @@ function runSingleRollout(
       // Hold off 1-2 turns to collect reachable treasures or meet an imminent reinforcement wave before ending!
       score -= 45_000 + uncollectedTreasures * 30_000 + (skippedImminentWave ? 35_000 : 0);
       prematureEnd = true;
-    } else if (inFinish || nonBossEnemiesLeft === 0 || leaderMinHpRatio < 0.35) {
+    } else if (inFinish || nonBossEnemiesLeft === 0 || (initLeaderRatio < 0.5 && leaderMinHpRatio < 0.35)) {
       score += 240_000;
       desiredWin = true;
     } else {
@@ -2527,9 +2928,42 @@ function runSingleRollout(
     score += 45_000;
   }
 
+  // On early/no-band stages where the boss is NOT on a recovery tile, lure & preserve at least one non-boss enemy
+  // standing on a RECOVERY tile (fortress/village) so the squad can chip-farm it (+20% HP/turn) until inFinish!
+  if (
+    !won &&
+    strategy.farming &&
+    !inFinish &&
+    !snap.initHasBand &&
+    snap.bossStatic &&
+    !snap.bossOnRecovery &&
+    (snap.initHasRecNonBoss || snap.initLurableSandbag) &&
+    remaining >= dynamicFinishTurns + 4 &&
+    allyDeaths === 0 &&
+    leaderMinHpRatio >= 0.55
+  ) {
+    if (snap.initHasRecNonBoss && !endHasRecNonBoss) {
+      score -= 65_000;
+    } else if (!snap.initHasRecNonBoss && endHasRecNonBoss) {
+      score += 45_000;
+    } else if (snap.initLurable) {
+      const lu = units[snap.initLurable.slot];
+      if (lu && lu.status === Status.Field) {
+        const curD = Math.abs(lu.x - snap.initLurable.rx) + Math.abs(lu.y - snap.initLurable.ry);
+        score += (snap.initLurable.dist - curD) * 6_000;
+        const lo = officers[lu.officer];
+        const recEmpty = state.unitAt[snap.initLurable.ry * snap.width + snap.initLurable.rx] === NONE;
+        if (recEmpty && curD <= 4 && lo && lo.hp <= maxHp(lo) * 0.42) score += 12_000;
+      } else if (nonBossEnemiesLeft === 0) {
+        score -= 32_000;
+      }
+    }
+  }
+
   const initHasBoss = snap.victorySlot < UNIT_SLOTS && snap.units[snap.victorySlot]?.status === Status.Field;
   // Whole-team survival priority: never trade hero lives (e.g. 관우) for an early boss kill or extra damage!
-  score -= allyDeaths * (finalCrunch ? 110_000 : 250_000);
+  // Only relax slightly in finalCrunch (<=5 turns left with boss alive) so allies finish fortress bosses instead of timing out (-600k).
+  score -= allyDeaths * (finalCrunch ? (initHasBoss ? 45_000 : 110_000) : 360_000);
   // Keep wounded heroes protected outside finalCrunch so fighters heal/retreat instead of dying to counterattacks.
   score -= woundedAllyPenalty * (finalCrunch ? (initHasBoss ? 0 : 0.25) : inFinish ? (initHasBoss ? 0.35 : 0.85) : 1.0);
   score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (initHasBoss ? (finalCrunch ? 200 : 800) : 6_500) : 7_500);
@@ -2539,7 +2973,7 @@ function runSingleRollout(
     // the squad never gets distracted killing side grunts instead of marching through to finish the enemy commander!
     score += nonBossDmg * (finalCrunch ? 0.15 : 0.6) + bossDmg * 8.0 - allyDmg * (finalCrunch ? 1.5 : 3.5);
   } else if (safeFarmingWindow) {
-    score -= allyDmg * 10.5;
+    score -= allyDmg * (!hasAliveBand && snap.initChipFarmReady ? 6.0 : 10.5);
   } else if (strategy.farming && initNonBossCount >= 1) {
     const cmdOffId = initHasBoss ? snap.officerIds[snap.units[snap.victorySlot].officer] : -1;
     const hasBossDuel = activeDuels.some((d) => d.endsBattle || d.enemyOfficer === cmdOffId);

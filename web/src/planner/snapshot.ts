@@ -23,11 +23,13 @@ import {
 } from '../commander';
 import { healUseful } from '../engine/battle/combat';
 import { rangeCells, type Field } from '../engine/battle/hex';
-import { castableTactics, healKind, maxHp, maxMp, type ItemLookup } from '../engine/battle/rules';
+import { attackPower, castableTactics, defencePower, healKind, maxHp, maxMp, physicalDamage, type ItemLookup } from '../engine/battle/rules';
 import {
+  CLASS_ATTACK_TYPE,
   CLASS_BAND,
   CLASS_MOVE,
   CLASS_MOVE_TYPE,
+  CLASS_RANGE,
   CLASS_SORCERER,
   CLASS_SUPPLY,
   moveCost,
@@ -178,6 +180,10 @@ export interface SimSnapshot {
   initFarmableMp: number;
   initFarmableBandPotential: number;
   initChipFarmReady: boolean;
+  initTwoEnemySandbag: boolean;
+  initHasRecNonBoss: boolean;
+  initLurableSandbag: boolean;
+  initLurable: { slot: number; rx: number; ry: number; dist: number } | null;
   initNeedsExpCount: number;
   initFighterCount: number;
   prioritySet: ReadonlySet<number>;
@@ -537,10 +543,331 @@ export function pickBossMarchOrder(
  * - `chipFarmReady`: true when a lone static enemy stands on a HP-regenerating tile (>=55% HP) and
  *   healthy `needsExp` physical fighters can safely chip-attack for EXP without killing it early.
  */
+/** Exact match to MAIN.EXE `rangeCells(CLASS_RANGE[u.cls])` (`hex.ts:90-115`). */
+export function inPhysicalAttackRange(u: { x: number; y: number; cls: number }, foe: { x: number; y: number }): boolean {
+  const r = CLASS_RANGE[u.cls] ?? 0xff;
+  if (r === 0xff) return false;
+  const dx = Math.abs(u.x - foe.x);
+  const dy = Math.abs(u.y - foe.y);
+  const manh = dx + dy;
+  const cheb = Math.max(dx, dy);
+  if (r === 0) return manh === 1;
+  if (r === 1) return manh >= 1 && cheb <= 1;
+  if (r === 2) return manh === 2;
+  if (r === 3) return (dx === 1 && dy === 1) || (cheb === 2 && manh <= 3);
+  if (r === 4) return (dx === 1 && dy === 1) || (cheb === 2 && manh <= 4) || (manh === 3 && (dx === 0 || dy === 0));
+  return false;
+}
+
+export interface ChipFarmTarget {
+  target: BattleUnit;
+  isPreDuelBoss: boolean;
+  isNonBossSandbag: boolean;
+}
+
+/**
+ * Computes the minimum HP `target` MUST retain after chipping so an active battle-ending duel/event
+ * actor can still survive its own mandatory pre-event normal attack (`ai.ts:434 -> ai.ts:488`) before
+ * `MAIN.EXE` `unitEvents` (`1cb6:8ad2`) fires the +100 EXP duel. Returns 0 if no duel actor is active.
+ */
+export function computeDuelSafeHpFloor(
+  s: BattleState,
+  terrain: Uint8Array,
+  target: BattleUnit,
+  stageIntel: StageIntel | null = null,
+  victorySlot: number = ENEMY_COMMANDER,
+): number {
+  if (!stageIntel) return 0;
+  const tgtTerr = terrain[target.y * s.width + target.x];
+  const tgtDef = defencePower(
+    {
+      cls: target.cls,
+      level: target.level,
+      force: target.force ?? 65,
+      lead: target.lead ?? 65,
+      intel: target.intel ?? 65,
+      hp: target.troops,
+      exp: 0,
+      items: target.items ?? [],
+    },
+    target.morale,
+    () => undefined,
+  );
+  let maxActorDmg = 0;
+  let hasActor = false;
+  for (const ev of [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])]) {
+    if (ev.enemyOfficer !== target.officer || !isBattleEndingEvent(ev, s, victorySlot)) continue;
+    for (const u of s.ours) {
+      if ((ev.actorOfficer !== 0x400 && ev.actorOfficer !== u.officer) || hasMpOverflowRisk(u)) continue;
+      hasActor = true;
+      const d = physicalDamage({
+        attack: attackPower(
+          {
+            cls: u.cls,
+            level: u.level,
+            force: u.force ?? 65,
+            lead: u.lead ?? 65,
+            intel: u.intel ?? 65,
+            hp: u.troops,
+            exp: 0,
+            items: u.items ?? [],
+          },
+          u.morale,
+          () => undefined,
+        ),
+        defence: tgtDef,
+        attackerClass: u.cls,
+        defenderClass: target.cls,
+        defenderTerrain: tgtTerr,
+        defenderHp: target.troops,
+        counter: false,
+      });
+      if (d > maxActorDmg) maxActorDmg = d;
+    }
+  }
+  if (!hasActor) return 0;
+  return Math.max(Math.round(target.maxTroops * 0.44), Math.ceil(maxActorDmg * 1.45) + 45);
+}
+
+/**
+ * Finds a mobile non-boss enemy that can be lured onto a nearby `RECOVERY` tile (village/fortress/barracks)
+ * via `MAIN.EXE` `isWeak` (`hp <= 40%`, `+50` influence on recovery terrain) when no 군악대 exists and the
+ * static boss is NOT on a recovery tile.
+ * Supports:
+ *  - 2 enemies (`staticBoss + 1 mobile non-boss`) within `dist <= 8` of a recovery tile (pull-back + weaken).
+ *  - 3 enemies when one mobile non-boss is ALREADY weak (`<= 45% HP`) within `dist <= 3` of a recovery tile.
+ */
+export function findLurableSandbag(
+  s: BattleState,
+  terrain?: Uint8Array | null,
+  victorySlot: number = ENEMY_COMMANDER,
+): { enemy: BattleUnit; rx: number; ry: number; distToRec: number } | null {
+  if (!terrain || s.ours.length < 2 || s.enemies.length < 2 || s.enemies.length > 3) return null;
+  if (s.ours.some((u) => u.cls === CLASS_BAND && (u.flags & UnitFlag.Confused) === 0)) return null;
+  const cmd = victorySlot !== NONE ? s.enemies.find((e) => e.slot === victorySlot) : undefined;
+  if (!cmd || cmd.mode !== MODE_HOLD || RECOVERY.has(terrain[cmd.y * s.width + cmd.x])) return null;
+  const nonBoss = s.enemies.filter((e) => e.slot !== cmd.slot);
+  if (nonBoss.some((e) => RECOVERY.has(terrain[e.y * s.width + e.x]))) return null;
+  const candidates =
+    s.enemies.length === 2
+      ? nonBoss.filter((e) => e.mode !== MODE_HOLD)
+      : nonBoss.filter((e) => e.mode !== MODE_HOLD && ratio(e) <= 0.45);
+  const rMax = s.enemies.length === 2 ? 10 : 3;
+  let best: { enemy: BattleUnit; rx: number; ry: number; distToRec: number; score: number } | null = null;
+  for (const other of candidates) {
+    const mt = CLASS_MOVE_TYPE[other.cls] ?? 0;
+    const noCounter = CLASS_ATTACK_TYPE[other.cls] !== 0 ? 1 : 0;
+    for (let y = Math.max(0, other.y - rMax); y <= Math.min(s.height - 1, other.y + rMax); y++) {
+      for (let x = Math.max(0, other.x - rMax); x <= Math.min(s.width - 1, other.x + rMax); x++) {
+        const idx = y * s.width + x;
+        if (!RECOVERY.has(terrain[idx]) || moveCost(mt, terrain[idx]) === 0xff) continue;
+        const d = Math.abs(x - other.x) + Math.abs(y - other.y);
+        if (d > rMax) continue;
+        if (Math.abs(x - cmd.x) + Math.abs(y - cmd.y) <= 2) continue;
+        const def = terrainDefence(terrain[idx]);
+        const sc = noCounter * 20 + def * 0.5 + other.level * 2 - d * 6;
+        if (!best || sc > best.score) {
+          best = { enemy: other, rx: x, ry: y, distToRec: d, score: sc };
+        }
+      }
+    }
+  }
+  return best ? { enemy: best.enemy, rx: best.rx, ry: best.ry, distToRec: best.distToRec } : null;
+}
+
+/**
+ * Identifies a general safe physical chip-farming target when turns remain:
+ * 1) Lone enemy standing on a HP-regenerating tile (`RECOVERY`: village/fortress/barracks, >=35% HP).
+ * 2) Two enemies remaining with NO 군악대: static `MODE_HOLD` boss (not on recovery) + 1 non-boss standing
+ *    on a `RECOVERY` tile that heals +20% HP every turn.
+ * 3) Lone static boss with a live battle-ending duel/event actor where at least one OTHER healthy
+ *    `needsExp` ally can safely chip above `computeDuelSafeHpFloor` before the duel finishes it!
+ */
+export function pickChipFarmTarget(
+  s: BattleState,
+  terrain?: Uint8Array | null,
+  stageIntel: StageIntel | null = null,
+  victorySlot: number = ENEMY_COMMANDER,
+): ChipFarmTarget | null {
+  if (!terrain || s.ours.length < 2) return null;
+  const hasBand = s.ours.some((u) => u.cls === CLASS_BAND && (u.flags & UnitFlag.Confused) === 0);
+  const isEndingActorOn = (u: BattleUnit, foe: BattleUnit) =>
+    Boolean(
+      stageIntel &&
+        [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])].some(
+          (ev) =>
+            ev.enemyOfficer === foe.officer &&
+            (ev.actorOfficer === 0x400 || ev.actorOfficer === u.officer) &&
+            isBattleEndingEvent(ev, s, victorySlot),
+        ),
+    );
+  const hasChipperFor = (foe: BattleUnit) =>
+    s.ours.some(
+      (u) =>
+        needsExp(u) &&
+        classReach(u.cls) > 0 &&
+        u.cls !== CLASS_BAND &&
+        u.cls !== CLASS_SUPPLY &&
+        !hasMpOverflowRisk(u) &&
+        !isEndingActorOn(u, foe),
+    );
+
+  if (s.enemies.length === 1) {
+    const lone = s.enemies[0];
+    if (RECOVERY.has(terrain[lone.y * s.width + lone.x]) && ratio(lone) >= 0.35 && hasChipperFor(lone)) {
+      return { target: lone, isPreDuelBoss: false, isNonBossSandbag: false };
+    }
+    if (isSleepingEnemy(lone) && stageIntel) {
+      const duelFloor = computeDuelSafeHpFloor(s, terrain, lone, stageIntel, victorySlot);
+      if (duelFloor > 0 && lone.troops > duelFloor) {
+        const chippers = selectSafeChippers(s, terrain, lone, NONE, stageIntel, victorySlot, undefined, true);
+        if (chippers.length > 0) {
+          return { target: lone, isPreDuelBoss: true, isNonBossSandbag: false };
+        }
+      }
+    }
+    return null;
+  }
+
+  if (s.enemies.length === 2 && !hasBand) {
+    const cmd = victorySlot !== NONE ? s.enemies.find((e) => e.slot === victorySlot) : undefined;
+    const other = cmd ? s.enemies.find((e) => e.slot !== cmd.slot) : undefined;
+    if (
+      cmd &&
+      other &&
+      cmd.mode === MODE_HOLD &&
+      !RECOVERY.has(terrain[cmd.y * s.width + cmd.x]) &&
+      RECOVERY.has(terrain[other.y * s.width + other.x]) &&
+      hasChipperFor(other)
+    ) {
+      return { target: other, isPreDuelBoss: false, isNonBossSandbag: true };
+    }
+  }
+  return null;
+}
+
+/**
+ * Selects up to 2 overkill-safe chippers for `target` using exact `MAIN.EXE` `physicalDamage` math so
+ * recovery-tile sandbags and pre-duel bosses are NEVER accidentally killed (nor pushed below
+ * `computeDuelSafeHpFloor`), and `leader`/`vipSlot` never melee-charges a fortress boss during 군악대 farming.
+ */
+export function selectSafeChippers(
+  s: BattleState,
+  terrain: Uint8Array,
+  target: BattleUnit,
+  vipSlot: number = NONE,
+  stageIntel: StageIntel | null = null,
+  victorySlot: number = ENEMY_COMMANDER,
+  inDebuffFn?: (u: BattleUnit, availNow: number[]) => boolean,
+  ignoreAllyHp = false,
+): BattleUnit[] {
+  const hasBand = s.ours.some((u) => u.cls === CLASS_BAND && (u.flags & UnitFlag.Confused) === 0);
+  const tgtTerr = terrain[target.y * s.width + target.x];
+  const tgtOff = {
+    cls: target.cls,
+    level: target.level,
+    force: target.force ?? 65,
+    lead: target.lead ?? 65,
+    intel: target.intel ?? 65,
+    hp: target.troops,
+    exp: 0,
+    items: target.items ?? [],
+  };
+  const tgtDef = defencePower(tgtOff, target.morale, () => undefined);
+  const tgtAtk = attackPower(tgtOff, target.morale, () => undefined);
+  const duelFloor = computeDuelSafeHpFloor(s, terrain, target, stageIntel, victorySlot);
+  const tgtOnRec = RECOVERY.has(tgtTerr);
+  const minRemain =
+    duelFloor > 0
+      ? duelFloor
+      : tgtOnRec && classReach(target.cls) === 1
+        ? Math.max(150, Math.round(target.maxTroops * 0.36))
+        : Math.max(90, Math.round(target.maxTroops * 0.22));
+  let hpBudget = target.troops - minRemain;
+  if (hpBudget <= 0) return [];
+  const isEndingActor = (x: BattleUnit) =>
+    Boolean(
+      stageIntel &&
+        [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])].some(
+          (ev) =>
+            ev.enemyOfficer === target.officer &&
+            (ev.actorOfficer === 0x400 || ev.actorOfficer === x.officer) &&
+            isBattleEndingEvent(ev, s, victorySlot),
+        ),
+    );
+
+  const cands: { unit: BattleUnit; dmg: number }[] = [];
+  for (const x of s.ours) {
+    if (!needsExp(x) || x.cls === CLASS_BAND || x.cls === CLASS_SUPPLY || hasMpOverflowRisk(x)) continue;
+    if ((x.flags & UnitFlag.Confused) !== 0 || classReach(x.cls) <= 0) continue;
+    if (isEndingActor(x)) continue;
+    const isProt = x.slot === s.leader || x.slot === vipSlot;
+    if (hasBand && classReach(x.cls) === 1) continue;
+    if (!ignoreAllyHp && ratio(x) < (isProt ? 0.68 : 0.58)) continue;
+    const xNow = castableTactics({ cls: x.cls, level: x.level } as Parameters<typeof castableTactics>[0], x.mp, s.learnTable);
+    if (xNow.some((t) => t >= 30 && t <= 35)) continue;
+    if (inDebuffFn && inDebuffFn(x, xNow)) continue;
+
+    const xOff = {
+      cls: x.cls,
+      level: x.level,
+      force: x.force ?? 65,
+      lead: x.lead ?? 65,
+      intel: x.intel ?? 65,
+      hp: ignoreAllyHp ? x.maxTroops : x.troops,
+      exp: 0,
+      items: x.items ?? [],
+    };
+    const dmg = physicalDamage({
+      attack: attackPower(xOff, x.morale, () => undefined),
+      defence: tgtDef,
+      attackerClass: x.cls,
+      defenderClass: target.cls,
+      defenderTerrain: tgtTerr,
+      defenderHp: target.troops,
+      counter: false,
+    });
+    const meleeCounterRisk = tgtOnRec && classReach(x.cls) === 1 && classReach(target.cls) === 1 && CLASS_ATTACK_TYPE[x.cls] === 0;
+    const worstDmg = Math.ceil(dmg * (meleeCounterRisk ? 1.55 : 1.25));
+    if (worstDmg >= target.troops * 0.78 || worstDmg > hpBudget) continue;
+    if (isProt && classReach(x.cls) === 1) {
+      const retal = physicalDamage({
+        attack: tgtAtk,
+        defence: defencePower(xOff, x.morale, () => undefined),
+        attackerClass: target.cls,
+        defenderClass: x.cls,
+        defenderTerrain: 0,
+        defenderHp: ignoreAllyHp ? x.maxTroops : x.troops,
+        counter: false,
+      });
+      if (retal >= (ignoreAllyHp ? x.maxTroops : x.troops) * 0.45) continue;
+    }
+    cands.push({ unit: x, dmg: worstDmg });
+  }
+
+  cands.sort(
+    (a, b) =>
+      (classReach(b.unit.cls) >= 2 ? 1 : 0) - (classReach(a.unit.cls) >= 2 ? 1 : 0) ||
+      a.unit.level - b.unit.level ||
+      dist(a.unit, target) - dist(b.unit, target),
+  );
+  const picked: BattleUnit[] = [];
+  for (const c of cands) {
+    if (picked.length >= 2) break;
+    if (c.dmg <= hpBudget) {
+      picked.push(c.unit);
+      hpBudget -= c.dmg;
+    }
+  }
+  return picked;
+}
+
 export function computeFarmResources(
   s: BattleState,
   terrain?: Uint8Array | null,
-): { hasBand: boolean; bandCount: number; farmableMp: number; bandPotential: number; chipFarmReady: boolean } {
+  stageIntel: StageIntel | null = null,
+  victorySlot: number = ENEMY_COMMANDER,
+): { hasBand: boolean; bandCount: number; farmableMp: number; bandPotential: number; chipFarmReady: boolean; twoEnemySandbag: boolean } {
   const bandCount = s.ours.filter((u) => u.cls === CLASS_BAND).length;
   const hasBand = bandCount > 0;
   const anyNeedyAlly = s.ours.some((a) => a.troops < a.maxTroops || a.morale < 100 || (a.flags & UnitFlag.Confused) !== 0);
@@ -590,16 +917,128 @@ export function computeFarmResources(
       }
     }
   }
-  const loneFoe = s.enemies.length === 1 ? s.enemies[0] : undefined;
-  const chipFarmReady = Boolean(
-    loneFoe &&
-      terrain &&
-      RECOVERY.has(terrain[loneFoe.y * s.width + loneFoe.x]) &&
-      ratio(loneFoe) >= 0.35 &&
-      s.ours.length >= 2 &&
-      s.ours.some((u) => needsExp(u) && ratio(u) >= 0.65 && classReach(u.cls) > 0 && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY),
+  const chipInfo = pickChipFarmTarget(s, terrain, stageIntel, victorySlot);
+  const chipFarmReady = Boolean(chipInfo);
+  const twoEnemySandbag = Boolean(chipInfo?.isNonBossSandbag);
+  return { hasBand, bandCount, farmableMp, bandPotential, chipFarmReady, twoEnemySandbag };
+}
+
+/**
+ * Picks a safe non-countering tank-sponge (`CLASS_ATTACK_TYPE[cls] !== 0`, 0% counterattack chance in MAIN.EXE)
+ * to park at `dist === 1` beside `loneFoe` during `FARM_DRAIN` so `loneFoe`'s harmless melee hits create fresh
+ * HP + morale deficits every turn for `군악대` `#21 격려` (4 MP, +12 EXP) and `수송대` `#24 원조` (6 MP, +12 EXP) —
+ * 6x more EXP/MP than area `#30/#33`!
+ *
+ * Priority 0: Archers (`cls = 3,4,5`) — blind spot at `dist === 1`, NEVER physically attacks `loneFoe` even at 0 MP!
+ * Priority 1: Non-countering melee (`cls = 0,1,2,6,7,8`) that can stay `Acted` via direct tactic (`#18` on morale>25
+ *             or `#21..#29`) OR when `loneFoe` stands on a `RECOVERY` tile at >=48% HP.
+ */
+export function pickFarmTankSponge(
+  s: BattleState,
+  terrain: Uint8Array,
+  loneFoe: BattleUnit,
+  vipSlot: number = NONE,
+  stageIntel: StageIntel | null = null,
+  victorySlot: number = ENEMY_COMMANDER,
+): BattleUnit | null {
+  if (classReach(loneFoe.cls) !== 1) return null;
+  if (loneFoe.cls === CLASS_SORCERER && loneFoe.mp >= 4) return null;
+  const hasBand = s.ours.some((u) => u.cls === CLASS_BAND && (u.flags & UnitFlag.Confused) === 0);
+  const hasSingleHealSupport = s.ours.some((u) => {
+    if ((u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY) || !needsExp(u)) return false;
+    if ((u.flags & UnitFlag.Confused) !== 0) return false;
+    const effMp = hasBand ? Math.max(u.mp, 8) : u.mp;
+    if (effMp < 4) return false;
+    return castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], effMp, s.learnTable).some(
+      (t) => t >= 21 && t <= 29,
+    );
+  });
+  if (!hasSingleHealSupport) return null;
+
+  const foeOnRec = RECOVERY.has(terrain[loneFoe.y * s.width + loneFoe.x]);
+  const foeAtk = attackPower(
+    {
+      cls: loneFoe.cls,
+      level: loneFoe.level,
+      force: loneFoe.force ?? 65,
+      lead: loneFoe.lead ?? 65,
+      intel: loneFoe.intel ?? 65,
+      hp: loneFoe.troops,
+      exp: 0,
+      items: loneFoe.items ?? [],
+    },
+    loneFoe.morale,
+    () => undefined,
   );
-  return { hasBand, bandCount, farmableMp, bandPotential, chipFarmReady };
+  const isEndingActor = (u: BattleUnit) =>
+    Boolean(
+      stageIntel &&
+        [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])].some(
+          (ev) =>
+            ev.enemyOfficer === loneFoe.officer &&
+            (ev.actorOfficer === 0x400 || ev.actorOfficer === u.officer) &&
+            isBattleEndingEvent(ev, s, victorySlot),
+        ),
+    );
+
+  let best: { unit: BattleUnit; tier: number; score: number } | null = null;
+  for (const u of s.ours) {
+    if (u.slot === s.leader || u.slot === vipSlot) continue;
+    if (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || u.cls === CLASS_SORCERER) continue;
+    if (CLASS_ATTACK_TYPE[u.cls] === 0) continue; // 산적/무도가 can counterattack!
+    if ((u.flags & UnitFlag.Confused) !== 0 || hasMpOverflowRisk(u)) continue;
+    if (ratio(u) < 0.65 || isEndingActor(u)) continue;
+
+    const uDef = defencePower(
+      {
+        cls: u.cls,
+        level: u.level,
+        force: u.force ?? 65,
+        lead: u.lead ?? 65,
+        intel: u.intel ?? 65,
+        hp: u.troops,
+        exp: 0,
+        items: u.items ?? [],
+      },
+      u.morale,
+      () => undefined,
+    );
+    const estHit = physicalDamage({
+      attack: foeAtk,
+      defence: uDef,
+      attackerClass: loneFoe.cls,
+      defenderClass: u.cls,
+      defenderTerrain: 0,
+      defenderHp: u.troops,
+      counter: false,
+    });
+    if (estHit >= u.maxTroops * 0.44 || estHit >= u.troops * 0.55) continue;
+
+    const isArcher = u.cls === 3 || u.cls === 4 || u.cls === 5;
+    let tier = -1;
+    if (isArcher) {
+      // Blind spot at dist === 1: NEVER attacks loneFoe physically even with 0 MP!
+      tier = 0;
+    } else {
+      const availNow = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
+      const canStayActed =
+        availNow.some((t) => (t >= 18 && t <= 20 && loneFoe.morale > 25) || (t >= 30 && t <= 35)) ||
+        (u.morale < 100 && availNow.some((t) => t >= 21 && t <= 23)) ||
+        (u.troops < u.maxTroops && availNow.some((t) => t >= 24 && t <= 29));
+      const safeArrival = dist(u, loneFoe) === 1 || (foeOnRec ? ratio(loneFoe) >= 0.48 : ratio(loneFoe) >= 0.6);
+      if ((canStayActed && safeArrival) || (foeOnRec && ratio(loneFoe) >= 0.48)) {
+        tier = 1;
+      }
+    }
+    if (tier < 0) continue;
+
+    // Prefer already-adjacent sponge, higher HP/durability, and lower damage taken
+    const sc = (dist(u, loneFoe) === 1 ? 100 : -dist(u, loneFoe) * 10) + u.troops * 0.02 - estHit * 0.05;
+    if (!best || tier < best.tier || (tier === best.tier && sc > best.score)) {
+      best = { unit: u, tier, score: sc };
+    }
+  }
+  return best ? best.unit : null;
 }
 
 /** True when the enemy in `slot` (e.g. stage boss) can strike or cast on `(x, y)` on its next turn. */
@@ -741,7 +1180,8 @@ export function buildSnapshot(
   );
   // Brace when turn-based enemy reinforcements arrive within 2 turns (not 5 turns — waiting 5 full turns
   // freezes the whole army on Turns 1-5 and causes Turn 30 timeout defeats!).
-  const imminentReinforcement = Boolean(hasImminentTurnAmbush(intel, s.turn, 2));
+  const immAmb = hasImminentTurnAmbush(intel, s.turn, 2);
+  const imminentReinforcement = Boolean(immAmb && (immAmb.spawnCount ?? 2) >= 2);
   const staticDefenders =
     !imminentReinforcement && (allStatic || (Boolean(cmdUnit && isSleepingEnemy(cmdUnit)) && !hasCloseMobile));
   const bossOnRecovery = Boolean(cmdUnit && RECOVERY.has(mapTerrain[cmdUnit.y * w + cmdUnit.x]));
@@ -784,8 +1224,19 @@ export function buildSnapshot(
     (u) => u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY && ratio(u) >= 0.55 && (u.flags & UnitFlag.Confused) === 0,
   ).length;
   const hasFutureTurnAmbush = Boolean(
-    intel?.ambushes?.some((a) => a.kind === 'turn' && (a.turn === 0 || a.turn > s.turn + 1)),
+    intel?.ambushes?.some((a) => a.kind === 'turn' && (a.spawnCount ?? 2) >= 2 && (a.turn === 0 || a.turn > s.turn + 1)),
   );
+  const initHasRecNonBoss = Boolean(
+    cmdUnit &&
+      cmdUnit.mode === MODE_HOLD &&
+      !bossOnRecovery &&
+      s.enemies.some((e) => e.slot !== victorySlot && RECOVERY.has(mapTerrain[e.y * w + e.x])),
+  );
+  const lurableInfo = findLurableSandbag(s, mapTerrain, victorySlot);
+  const initLurableSandbag = Boolean(lurableInfo);
+  const initLurable = lurableInfo
+    ? { slot: lurableInfo.enemy.slot, rx: lurableInfo.rx, ry: lurableInfo.ry, dist: lurableInfo.distToRec }
+    : null;
   const prioritySet = new Set<number>(priorityOfficers ?? []);
   const initUrgencyWeight = new Map<number, number>();
   for (const slot of playerSlots) {
@@ -814,7 +1265,7 @@ export function buildSnapshot(
         : 1.0;
     initUrgencyWeight.set(slot, urg.weight * earlySnowballMul);
   }
-  const farmRes = computeFarmResources(s, mapTerrain);
+  const farmRes = computeFarmResources(s, mapTerrain, intel, victorySlot);
   const bossDuelDist = computeBossDuelDist(s, intel, victorySlot);
   const activeSlots: number[] = [];
   for (let i = 0; i < UNIT_SLOTS; i++) {
@@ -872,6 +1323,10 @@ export function buildSnapshot(
     initFarmableMp: farmRes.farmableMp,
     initFarmableBandPotential: farmRes.bandPotential,
     initChipFarmReady: farmRes.chipFarmReady,
+    initTwoEnemySandbag: farmRes.twoEnemySandbag,
+    initHasRecNonBoss,
+    initLurableSandbag,
+    initLurable,
     initNeedsExpCount,
     initFighterCount,
     prioritySet,
@@ -973,6 +1428,7 @@ export function augmentPlannerActions(
   const actions = decideActions(s, strategy, orders, vipSlot).filter((a) => {
     const u = s.bySlot.get(a.slot);
     if (!u) return true;
+    if (hasMpOverflowRisk(u)) return false;
     const isHealerOrSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || canCastHpHeal(u, s.learnTable);
     if (!isHealerOrSupport) return true;
     const tgt = s.bySlot.get(a.target);
@@ -994,17 +1450,86 @@ export function augmentPlannerActions(
     return pool.filter((t) => cells.has(t.y * s.width + t.x));
   };
 
+  const simHp = new Map<number, number>();
+  const simMorale = new Map<number, number>();
+  const simConfused = new Map<number, boolean>();
+  for (const a of allies) {
+    simHp.set(a.slot, a.troops);
+    simMorale.set(a.slot, a.morale);
+    simConfused.set(a.slot, (a.flags & UnitFlag.Confused) !== 0);
+  }
+  const applySimHeal = (caster: BattleUnit, tactic: number, targetSlot: number) => {
+    if (tactic < 21 || tactic > 35) return;
+    const k = healKind(tactic);
+    const p = tactic >= 30 ? (tactic - 30) % 3 : TACTIC_POWER[tactic];
+    const hpGain = (k & 1) ? (p + 1) * 600 + Math.trunc(((caster.level * (caster.intel ?? 65)) & 0xffff) / 20) : 0;
+    const moraleGain = (k & 2) ? (p + 3) * 10 + Math.trunc(caster.level / 10) : 0;
+    const targets =
+      tactic >= 30
+        ? unitsInShape(caster, p | 0x80, true)
+        : (() => {
+            const t = s.bySlot.get(targetSlot);
+            return t ? [t] : [];
+          })();
+    for (const t of targets) {
+      if (hpGain > 0) simHp.set(t.slot, Math.min(t.maxTroops, (simHp.get(t.slot) ?? t.troops) + hpGain));
+      if (moraleGain > 0) {
+        const nm = Math.min(100, (simMorale.get(t.slot) ?? t.morale) + moraleGain);
+        simMorale.set(t.slot, nm);
+        if (nm >= 80) simConfused.set(t.slot, false);
+      }
+    }
+  };
+  for (const a of actions) {
+    const cu = s.bySlot.get(a.slot);
+    if (cu) applySimHeal(cu, a.tactic, a.target);
+  }
+
   const canHeal = (t: BattleUnit, tactic: number) =>
     healUseful(
       healKind(tactic),
-      { cls: t.cls, level: t.level, hp: t.troops } as Parameters<typeof healUseful>[1],
-      t.morale,
-      (t.flags & UnitFlag.Confused) !== 0,
+      { cls: t.cls, level: t.level, hp: simHp.get(t.slot) ?? t.troops } as Parameters<typeof healUseful>[1],
+      simMorale.get(t.slot) ?? t.morale,
+      simConfused.get(t.slot) ?? (t.flags & UnitFlag.Confused) !== 0,
     );
 
-  const anyAllyHurt = allies.some((a) => ratio(a) < 0.72);
+  // Detect active tank-sponge loop on a lone unconfused melee foe: prefer #18..#20 (morale drop) over #15..#17
+  // (confusion) so the foe keeps hitting our non-countering tank to feed #21/#24 (+12 EXP/turn)!
+  const loneEnemy = s.enemies.length === 1 ? s.enemies[0] : null;
+  const activeSpongeLoop = Boolean(
+    loneEnemy &&
+      classReach(loneEnemy.cls) === 1 &&
+      (loneEnemy.cls !== CLASS_SORCERER || loneEnemy.mp < 4) &&
+      (loneEnemy.flags & UnitFlag.Confused) === 0 &&
+      s.ours.some(
+        (u) =>
+          u.slot !== s.leader &&
+          u.slot !== vipSlot &&
+          CLASS_ATTACK_TYPE[u.cls] !== 0 &&
+          ratio(u) >= 0.65 &&
+          dist(u, loneEnemy) === 1,
+      ) &&
+      s.ours.some(
+        (u) =>
+          (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) &&
+          needsExp(u) &&
+          u.mp >= 4 &&
+          castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable).some(
+            (t) => t >= 21 && t <= 29,
+          ),
+      ),
+  );
 
-  for (const u of s.ours) {
+  // Supports (군악대/수송대, +12 EXP for #21..#29) claim single-target heals BEFORE +8 EXP non-supports!
+  const casterOrder = s.ours
+    .slice()
+    .sort((a, b) => {
+      const aSup = a.cls === CLASS_BAND || a.cls === CLASS_SUPPLY ? 0 : 1;
+      const bSup = b.cls === CLASS_BAND || b.cls === CLASS_SUPPLY ? 0 : 1;
+      return aSup - bSup || a.slot - b.slot;
+    });
+
+  for (const u of casterOrder) {
     if (actions.length >= 15) break;
     if (used.has(u.slot) || !needsExp(u) || u.mp < 4) continue;
     if (u.flags & (UnitFlag.Confused | UnitFlag.Acted)) continue;
@@ -1052,18 +1577,29 @@ export function augmentPlannerActions(
     const areaHeals = avail.filter((t) => t >= 30 && t <= 35).sort((a, b) => TACTIC_MP[a] - TACTIC_MP[b]);
     const debuffs = avail
       .filter((t) => t >= 15 && t <= 20)
-      .sort((a, b) => (a <= 17 ? 0 : 1) - (b <= 17 ? 0 : 1) || TACTIC_MP[a] - TACTIC_MP[b]);
+      .sort((a, b) => {
+        if (activeSpongeLoop) {
+          return (a >= 18 ? 0 : 1) - (b >= 18 ? 0 : 1) || TACTIC_MP[a] - TACTIC_MP[b];
+        }
+        return (a <= 17 ? 0 : 1) - (b <= 17 ? 0 : 1) || TACTIC_MP[a] - TACTIC_MP[b];
+      });
 
     let pick: TacticAction | null = null;
     const expSup = isSupport ? 12 : 8;
+    const anySimHurt = allies.some((a) => (simHp.get(a.slot) ?? a.troops) < a.maxTroops * 0.72);
 
     // 1) Support single heals (+12 EXP for 군악대/수송대, +8 EXP for 유비/others)
-    if (isSupport || anyAllyHurt || holding || u.slot === s.leader) {
-      if (anyAllyHurt) {
+    if (isSupport || anySimHurt || holding || u.slot === s.leader) {
+      if (anySimHurt) {
         for (const t of hpHealsOnly) {
           const needy = unitsInShape(u, TACTIC_POWER[t] | 0x80, true)
-            .filter((a) => ratio(a) < 0.82 && canHeal(a, t))
-            .sort((a, b) => (a.slot === s.leader || a.slot === vipSlot ? -1 : 0) - (b.slot === s.leader || b.slot === vipSlot ? -1 : 0) || ratio(a) - ratio(b))[0];
+            .filter((a) => (simHp.get(a.slot) ?? a.troops) < a.maxTroops * 0.82 && canHeal(a, t))
+            .sort(
+              (a, b) =>
+                (a.slot === s.leader || a.slot === vipSlot ? -1 : 0) - (b.slot === s.leader || b.slot === vipSlot ? -1 : 0) ||
+                (simHp.get(a.slot) ?? a.troops) / Math.max(1, a.maxTroops) -
+                  (simHp.get(b.slot) ?? b.troops) / Math.max(1, b.maxTroops),
+            )[0];
           if (needy) {
             pick = { slot: u.slot, tactic: t, target: needy.slot, exp: expSup, text: `${u.name}: [육성 치유] #${t} → ${needy.name} (+${expSup} EXP)` };
             break;
@@ -1087,9 +1623,10 @@ export function augmentPlannerActions(
       pick = { slot: u.slot, tactic: t, target: u.slot, exp: 8, text: `${u.name}: [육성 광역] #${t} (+8 EXP)` };
     }
 
-    // 3) Guaranteed +8 EXP debuffs (#15..#17 confusion first, then #18..#20 morale drop with morale-rout guard)
+    // 3) Guaranteed +8 EXP debuffs (#15..#17 confusion first, or #18..#20 morale drop first during active tank-sponge loop)
     if (!pick && debuffs.length) {
       for (const t of debuffs) {
+        if (activeSpongeLoop && t <= 17) continue; // keep lone melee foe awake to feed #21/#24 tank-sponge!
         const foes = unitsInShape(u, TACTIC_POWER[t] | 0x80, false);
         const foe =
           t <= 17
@@ -1105,6 +1642,7 @@ export function augmentPlannerActions(
     if (pick) {
       actions.push(pick);
       used.add(u.slot);
+      applySimHeal(u, pick.tactic, pick.target);
     }
   }
   return actions;
@@ -1230,10 +1768,111 @@ export function clonePlan(p: CandidatePlan): CandidatePlan {
   };
 }
 
-export function safeOrders(s: BattleState, base: Order[]): Order[] {
+/**
+ * Returns a guaranteed-passive `MODE_MOVE_ONLY` order for an `intel=94 Lv.98` MP-overflow-risk unit.
+ * MAIN.EXE (`ai.ts:434`) flips `MoveNoAttack -> Wait` (enabling auto-heal/attack!) if a unit arrives
+ * at `(tx, ty)` on the same turn, and falls back to `planAttackNearest` (`ai.ts:402`) if `(tx, ty)`
+ * is unreachable. Picking a connected, unoccupied passable cell strictly beyond 1-turn movement cost
+ * keeps `u.mode === MoveNoAttack` after `applyMove`, guaranteeing +0 EXP.
+ */
+export function pickMpOverflowSafeOrder(u: BattleUnit, s: BattleState, terrain: Uint8Array): Order {
+  const w = s.width;
+  const h = s.height;
+  const mt = CLASS_MOVE_TYPE[u.cls] ?? 0;
+  const maxStep = (CLASS_MOVE[u.cls] ?? 4) + 2;
+  const occupied = new Set<number>();
+  const enemyCells = new Set<number>();
+  for (const unit of s.bySlot.values()) occupied.add(unit.y * w + unit.x);
+  for (const e of s.enemies) enemyCells.add(e.y * w + e.x);
+  const cost = new Int16Array(w * h).fill(-1);
+  const startIdx = u.y * w + u.x;
+  cost[startIdx] = 0;
+  const qx: number[] = [u.x];
+  const qy: number[] = [u.y];
+  let head = 0;
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  while (head < qx.length) {
+    const cx = qx[head];
+    const cy = qy[head];
+    head++;
+    const cc = cost[cy * w + cx];
+    for (const [dx, dy] of dirs) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const ni = ny * w + nx;
+      if (enemyCells.has(ni)) continue;
+      const mc = moveCost(mt, terrain[ni]);
+      if (mc === 0xff) continue;
+      const nc = cc + Math.max(1, mc);
+      if (cost[ni] === -1 || nc < cost[ni]) {
+        cost[ni] = nc;
+        qx.push(nx);
+        qy.push(ny);
+      }
+    }
+  }
+  let bestX = u.x;
+  let bestY = u.y;
+  let bestScore = -1e9;
+  let foundFar = false;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const c = cost[idx];
+      if (c <= 0 || occupied.has(idx)) continue;
+      const isFar = c > maxStep;
+      if (foundFar && !isFar) continue;
+      let ed = 99;
+      for (const e of s.enemies) {
+        const d = Math.abs(x - e.x) + Math.abs(y - e.y);
+        if (d < ed) ed = d;
+      }
+      let minAlly = 8;
+      for (const a of s.ours) {
+        if (a.slot === u.slot) continue;
+        const ad = Math.abs(x - a.x) + Math.abs(y - a.y);
+        if (ad < minAlly) minAlly = ad;
+      }
+      const sc = ed * 10 + minAlly * 2 + Math.min(c, 16) * 0.1;
+      if ((!foundFar && isFar) || sc > bestScore) {
+        if (isFar) foundFar = true;
+        bestScore = sc;
+        bestX = x;
+        bestY = y;
+      }
+    }
+  }
+  if (bestX === u.x && bestY === u.y) {
+    return {
+      slot: u.slot,
+      mode: MODE_HOLD,
+      target: NONE,
+      tx: u.x,
+      ty: u.y,
+      text: `${u.name}: MP오버플로 방지 대기`,
+    };
+  }
+  return {
+    slot: u.slot,
+    mode: MODE_MOVE_ONLY,
+    target: NONE,
+    tx: bestX,
+    ty: bestY,
+    text: `${u.name}: MP오버플로 방지 원거리 안전 이탈 (${bestX},${bestY})`,
+  };
+}
+
+export function safeOrders(s: BattleState, base: Order[], terrain?: Uint8Array): Order[] {
   const bySlot = new Map(base.map((o) => [o.slot, o]));
-  return s.ours.map(
-    (u) =>
+  return s.ours.map((u) => {
+    if (terrain && hasMpOverflowRisk(u)) return pickMpOverflowSafeOrder(u, s, terrain);
+    return (
       bySlot.get(u.slot) ?? {
         slot: u.slot,
         mode: MODE_ATTACK,
@@ -1241,8 +1880,9 @@ export function safeOrders(s: BattleState, base: Order[]): Order[] {
         tx: u.x,
         ty: u.y,
         text: `${u.name}: 가까운 적 교전`,
-      },
-  );
+      }
+    );
+  });
 }
 
 /**
