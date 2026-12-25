@@ -2921,4 +2921,162 @@ describe('multi-turn lookahead planner', () => {
     // Sorcerer must vacate (5,1) so 관우 can step in and finish the boss!
     expect(Math.abs(oSorc.tx - 5) + Math.abs(oSorc.ty - 0)).toBeGreaterThanOrEqual(2);
   });
+
+  it('does not stall in FARM_DRAIN when victoryOfficer has not spawned yet (multi-phase Phase-1 blocker)', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 46;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 12;
+    ds[0xe198] = 12; // plenty of turns left
+    ds[0xe199] = 50;
+    ds[0x3ad5] = 0b111;
+    const lt = 0x36c8;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 21 * CLASS_COUNT + 12] = 1;
+    ds[lt + 30 * CLASS_COUNT + 12] = 24;
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 85;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 7, 5, 2, 16, 1600, 20, 7); // 유비
+    putU(1, 1, 8, 5, 8, 18, 1900, 20, 7); // 관우
+    putU(2, 2, 6, 5, 12, 16, 1000, 20, 7); // 군악대
+    putU(15, 205, 11, 5, 2, 16, 1400, 0, 2); // Phase-1 blocker (NOT victoryOfficer=8!)
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 12);
+    terrain[5 * 16 + 11] = 13; // fortress
+    const intel: StageIntel = {
+      victoryOfficer: 8, // real boss not on field yet!
+      defeatOfficer: 0,
+      routVictoryOnly: false,
+      preferredVictory: 'combat-team-exp',
+      duels: [],
+      adjEvents: [],
+      exits: [],
+      treasures: [],
+      ambushes: [],
+      mapSwitches: [],
+    };
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 400, maxDepth: 2, stageIntel: intel });
+    expect(res.phase).not.toBe('FARM_DRAIN');
+    expect(res.orders.some((o) => o.text.includes('군악대 안전 파밍 중심'))).toBe(false);
+    // At least one fighter advances/engages the Phase-1 blocker instead of holding in place!
+    const oGu = res.orders.find((o) => o.slot === 1)!;
+    expect(oGu.mode === MODE_ATTACK || oGu.mode === MODE_MOVE || oGu.tx > 8).toBe(true);
+  });
+
+  it('allows non-HP-healer Lv.24+ 군악대 to cast #30 대격려 even when 유비 is wounded >4 tiles away', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 47;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 12;
+    ds[0xe198] = 5;
+    ds[0xe199] = 35;
+    ds[0x3ad5] = 0b111;
+    const lt = 0x36c8;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 21 * CLASS_COUNT + 12] = 1;
+    ds[lt + 30 * CLASS_COUNT + 12] = 24;
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 85;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 10, 5, 2, 26, 1100, 20, 7); // 유비 wounded (~42% HP) 7 tiles away from bands
+    putU(1, 1, 3, 5, 12, 28, 1400, 32, 7); // 군악대 #1 (paired at dist=1 with #2)
+    putU(2, 2, 4, 5, 12, 28, 1400, 32, 7); // 군악대 #2
+    putU(15, 20, 14, 5, 2, 26, 2000, 0, 2);
+    putU(16, 21, 13, 6, 2, 24, 1800, 0, 2);
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 12);
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 400, maxDepth: 2 });
+    // Paired Lv.28 군악대 cannot heal HP anyway and MUST still fire #30 대격려 for +8 EXP!
+    expect(res.actions.some((a) => (a.slot === 1 || a.slot === 2) && a.tactic === 30)).toBe(true);
+  });
+
+  it('does not freeze a morale-only (#21) + debuff (#18) fighter in FARM_DRAIN next to a full-morale wounded ally', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 48;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 12;
+    ds[0xe198] = 10;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b111;
+    const lt = 0x36c8;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 18 * CLASS_COUNT + 6] = 13; // 기병 knows #18 견제
+    ds[lt + 21 * CLASS_COUNT + 6] = 13; // 기병 knows #21 격려 (morale-only!)
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 90;
+      ds[o + 0x1a] = 85;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 4, 5, 0, 12, 1100, 0, 7); // 유비 (100% morale, slightly below max HP)
+    putU(1, 1, 5, 5, 6, 14, 1500, 36, 7); // 관우 (기병 Lv.14, 36 MP, #18 & #21)
+    putU(2, 2, 6, 5, 6, 14, 1400, 0, 7); // 장비 (100% morale, slightly missing HP)
+    putU(15, 20, 10, 5, 2, 16, 1600, 0, 2); // lone static enemy on fortress
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 12);
+    terrain[5 * 16 + 10] = 13;
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 450, maxDepth: 2 });
+    const oGu = res.orders.find((o) => o.slot === 1)!;
+    // 관우 must move closer toward the lone enemy at (10,5) to cast #18 instead of idling at (5,5)!
+    expect(oGu.mode === MODE_MOVE_ONLY || oGu.mode === MODE_MOVE).toBe(true);
+    expect(oGu.tx).toBeGreaterThan(5);
+  });
 });

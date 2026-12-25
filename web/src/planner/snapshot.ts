@@ -969,6 +969,8 @@ export function augmentPlannerActions(
   vipSlot: number = NONE,
   inFinish = false,
 ): TacticAction[] {
+  const canHelpPriorityHurt = (u: BattleUnit, hurt: BattleUnit): boolean =>
+    ((hurt.flags & UnitFlag.Confused) !== 0) || (hurt.troops < hurt.maxTroops && canCastHpHeal(u, s.learnTable));
   const actions = decideActions(s, strategy, orders, vipSlot).filter((a) => {
     const u = s.bySlot.get(a.slot);
     if (!u) return true;
@@ -977,7 +979,7 @@ export function augmentPlannerActions(
     const tgt = s.bySlot.get(a.target);
     if (tgt && (tgt.slot !== u.slot || minEnemyDist(s, u) <= 3) && (ratio(tgt) < 0.72 || (tgt.flags & UnitFlag.Confused) !== 0)) return true;
     const hurtPrio = findPriorityWoundedAlly(s, vipSlot, u.slot);
-    return !(hurtPrio && dist(u, hurtPrio) > 4);
+    return !(hurtPrio && canHelpPriorityHurt(u, hurtPrio) && dist(u, hurtPrio) > 4);
   });
   if (!strategy.farming || inFinish || !s.enemies.length || actions.length >= 15) return actions;
 
@@ -1017,20 +1019,30 @@ export function augmentPlannerActions(
     const reach = classReach(u.cls);
     const foeInAtkReach = reach > 0 && s.enemies.some((e) => dist(u, e) <= reach);
 
-    // Never reward a stranded support/healer (far from squad or wounded 유비/VIP) for idling in place to cast filler heals!
+    // Never reward a stranded HP healer (far from squad or wounded 유비/VIP) for idling in place to cast filler heals,
+    // without blocking non-HP-healer 군악대 from firing #30 대격려!
     if (isHealerOrSupport) {
       const hurtLeaderOrVip = findPriorityWoundedAlly(s, vipSlot, u.slot);
-      if (hurtLeaderOrVip && dist(u, hurtLeaderOrVip) > 4) continue;
+      if (hurtLeaderOrVip && canHelpPriorityHurt(u, hurtLeaderOrVip) && dist(u, hurtLeaderOrVip) > 4) continue;
       if (isSupport && !lateSpared) {
+        const canAreaNow = castableTactics(
+          { cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0],
+          u.mp,
+          s.learnTable,
+        ).some((t) => t >= 30 && t <= 35);
         const rear = squadRearCentroid(s, u.slot);
-        if (rear && dist(u, rear) > 5) continue;
+        if (!canAreaNow && rear && dist(u, rear) > 5) continue;
       }
     }
 
-    // During active combat (>2 foes), never interrupt an advancing/attacking fighter unless it is holding!
-    if (!isSupport && !lateSpared && !holding) {
-      if (foeInAtkReach) continue;
-      if (!isCaster && u.slot !== s.leader) continue;
+    // During active combat (>2 foes), never override a fighter's physical attack/kill when an enemy is in reach,
+    // and never interrupt an advancing/attacking fighter unless it is holding!
+    if (!isSupport && !lateSpared) {
+      if (!isCaster && foeInAtkReach) continue;
+      if (!holding) {
+        if (foeInAtkReach) continue;
+        if (!isCaster && u.slot !== s.leader) continue;
+      }
     }
 
     const avail = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
@@ -1124,7 +1136,7 @@ export function computeDynamicFinishTurns(
     // Safe Full-Turn Drain (2099+): when ONLY the lone boss remains, no ambushes exist, the squad still has
     // active farming resources (군악대 / MP / chipper), and 3+ healthy fighters are already staged beside the boss,
     // tighten finishTurns to exact kill window + safety buffer (extra buffer for fortress-regenerating bosses!).
-    if (hasFarmRes && initMinCmdDist <= 3 && initAvgCmdDist <= 5 && fighterCount >= (bossOnRecovery ? 4 : 3)) {
+    if (hasFarmRes && initMinCmdDist <= 3 && initAvgCmdDist <= 9 && fighterCount >= (bossOnRecovery ? 4 : 3)) {
       const killTurns = (bossOnRecovery ? 5 : 1) + (bossHpRatio > 0.7 ? 2 : bossHpRatio > 0.35 ? 1 : 0);
       const buf = bossOnRecovery ? 3 : 1;
       const floor = bossOnRecovery ? 8 : 3;
@@ -1132,11 +1144,12 @@ export function computeDynamicFinishTurns(
     }
     const regenExtra = bossOnRecovery ? (fighterCount < 4 ? 6 : 4) : 2;
     const fastSteps = Math.ceil(initMinCmdDist / 2.4) + regenExtra;
-    const avgFast = Math.ceil(initAvgCmdDist / 2.6) + (bossOnRecovery ? 4 : 1);
+    const avgFast = Math.ceil(Math.min(initAvgCmdDist, initMinCmdDist + 8) / 2.6) + (bossOnRecovery ? 4 : 1);
     const cap = turnLimit > 0 ? Math.max(baseFinishTurns + 1, Math.floor(turnLimit * 0.5)) : baseFinishTurns + 1;
     return Math.max(baseFinishTurns + 1, Math.min(13, cap, Math.max(fastSteps, avgFast)));
   }
-  const avgSteps = Math.ceil(initAvgCmdDist / 2.2) + 4;
+  const effAvgDist = Math.min(initAvgCmdDist, initMinCmdDist + 10);
+  const avgSteps = Math.ceil(effAvgDist / 2.2) + 4;
   const minSteps = Math.ceil(initMinCmdDist / 2.6) + 3;
   const extra = (bossOnRecovery ? 2 : 0) + (hasAreaAmbush ? 3 : 0);
   let travelTurns = Math.max(avgSteps, minSteps) + extra;

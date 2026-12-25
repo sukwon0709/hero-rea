@@ -43,6 +43,12 @@ const prepMode = args.prep ?? 'none';
 const continueOnFail = args['continue-on-fail'] !== undefined;
 const verbose = args.verbose !== undefined;
 const trace = args.trace !== undefined;
+const traceBattles = new Set(
+  String(args['trace-battle'] ?? '')
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0),
+);
 
 const dir = mkdtempSync(join(tmpdir(), 'hero-real-campaign-'));
 const outfile = join(dir, 'bundle.mjs');
@@ -282,9 +288,8 @@ try {
         o.dyn.cls = pr.next;
       }
     }
-    // 2) If any roster officer holds 고취구 (0x02) and we have < 2 군악대, legally convert a low-attack officer into a 2nd 군악대!
-    const bandCount = roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length;
-    if (bandCount < 2) {
+    // 2) If any roster officer holds 고취구 (0x02) and we have < 2 군악대, legally convert a low-attack officer into a 군악대!
+    while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 2) {
       let holder = null;
       let itemPos = -1;
       for (const o of roster) {
@@ -295,19 +300,16 @@ try {
           break;
         }
       }
-      if (holder) {
-        const candidate = roster
-          .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 75 && o.dyn.level < 90)
-          .sort((a, b) => a.strength - b.strength)[0];
-        if (candidate) {
-          holder.dyn.items[itemPos] = 0xff;
-          candidate.dyn.cls = m.CLASS_BAND;
-        }
-      }
+      if (!holder) break;
+      const candidate = roster
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 78 && o.dyn.level < 90)
+        .sort((a, b) => a.strength - b.strength)[0];
+      if (!candidate) break;
+      holder.dyn.items[itemPos] = 0xff;
+      candidate.dyn.cls = m.CLASS_BAND;
     }
-    // 2b) If holding 청랑서 (0x01) and < 2 수송대, legally convert a low-attack officer into a 2nd 수송대!
-    const supplyCount = roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length;
-    if (supplyCount < 2) {
+    // 2b) If holding 청랑서 (0x01) and < 2 수송대, legally convert a low-attack officer into a 수송대!
+    while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < 2) {
       let holder = null;
       let itemPos = -1;
       for (const o of roster) {
@@ -318,24 +320,23 @@ try {
           break;
         }
       }
-      if (holder) {
-        const candidate = roster
-          .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 75 && o.dyn.level < 90)
-          .sort((a, b) => a.strength - b.strength)[0];
-        if (candidate) {
-          holder.dyn.items[itemPos] = 0xff;
-          candidate.dyn.cls = m.CLASS_SUPPLY;
-        }
-      }
+      if (!holder) break;
+      const candidate = roster
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 78 && o.dyn.level < 90)
+        .sort((a, b) => a.strength - b.strength)[0];
+      if (!candidate) break;
+      holder.dyn.items[itemPos] = 0xff;
+      candidate.dyn.cls = m.CLASS_SUPPLY;
     }
-    // 3) Legally buy 콩 (0x1e, 10g) / 보리 (0x1f, 20g for Lv20+ VIPs/frontliners) while maintaining gold reserve
+    // 3) Legally buy 콩 (0x1e, 10g) / 보리 (0x1f, 20g) / 쌀 (0x20, 40g for Lv.40+ VIPs) while maintaining gold reserve
     const beanPrice = state.items[0x1e]?.price || 10;
     const barleyPrice = state.items[0x1f]?.price || 20;
+    const ricePrice = state.items[0x20]?.price || 40;
     const vipIds = new Set([0, 1, 2, 13]); // 유비, 관우, 장비, 조운 (frequent mandatory VIPs/frontliners)
     for (const o of roster) {
       if (!vipIds.has(o.index)) continue;
-      const wantHealId = o.dyn.level >= 20 ? 0x1f : 0x1e;
-      const wantPrice = wantHealId === 0x1f ? barleyPrice : beanPrice;
+      const wantHealId = o.dyn.level >= 40 ? 0x20 : o.dyn.level >= 20 ? 0x1f : 0x1e;
+      const wantPrice = wantHealId === 0x20 ? ricePrice : wantHealId === 0x1f ? barleyPrice : beanPrice;
       const targetCount = o.index === 0 ? 3 : 2;
       const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
       for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 60; k++) {
@@ -365,8 +366,9 @@ try {
     const origFormation = host.formation.bind(host);
     host.formation = async () => {
       runSmartPrep(g.state);
-      // Balanced Lv.99 deployment: cap supports (군악대 <= 2, 수송대 <= 1..2) so frontline fighters are NEVER benched,
-      // while ensuring every battle has infinite MP recharge + strong < Lv.99 leveling roster!
+      // Balanced 1599+ Lv.99 deployment: at most 2 군악대 (infinite mutual MP battery on 9+ slot stages) + 1 수송대,
+      // plus our strongest concentrated <Lv.99 core fighters (never benching 관우/장비/조운/마초/제갈량!)
+      // with a strong finish-line push above Lv.60 so core officers hit Lv.99 and immediately rotate out!
       const units = g.script.units;
       const fixedOfficers = [];
       let totalSlots = 0;
@@ -382,15 +384,23 @@ try {
         const allRoster = m.rosterOfficers(g.state);
         const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_BAND).length;
         const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_SUPPLY).length;
-        const maxBands = Math.min(2, Math.max(1, Math.floor(totalSlots / 4)));
-        const maxSupplies = Math.min(2, Math.max(1, Math.floor(totalSlots / 5)));
+        const maxBands = totalSlots >= 9 ? 2 : 1;
+        const maxSupplies = 1;
         const pool = allRoster.filter((o) => !fixedSet.has(o.index));
         const byLv99 = (a, b) => {
-          const aCap = a.dyn.level >= 99 ? 1 : 0;
-          const bCap = b.dyn.level >= 99 ? 1 : 0;
+          const aCap = a.dyn.level >= 99 || (a.intel === 94 && a.dyn.level >= 98) ? 1 : 0;
+          const bCap = b.dyn.level >= 99 || (b.intel === 94 && b.dyn.level >= 98) ? 1 : 0;
           if (aCap !== bCap) return aCap - bCap;
-          // Prioritize casters & strong frontliners who can farm +8 EXP/turn AND carry battles cleanly
-          return b.dyn.level - a.dyn.level || (b.strength + b.intel) - (a.strength + a.intel) || a.index - b.index;
+          // Concentrate EXP into our highest-level <Lv.99 core officers (level dominates MAIN.EXE HP/ATK/DEF!)
+          // with a strong finish-line push above Lv.45 so core officers rocket straight over Lv.99 and rotate out!
+          const scoreOf = (o) =>
+            o.dyn.level * 1.2 +
+            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 10 : 0) +
+            (o.dyn.level >= 45 ? (o.dyn.level - 44) * 0.8 : 0) +
+            (o.dyn.level >= 65 ? 20 : 0);
+          const diff = scoreOf(b) - scoreOf(a);
+          if (diff !== 0) return diff;
+          return (b.strength + b.intel) - (a.strength + a.intel) || a.index - b.index;
         };
         const bands = pool.filter((o) => o.dyn.cls === m.CLASS_BAND).sort(byLv99);
         const supplies = pool.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).sort(byLv99);
@@ -567,9 +577,11 @@ try {
         const ph = plan.phase ?? 'NONE';
         phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
 
-        if (verbose || trace) {
-          const extra = trace
-            ? ` | dead=${plan.best.avgAllyDeaths ?? 0} | ${plan.orders.map((o) => o.text).slice(0, 4).join('; ')} | ours: ${bs.ours.map((u) => `${u.name}@(${u.x},${u.y})hp${Math.round((u.troops * 100) / Math.max(1, u.maxTroops))}%`).join(' ')}`
+        const curBattleIdx = battleReports.length + 1;
+        const doTrace = trace || traceBattles.has(curBattleIdx);
+        if (verbose || doTrace) {
+          const extra = doTrace
+            ? ` | dead=${plan.best.avgAllyDeaths ?? 0} | acts=[${plan.actions.map((a) => `${a.slot}:#${a.tactic}->${a.target}`).join(',')}] | ord=[${plan.orders.map((o) => `${o.slot}:${o.text}`).slice(0, 6).join('; ')}] | ours=[${bs.ours.map((u) => `${u.name}(s${u.slot},lv${u.level},mp${u.mp})@(${u.x},${u.y})hp${Math.round((u.troops * 100) / Math.max(1, u.maxTroops))}%`).join(' ')}] | foes=[${bs.enemies.slice(0, 4).map((e) => `${e.name}@(${e.x},${e.y})hp${Math.round((e.troops * 100) / Math.max(1, e.maxTroops))}%m${e.mode}`).join(' ')}]`
             : '';
           const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${m.BATTLE_PHASE_LABEL[ph] ?? ph}] ours=${bs.ours.length} foes=${bs.enemies.length} act=${plan.actions.length} itm=${plan.itemActions.length} lhp=${Math.round((plan.best.worstLeaderMinHpRatio ?? 0) * 100)}% exp+${Math.round(plan.best.avgExp ?? 0)}${extra}`;
           turnLogs.push(tLine);

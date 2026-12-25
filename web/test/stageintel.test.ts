@@ -164,7 +164,7 @@ describe('stageintel live script analyzer', () => {
         // Event 1: trigger 7 (combat victory) -> DATA kind=4 (+50 team EXP), BATTLE_END
         { index: 1, trigger: 7, group: 0, resident: false, p1: 5, p2: 0, p3: 0, code: 200 },
         // Event 2: trigger 6 (unitAt) 유비(0) at (12, 5) -> DATA kind=4 (+20 team EXP), BATTLE_END
-        { index: 2, trigger: 6, group: 0, resident: false, p1: 0, p2: (5 << 8) | 12, p3: 0, code: 300 },
+        { index: 2, trigger: 6, group: 0, resident: false, p1: 0, p2: (12 << 8) | 5, p3: 0, code: 300 },
       ],
       new Map<number, Command[]>([
         [
@@ -226,8 +226,8 @@ describe('stageintel live script analyzer', () => {
           group: 0,
           resident: false,
           p1: 0,
-          p2: (2 << 8) | 10,
-          p3: (4 << 8) | 13,
+          p2: (10 << 8) | 2,
+          p3: (13 << 8) | 4,
           code: 100,
         },
       ],
@@ -256,15 +256,15 @@ describe('stageintel live script analyzer', () => {
     const stage = makeStage(
       [
         // Event 0: trigger 6 (unitAt) any player (0x400) at (3, 7) -> ADD_ITEM(0x20) (non-victory treasure!)
-        { index: 0, trigger: 6, group: 0, resident: false, p1: 0x400, p2: (7 << 8) | 3, p3: 0, code: 100 },
+        { index: 0, trigger: 6, group: 0, resident: false, p1: 0x400, p2: (3 << 8) | 7, p3: 0, code: 100 },
         // Event 1: trigger 4 (adjacent) 유비(0) <-> 화웅(5) -> UNIT_FORCE (persuasion/defection!)
         { index: 1, trigger: 4, group: 0, resident: false, p1: 0, p2: 5, p3: 0, code: 200 },
         // Event 2: trigger 11 (unitInArea) any player in (8,2)-(12,6) -> REINFORCE (area ambush!)
-        { index: 2, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (2 << 8) | 8, p3: (6 << 8) | 12, code: 300 },
+        { index: 2, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (8 << 8) | 2, p3: (12 << 8) | 6, code: 300 },
         // Event 3: trigger 9 (turn 5) -> REINFORCE (turn reinforcement!)
         { index: 3, trigger: 9, group: 0, resident: false, p1: 5, p2: 0, p3: 0, code: 400 },
         // Event 4: trigger 11 (unitInArea) any player in (14,10)-(22,16) -> SET_AI aggressive (wakes sleeping garrison!)
-        { index: 4, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (10 << 8) | 14, p3: (16 << 8) | 22, code: 500 },
+        { index: 4, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (14 << 8) | 10, p3: (22 << 8) | 16, code: 500 },
       ],
       new Map<number, Command[]>([
         [
@@ -649,7 +649,7 @@ describe('stageintel live script analyzer', () => {
       [
         { index: 0, trigger: 4, group: 0, resident: false, p1: 1, p2: 5, p3: 0, code: 100 },
         { index: 1, trigger: 7, group: 0, resident: false, p1: 0, p2: 0, p3: 0, code: 200 },
-        { index: 2, trigger: 11, group: 0, resident: false, p1: 0, p2: (18 << 8) | 6, p3: (19 << 8) | 10, code: 300 },
+        { index: 2, trigger: 11, group: 0, resident: false, p1: 0, p2: (6 << 8) | 18, p3: (10 << 8) | 19, code: 300 },
       ],
       new Map<number, Command[]>([
         [
@@ -843,8 +843,8 @@ describe('stageintel live script analyzer', () => {
           index: 0,
           offset: 0,
           records: [
-            { index: 0, trigger: 6, group: 0, resident: false, p1: 0, p2: 6 | (4 << 8), p3: 0, code: 100 },
-            { index: 1, trigger: 11, group: 0, resident: false, p1: 0x400, p2: 8 | (2 << 8), p3: 9 | (3 << 8), code: 120 },
+            { index: 0, trigger: 6, group: 0, resident: false, p1: 0, p2: (6 << 8) | 4, p3: 0, code: 100 },
+            { index: 1, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (8 << 8) | 2, p3: (9 << 8) | 3, code: 120 },
           ],
           groupStarts: [0],
         },
@@ -876,7 +876,7 @@ describe('stageintel live script analyzer', () => {
           index: 0,
           offset: 0,
           records: [
-            { index: 0, trigger: 11, group: 0, resident: false, p1: 0, p2: 10 | (1 << 8), p3: 12 | (2 << 8), code: 100 },
+            { index: 0, trigger: 11, group: 0, resident: false, p1: 0, p2: (10 << 8) | 1, p3: (12 << 8) | 2, code: 100 },
             { index: 1, trigger: 0, group: 1, resident: false, p1: 0, p2: 0, p3: 0, code: 200 },
           ],
           groupStarts: [0, 1],

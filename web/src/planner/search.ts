@@ -22,7 +22,7 @@ import {
   type Strategy,
   type TacticAction,
 } from '../commander';
-import { Rng } from '../engine/battle/rules';
+import { castableTactics, Rng } from '../engine/battle/rules';
 import { CLASS_BAND, CLASS_SORCERER, CLASS_SUPPLY, NONE, UnitFlag } from '../engine/battle/types';
 import { isEventDeferred } from '../stageintel';
 import { sequentialBeamSearch } from './beam';
@@ -789,6 +789,18 @@ export function planTurn(
       if (!picked.some((e) => planKey(e.plan) === baseSig)) {
         picked.push({ plan: basePlan, eval: baseEval1 });
       }
+      // Never let myopic Depth-1 scores prune multi-turn FARM_DRAIN positioning or crisis escape macros before Depth 2!
+      const pinLabels = safeFarmWindow
+        ? ['2099+ 전원 착즙 파밍 진형']
+        : snap.stageIntel?.exits.length
+          ? ['비상 탈출', '유비 긴급 탈출', '유비 안전 탈출']
+          : [];
+      for (const lbl of pinLabels) {
+        const hit = scored.find((e) => e.plan.label.includes(lbl));
+        if (hit && !picked.some((p) => planKey(p.plan) === hit.sig)) {
+          picked.push({ plan: hit.plan, eval: hit.eval });
+        }
+      }
     }
     const results: { plan: CandidatePlan; eval: RolloutSummary }[] = [];
     for (const item of picked) {
@@ -943,7 +955,6 @@ export function planTurn(
   // across all 5 lexicographic tiers (zero leader death, zero timeout, zero extra ally deaths, strictly higher score).
   if (
     st.farming &&
-    !inFinish &&
     bestEval.leaderDeathRate === 0 &&
     bestEval.timeoutRate === 0 &&
     snap.stageIntel?.preferredVictory !== 'exit'
@@ -961,11 +972,17 @@ export function planTurn(
         if (switchOfficers.has(u.officer)) return o;
         const isSup = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
         const isCas = u.cls === CLASS_SORCERER;
+        if (inFinish && (!isSup || o.mode !== MODE_HOLD)) return o;
         if (supportsAndCastersOnly && !isSup && !isCas) return o;
         if (isSup) {
           const hurtPrio = findPriorityWoundedAlly(s, snap.vipSlot, u.slot);
           if (hurtPrio && dist(u, hurtPrio) > 4) return o;
-          if (overlayCentroid && dist(u, overlayCentroid) > 5) return o;
+          const canAreaNow = castableTactics(
+            { cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0],
+            u.mp,
+            s.learnTable,
+          ).some((t) => t >= 30 && t <= 35);
+          if (!canAreaNow && overlayCentroid && dist(u, overlayCentroid) > 5) return o;
           return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 지원 책략 육성` };
         }
         const reach = classReach(u.cls);
