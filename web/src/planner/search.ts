@@ -270,7 +270,7 @@ export function planTurn(
   record(basePlan, baseEval1);
 
   const stageADeadline = t0 + Math.max(45, budgetMs * 0.55);
-  const stageAEvalCap = stageCap(0.35);
+  const stageAEvalCap = stageCap(0.45);
   const seenMacroSig = new Set<string>([planKey(basePlan)]);
   let evaluatedMacros = 0;
   for (let mi = 0; mi < macros.length; mi++) {
@@ -946,11 +946,11 @@ export function planTurn(
     !inFinish &&
     bestEval.leaderDeathRate === 0 &&
     bestEval.timeoutRate === 0 &&
-    !snap.stageIntel?.mapSwitches?.length &&
     snap.stageIntel?.preferredVictory !== 'exit'
   ) {
     const overlaySeeds = depthReached >= 4 ? ultraSeeds : depthReached >= 2 ? deepSeeds : fastSeeds;
     const overlayCentroid = squadRearCentroid(s);
+    const switchOfficers = new Set((snap.stageIntel?.mapSwitches ?? []).map((sw) => sw.officer));
     const tryOverlay = (supportsAndCastersOnly: boolean): boolean => {
       const existingActSlots = new Set(bestPlan.actions.map((a) => a.slot));
       const existingItemSlots = new Set(bestPlan.itemActions.map((ia) => ia.slot));
@@ -958,6 +958,7 @@ export function planTurn(
         if (existingActSlots.has(o.slot) || existingItemSlots.has(o.slot)) return o;
         const u = s.bySlot.get(o.slot);
         if (!u || !needsExp(u) || u.mp < 4 || (u.flags & (UnitFlag.Confused | UnitFlag.Acted))) return o;
+        if (switchOfficers.has(u.officer)) return o;
         const isSup = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
         const isCas = u.cls === CLASS_SORCERER;
         if (supportsAndCastersOnly && !isSup && !isCas) return o;

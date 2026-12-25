@@ -42,6 +42,7 @@ const routeMode = args.route ?? 'lv99';
 const prepMode = args.prep ?? 'none';
 const continueOnFail = args['continue-on-fail'] !== undefined;
 const verbose = args.verbose !== undefined;
+const trace = args.trace !== undefined;
 
 const dir = mkdtempSync(join(tmpdir(), 'hero-real-campaign-'));
 const outfile = join(dir, 'bundle.mjs');
@@ -327,28 +328,33 @@ try {
         }
       }
     }
-    // 3) Legally buy 콩 (0x1e, 10g) / 보리 (0x1f, 20g for Lv20+ 유비) while maintaining gold reserve
+    // 3) Legally buy 콩 (0x1e, 10g) / 보리 (0x1f, 20g for Lv20+ VIPs/frontliners) while maintaining gold reserve
     const beanPrice = state.items[0x1e]?.price || 10;
     const barleyPrice = state.items[0x1f]?.price || 20;
-    const leader = roster.find((o) => o.index === 0);
-    if (leader) {
-      const wantHealId = leader.dyn.level >= 20 ? 0x1f : 0x1e;
+    const vipIds = new Set([0, 1, 2, 13]); // 유비, 관우, 장비, 조운 (frequent mandatory VIPs/frontliners)
+    for (const o of roster) {
+      if (!vipIds.has(o.index)) continue;
+      const wantHealId = o.dyn.level >= 20 ? 0x1f : 0x1e;
       const wantPrice = wantHealId === 0x1f ? barleyPrice : beanPrice;
-      const healCount = leader.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
-      for (let k = healCount; k < 3 && state.progress.money >= wantPrice + 80; k++) {
-        const free = leader.dyn.items.indexOf(0xff);
+      const targetCount = o.index === 0 ? 3 : 2;
+      const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
+      for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 60; k++) {
+        const free = o.dyn.items.indexOf(0xff);
         if (free < 0) break;
-        leader.dyn.items[free] = wantHealId;
+        o.dyn.items[free] = wantHealId;
         state.progress.money -= wantPrice;
       }
     }
-    for (const o of roster.slice(0, 14)) {
-      if (o.index === 0) continue;
-      if (o.dyn.items.some((id) => id === 0x1e || id === 0x1f || id === 0x20) || state.progress.money < beanPrice + 100) continue;
-      const free = o.dyn.items.indexOf(0xff);
-      if (free < 0) continue;
-      o.dyn.items[free] = 0x1e;
-      state.progress.money -= beanPrice;
+    const sortedForBeans = [...roster].sort((a, b) => b.dyn.level - a.dyn.level);
+    for (const o of sortedForBeans) {
+      if (vipIds.has(o.index)) continue;
+      const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
+      for (let k = healCount; k < 2 && state.progress.money >= beanPrice + 80; k++) {
+        const free = o.dyn.items.indexOf(0xff);
+        if (free < 0) break;
+        o.dyn.items[free] = 0x1e;
+        state.progress.money -= beanPrice;
+      }
     }
   }
 
@@ -539,19 +545,33 @@ try {
 
         const bs = sceneToBattleState(sc, g, seq);
         const intel = m.analyzeStageIntel(bs, g.vm.stage);
+        const priorityOfficers = bs.ours
+          .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98))
+          .sort((a, b) => {
+            const aSupUnlock = (a.cls === m.CLASS_BAND || a.cls === m.CLASS_SUPPLY) && a.level < 24 ? 1 : 0;
+            const bSupUnlock = (b.cls === m.CLASS_BAND || b.cls === m.CLASS_SUPPLY) && b.level < 24 ? 1 : 0;
+            if (aSupUnlock !== bSupUnlock) return bSupUnlock - aSupUnlock;
+            return b.level - a.level;
+          })
+          .slice(0, 6)
+          .map((u) => u.officer);
         const plan = m.planTurn(bs, sc.b.map.terrain, m.EVOLVED_STRATEGY, {
           maxEvaluations: maxEvals,
           maxDepth,
           stageIntel: intel,
           items: sc.b.s.items,
+          priorityOfficers,
           skipFinalShootout: true,
         });
 
         const ph = plan.phase ?? 'NONE';
         phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
 
-        if (verbose) {
-          const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${m.BATTLE_PHASE_LABEL[ph] ?? ph}] ours=${bs.ours.length} foes=${bs.enemies.length} act=${plan.actions.length} itm=${plan.itemActions.length} lhp=${Math.round((plan.best.worstLeaderMinHpRatio ?? 0) * 100)}% exp+${Math.round(plan.best.avgExp ?? 0)}`;
+        if (verbose || trace) {
+          const extra = trace
+            ? ` | dead=${plan.best.avgAllyDeaths ?? 0} | ${plan.orders.map((o) => o.text).slice(0, 4).join('; ')} | ours: ${bs.ours.map((u) => `${u.name}@(${u.x},${u.y})hp${Math.round((u.troops * 100) / Math.max(1, u.maxTroops))}%`).join(' ')}`
+            : '';
+          const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${m.BATTLE_PHASE_LABEL[ph] ?? ph}] ours=${bs.ours.length} foes=${bs.enemies.length} act=${plan.actions.length} itm=${plan.itemActions.length} lhp=${Math.round((plan.best.worstLeaderMinHpRatio ?? 0) * 100)}% exp+${Math.round(plan.best.avgExp ?? 0)}${extra}`;
           turnLogs.push(tLine);
           console.log(tLine);
         }

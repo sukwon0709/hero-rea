@@ -2782,4 +2782,143 @@ describe('multi-turn lookahead planner', () => {
     const res = planTurn(s, terrain, EVOLVED_STRATEGY, { maxEvals: 24, depth: 2, budgetMs: 1200 });
     expect(res.actions.some((a) => a.slot === 1 && a.tactic === 30)).toBe(true);
   });
+
+  it('excludes uncontrollable green NPC allies from playerSlots while preserving NPC defeatOfficer vipSlot protection', () => {
+    const buf = makeFullDump();
+    const ds = buf.subarray(1);
+    // Only slot 0 is player-controlled; slot 1 is an uncontrollable green NPC ally (officer #9)
+    ds[0x3ad5] = 0b01;
+    const r1 = 0xe2a2 + 14;
+    ds[r1] = 9;
+    ds[r1 + 3] = 5;
+    ds[r1 + 4] = 5;
+    ds[r1 + 5] = 0xff;
+    ds[r1 + 9] = 2;
+    ds[r1 + 0xb] = 1;
+    ds[r1 + 0xc] = 100;
+    ds[r1 + 0xd] = 10;
+    const o9 = 0x7a94 + 9 * 0x2c;
+    ds[o9 + 0x1e] = 900 & 0xff;
+    ds[o9 + 0x1f] = 900 >> 8;
+    ds[o9 + 0x20] = 0;
+    ds[o9 + 0x21] = 10;
+
+    const s = parseState(buf)!;
+    expect(s.ours.map((u) => u.slot)).toEqual([0]);
+    expect(s.bySlot.has(1)).toBe(true);
+    const intel: StageIntel = {
+      duels: [],
+      victoryOfficer: s.enemies[0].officer,
+      defeatOfficer: 9, // NPC ally in slot 1 is protected VIP
+      combatVictoryBonusExp: 0,
+      hasCombatVictory: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp',
+    };
+    const snap = buildSnapshot(s, new Uint8Array(s.width * s.height), undefined, intel);
+    expect(snap.playerSlots).toEqual([0]);
+    expect(snap.initPlayerCount).toBe(1);
+    expect(snap.vipSlot).toBe(1);
+  });
+
+  it('pairs two Lv.24+ area-casting 군악대 adjacently (dist===1) for mutual infinite MP recharge during safe farming', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 44;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 14;
+    ds[0xe198] = 6;
+    ds[0xe199] = 35;
+    ds[0x3ad5] = 0b111; // slots 0, 1, 2
+    const lt = 0x36c8;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 30 * CLASS_COUNT + 12] = 24; // 대격려 (area #30) for 군악대
+    ds[lt + 21 * CLASS_COUNT + 12] = 1;
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 85;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 4, 7, 1, 28, 1800, 20, 7); // 유비
+    putU(1, 1, 5, 7, 12, 26, 1400, 12, 7); // 군악대 #1 (Lv.26 knows #30)
+    putU(2, 2, 6, 7, 12, 26, 1400, 12, 7); // 군악대 #2 (Lv.26 knows #30, adjacent to #1!)
+    putU(15, 20, 10, 7, 1, 26, 2000, 0, 2); // lone static enemy on fortress
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 14);
+    terrain[7 * 16 + 10] = 13;
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 400, maxDepth: 2 });
+    const oB1 = res.orders.find((o) => o.slot === 1)!;
+    const oB2 = res.orders.find((o) => o.slot === 2)!;
+    const b1Pos = oB1.mode === MODE_MOVE_ONLY || oB1.mode === MODE_MOVE ? { x: oB1.tx, y: oB1.ty } : { x: 5, y: 7 };
+    const b2Pos = oB2.mode === MODE_MOVE_ONLY || oB2.mode === MODE_MOVE ? { x: oB2.tx, y: oB2.ty } : { x: 6, y: 7 };
+    expect(Math.abs(b1Pos.x - b2Pos.x) + Math.abs(b1Pos.y - b2Pos.y)).toBe(1);
+    expect(res.actions.some((a) => a.tactic === 30)).toBe(true);
+  });
+
+  it('clears a ranged sorcerer blocking a fortress boss melee slot during inFinish so healthy melee fighters can strike', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 45;
+    const ds = file.subarray(1);
+    ds[0xe194] = 12;
+    ds[0xe195] = 10;
+    ds[0xe198] = 22; // 2 turns left -> inFinish!
+    ds[0xe199] = 24;
+    ds[0x3ad5] = 0b111;
+    const lt = 0x36c8;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 0 * CLASS_COUNT + 15] = 1; // fire tactic for sorcerer
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 95;
+      ds[o + 0x1a] = 95;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    // Boss on top-edge fortress (5, 0) flanked by impassable walls at (4,0) and (6,0) -> ONLY (5,1) can melee it!
+    putU(0, 0, 5, 3, 2, 25, 2200, 10, 7); // 유비 (healthy melee)
+    putU(1, 1, 5, 2, 8, 28, 2600, 10, 7); // 관우 (healthy melee waiting right behind!)
+    putU(2, 2, 5, 1, 15, 22, 1200, 0, 7); // 책략가 (0 MP, blocking the ONLY melee slot (5,1)!)
+    putU(15, 20, 5, 0, 2, 24, 550, 0, 2); // fortress boss at 550 HP
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(12 * 10);
+    terrain[0 * 12 + 5] = 13; // fortress
+    terrain[0 * 12 + 4] = 17; // impassable water/wall
+    terrain[0 * 12 + 6] = 17;
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 450, maxDepth: 2 });
+    const oSorc = res.orders.find((o) => o.slot === 2)!;
+    // Sorcerer must vacate (5,1) so 관우 can step in and finish the boss!
+    expect(Math.abs(oSorc.tx - 5) + Math.abs(oSorc.ty - 0)).toBeGreaterThanOrEqual(2);
+  });
 });
