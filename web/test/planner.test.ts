@@ -23,13 +23,16 @@ import {
 } from '../src/planner';
 import {
   buildSnapshot,
+  computeDynamicFinishTurns,
   filterSafeItemActions,
   findLurableSandbag,
   isCombatCrisis,
+  pickBossMarchOrder,
   pickChipFarmTarget,
   safeOrders,
   selectSafeChippers,
 } from '../src/planner/snapshot';
+import { buildMacroPlans } from '../src/planner/macros';
 import { findRescueApproachCell } from '../src/planner/candidates';
 import { createAiState, planUnit, rebuildUnitMap } from '../src/engine/battle/ai';
 import { Rng } from '../src/engine/battle/rules';
@@ -3662,4 +3665,256 @@ describe('multi-turn lookahead planner', () => {
     expect(Math.abs(o0.tx - 8) + Math.abs(o0.ty - 5)).toBe(1);
     expect(o1.target).not.toBe(15);
   });
+
+  it('populates finish-only routDistMap (crossing bridges) while leaving cmdDistMap null on routVictoryOnly stages, and scales computeDynamicFinishTurns cleanly', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 60;
+    const ds = file.subarray(1);
+    ds[0xe194] = 12;
+    ds[0xe195] = 10;
+    ds[0xe198] = 10;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 2, 2, 1, 14, 1500, 7);
+    putU(1, 1, 3, 2, 6, 14, 1500, 7);
+    putU(15, 10, 2, 8, 1, 14, 1500, 3);
+    putU(16, 11, 5, 8, 1, 14, 1500, 3);
+
+    const terrain = new Uint8Array(12 * 10);
+    // Horizontal river at y=5 with a single bridge at (9,5)
+    for (let x = 0; x < 12; x++) terrain[5 * 12 + x] = 9;
+    terrain[5 * 12 + 9] = 7;
+
+    const s = parseState(file)!;
+    const intel: StageIntel = {
+      duels: [],
+      adjEvents: [],
+      treasures: [],
+      ambushes: [],
+      mapSwitches: [],
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      routVictoryOnly: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp',
+    };
+    const snap = buildSnapshot(s, terrain, undefined, intel);
+    // cmdDistMap must remain null on routVictoryOnly stages so mid-battle value.ts is untouched
+    expect(snap.cmdDistMap).toBeNull();
+    expect(snap.routDistMap).not.toBeNull();
+    // Moving east toward bridge (9,5) must strictly decrease routDistMap cost from (2,2) -> (6,2)
+    expect(snap.routDistMap![2 * 12 + 6]).toBeLessThan(snap.routDistMap![2 * 12 + 2]);
+
+    // computeDynamicFinishTurns: static-only rout garrison allows wider cap than active mobile waves
+    const activeRout = computeDynamicFinishTurns(14, 10, 30, 5, false, false, false, 1, 6, false, -1, 12, false);
+    const staticRout = computeDynamicFinishTurns(14, 10, 30, 5, false, false, false, 1, 6, false, -1, 12, true);
+    expect(activeRout).toBeLessThanOrEqual(9);
+    expect(staticRout).toBeGreaterThanOrEqual(activeRout);
+    expect(staticRout).toBeLessThanOrEqual(12);
+  });
+
+  it('pickBossMarchOrder strikes a reachable corridor blocker when a wall detour stalls forward progress', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 61;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 10;
+    ds[0xe198] = 25;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 90;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    // Striker at (6,5) blocked by a castle wall at x=5 with a single 1-tile gate at (5,5) plugged by enemy slot 16
+    putU(0, 0, 8, 5, 1, 15, 1600, 7);
+    putU(1, 1, 6, 5, 6, 15, 1800, 7); // striker right beside gate blocker
+    putU(15, 10, 2, 5, 7, 16, 2000, 2); // boss behind wall
+    putU(16, 11, 5, 5, 1, 14, 900, 2); // gate blocker plugging the only corridor
+
+    const terrain = new Uint8Array(14 * 10);
+    // Wall along x=5 except gate (5,5) and a long detour at (5,0)
+    for (let y = 1; y < 10; y++) terrain[y * 14 + 5] = 12;
+    terrain[5 * 14 + 5] = 0;
+
+    const s = parseState(file)!;
+    const snap = buildSnapshot(s, terrain, null);
+    // Force a corridor-stall cmdDistMap where (5,5) is closer to boss (cost 3) than (6,5) (cost 16 via wall detour)
+    const fakeDist = new Int16Array(14 * 10).fill(30);
+    fakeDist[5 * 14 + 6] = 16; // curCost=16 vs curManh=4 -> curCost >= curManh + 4!
+    fakeDist[5 * 14 + 5] = 3; // blocker at (5,5) strictly ahead on cmdDistMap
+    fakeDist[4 * 14 + 6] = 15; // bestStep only saves 1 cost (curCost - bestCost <= 1)
+
+    const occupied = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
+    const ord = pickBossMarchOrder(s.ours[1], s.enemies[0], s, terrain, occupied, new Set(), fakeDist, '마무리 돌격');
+    expect(ord.mode).toBe(MODE_MOVE);
+    expect(ord.target).toBe(16);
+    expect(snap.cmdDistMap).not.toBeNull();
+  });
+
+  it('Macro 12c rotates a support blocker off a bridge chokepoint during inFinish and Macro 14b evicts non-actor allies off a mapSwitch', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 62;
+    const ds = file.subarray(1);
+    ds[0xe194] = 12;
+    ds[0xe195] = 10;
+    ds[0xe198] = 26;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b111;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 90;
+      ds[o + 0x19] = 90;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    // 1-tile bridge at x=5, y=5: supply unit (slot 1) plugs (5,5) while healthy melee cavalry (slot 2) waits behind at (5,4)
+    putU(0, 0, 4, 4, 1, 15, 1600, 7);
+    putU(1, 1, 5, 5, 11, 14, 1400, 7); // CLASS_SUPPLY blocking bridge & standing on actor-specific switch (5,5)
+    putU(2, 2, 5, 4, 6, 15, 1800, 7); // healthy melee striker blocked from reaching front foe at (5,6)
+    putU(15, 10, 5, 6, 1, 15, 1400, 3);
+    putU(16, 11, 5, 8, 1, 15, 1400, 3);
+
+    const terrain = new Uint8Array(12 * 10);
+    for (let x = 0; x < 12; x++) {
+      if (x !== 5) terrain[5 * 12 + x] = 9; // river leaving only bridge (5,5)
+    }
+
+    const s = parseState(file)!;
+    const tmap = buildTacticalMap(s, terrain);
+    const intelSwitch: StageIntel = {
+      duels: [],
+      adjEvents: [],
+      treasures: [],
+      ambushes: [],
+      mapSwitches: [{ officer: 0, x1: 5, y1: 5, x2: 5, y2: 5 }], // requires officer 0 (유비), blocked by officer 1 (slot 1)!
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      routVictoryOnly: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp',
+    };
+    const snap = buildSnapshot(s, terrain, undefined, intelSwitch);
+    const plans = buildMacroPlans(s, terrain, tmap, EVOLVED_STRATEGY, true, true, intelSwitch, NONE, NONE, null, null, snap.routDistMap);
+    // 1) Macro 12c must emit a frontline rotation plan evicting the supply blocker off (5,5)
+    const rotPlan = plans.find((p) => p.label.includes('길목 돌파'));
+    expect(rotPlan).toBeDefined();
+    const supRot = rotPlan!.orders.find((o) => o.slot === 1)!;
+    expect(supRot.tx === 5 && supRot.ty === 5).toBe(false);
+    // 2) Macro 14b must emit a map-switch plan evicting non-actor slot 1 off (5,5) so actor slot 0 can step onto it
+    const swPlan = plans.find((p) => p.label.includes('스위치 점령'));
+    expect(swPlan).toBeDefined();
+    const supSw = swPlan!.orders.find((o) => o.slot === 1)!;
+    expect(supSw.mode).toBe(MODE_MOVE_ONLY);
+    expect(supSw.tx === 5 && supSw.ty === 5).toBe(false);
+  });
+
+  it('retains permanent kind==="defect" recruits in Macro 10 during inFinish on routVictoryOnly stages when >=2 turns remain', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 63;
+    const ds = file.subarray(1);
+    ds[0xe194] = 14;
+    ds[0xe195] = 10;
+    ds[0xe198] = 26; // turn 27/30 -> remaining = 3 (>= 2) and inFinish = true
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 5, 5, 0, 10, 1200, 7); // persuader
+    putU(1, 2, 8, 4, 7, 15, 1600, 7); // non-actor ally adjacent to recruit
+    putU(15, 228, 8, 5, 9, 12, 1200, 3); // recruitable defect officer (endsBattle=false on routVictoryOnly!)
+
+    const terrain = new Uint8Array(14 * 10);
+    const s = parseState(file)!;
+    const tmap = buildTacticalMap(s, terrain);
+    const intel: StageIntel = {
+      duels: [],
+      adjEvents: [{ actorOfficer: 0, enemyOfficer: 228, kind: 'defect', endsBattle: false, removesCount: 1 }],
+      treasures: [],
+      ambushes: [],
+      mapSwitches: [],
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      routVictoryOnly: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp',
+    };
+    const plans = buildMacroPlans(s, terrain, tmap, EVOLVED_STRATEGY, true, true, intel, NONE, NONE);
+    const recruitPlan = plans.find((p) => p.label.includes('마무리 일기토·인접 유도'));
+    expect(recruitPlan).toBeDefined();
+    const oLeader = recruitPlan!.orders.find((o) => o.slot === 0)!;
+    const oAlly = recruitPlan!.orders.find((o) => o.slot === 1)!;
+    expect(Math.abs(oLeader.tx - 8) + Math.abs(oLeader.ty - 5)).toBe(1);
+    expect(oAlly.target).not.toBe(15);
+  });
 });
+
