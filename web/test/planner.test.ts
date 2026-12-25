@@ -21,7 +21,16 @@ import {
   setRuntimeHorizonWeights,
   type RolloutSummary,
 } from '../src/planner';
-import { buildSnapshot, filterSafeItemActions, isCombatCrisis, safeOrders } from '../src/planner/snapshot';
+import {
+  buildSnapshot,
+  filterSafeItemActions,
+  findLurableSandbag,
+  isCombatCrisis,
+  pickChipFarmTarget,
+  safeOrders,
+  selectSafeChippers,
+} from '../src/planner/snapshot';
+import { findRescueApproachCell } from '../src/planner/candidates';
 import { createAiState, planUnit, rebuildUnitMap } from '../src/engine/battle/ai';
 import { Rng } from '../src/engine/battle/rules';
 import { CLASS_COUNT, NONE, Status, UnitFlag } from '../src/engine/battle/types';
@@ -3320,5 +3329,230 @@ describe('multi-turn lookahead planner', () => {
     // ally-assisted heal (slot 0 -> 1) is preserved.
     expect(kept.some((ia) => ia.slot === 1 && ia.target === 1)).toBe(false);
     expect(kept.some((ia) => ia.slot === 0 && ia.target === 1)).toBe(true);
+  });
+
+  it('findLurableSandbag detects a lone mobile enemy near a recovery tile and caps weak-enemy lure radius', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 53;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 10;
+    ds[0xe198] = 5;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 75;
+      ds[o + 0x19] = 75;
+      ds[o + 0x1a] = 60;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 2, 5, 0, 5, 800, 7);
+    putU(1, 1, 3, 5, 6, 5, 800, 7);
+    putU(15, 20, 7, 5, 0, 5, 800, 3); // lone mobile enemy (AiMode.Wait, move=4) at (7,5)
+
+    const terrain = new Uint8Array(16 * 10);
+    terrain[5 * 16 + 10] = 8; // VILLAGE at (10,5), dist=3 from (7,5)
+    const s = parseState(file)!;
+    const lure = findLurableSandbag(s, terrain, 15);
+    expect(lure).not.toBeNull();
+    expect(lure!.enemy.slot).toBe(15);
+    expect(lure!.rx).toBe(10);
+    expect(lure!.ry).toBe(5);
+
+    // Already-weak (<=42% HP) enemy far (> foeMove+1 = 5) from the village must NOT trigger an infinite lure stall
+    terrain[5 * 16 + 10] = 0;
+    terrain[5 * 16 + 14] = 8; // VILLAGE at (14,5), dist=7 from (7,5)
+    putU(15, 20, 7, 5, 0, 5, 200, 3);
+    const sWeakFar = parseState(file)!;
+    expect(findLurableSandbag(sWeakFar, terrain, 15)).toBeNull();
+  });
+
+  it('pickChipFarmTarget detects an isolated recovery-tile boss while non-bosses are distant sleeping guards', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 54;
+    const ds = file.subarray(1);
+    ds[0xe194] = 28;
+    ds[0xe195] = 16;
+    ds[0xe198] = 8;
+    ds[0xe199] = 40;
+    ds[0x3ad5] = 0b111;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 65;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 4, 8, 0, 5, 800, 7);
+    putU(1, 1, 5, 8, 6, 8, 1100, 7);
+    putU(2, 2, 4, 9, 3, 6, 800, 7); // archer (ranged chipper)
+    putU(15, 20, 7, 8, 6, 12, 1600, 3); // enemy commander on recovery tile at (7,8)
+    putU(16, 21, 25, 2, 0, 6, 900, 3); // distant sleeping guard (dist >= 12 from all allies)
+
+    const terrain = new Uint8Array(28 * 16);
+    terrain[8 * 28 + 7] = 8; // VILLAGE under commander
+    const s = parseState(file)!;
+    const chip = pickChipFarmTarget(s, terrain, null, 15);
+    expect(chip).not.toBeNull();
+    expect(chip!.target.slot).toBe(15);
+    expect(chip!.isIsolatedRecBoss).toBe(true);
+
+    // If a non-boss guard is nearby (<12 tiles), do NOT treat the boss as isolated
+    putU(16, 21, 11, 8, 0, 6, 900, 3);
+    const sNear = parseState(file)!;
+    expect(pickChipFarmTarget(sNear, terrain, null, 15)).toBeNull();
+  });
+
+  it('selectSafeChippers prefers a safe heavier chipper subset to pin a mobile recovery-tile sandbag back into isWeak (<=40%)', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 55;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 10;
+    ds[0xe198] = 10;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b111;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, force: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = force;
+      ds[o + 0x19] = 75;
+      ds[o + 0x1a] = 60;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 4, 5, 0, 2, 600, 60, 7); // leader (weak dmg)
+    putU(1, 1, 5, 5, 6, 5, 900, 96, 7); // strong cavalry chipper
+    putU(2, 2, 5, 6, 3, 2, 600, 55, 7); // low-level archer (light dmg)
+    // Mobile AiMode.Wait sandbag at (7,5) on VILLAGE with ~50% HP (500/1000, just above 40% isWeak=400)
+    putU(15, 20, 7, 5, 0, 6, 500, 65, 3);
+    const terrain = new Uint8Array(16 * 10);
+    terrain[5 * 16 + 7] = 8; // VILLAGE
+    const s = parseState(file)!;
+    const target = s.enemies[0];
+    const picked = selectSafeChippers(s, terrain, target, NONE, null, 15);
+    expect(picked.length).toBeGreaterThan(0);
+    expect(picked.some((u) => u.slot === 1)).toBe(true);
+  });
+
+  it('filterSafeItemActions lets a retreating leader escape a multi-enemy killbox instead of self-healing in place', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 56;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 10;
+    ds[0xe198] = 5;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b1;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 60;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      ds[o + 0x23] = 0; // 콩
+      for (let k = 1; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 8, 5, 0, 5, 220, 7); // leader at 27% HP inside 3-enemy killbox
+    putU(15, 20, 9, 5, 0, 6, 900, 0);
+    putU(16, 21, 8, 6, 0, 6, 900, 0);
+    putU(17, 22, 8, 4, 0, 6, 900, 0);
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 10);
+    const tmap = buildTacticalMap(s, terrain);
+    const orders = [{ slot: 0, mode: MODE_MOVE_ONLY, target: NONE, tx: 2, ty: 5, text: 'escape west' }];
+    const items = [{ slot: 0, itemIdx: 0, itemId: 0, target: 0, heal: 500, text: 'self-bean' }];
+    const kept = filterSafeItemActions(s, orders, items, NONE, tmap);
+    expect(kept.length).toBe(0);
+  });
+
+  it('findRescueApproachCell refuses to march leader into a multi-enemy surround to heal an ally', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 57;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 10;
+    ds[0xe198] = 5;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 60;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      ds[o + 0x23] = 0; // 콩 (range 1)
+      for (let k = 1; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 5, 5, 0, 5, 800, 7); // healthy leader with bean
+    putU(1, 1, 9, 5, 6, 5, 260, 7); // wounded ally surrounded by 3 cavalry enemies
+    putU(15, 20, 10, 5, 6, 7, 1000, 0);
+    putU(16, 21, 9, 6, 6, 7, 1000, 0);
+    putU(17, 22, 9, 4, 6, 7, 1000, 0);
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 10);
+    const tmap = buildTacticalMap(s, terrain);
+    const occupied = new Set([...s.bySlot.values()].map((u) => u.y * s.width + u.x));
+    const dest = findRescueApproachCell(s, s.ours[0], terrain, tmap, occupied, NONE);
+    expect(dest).toBeNull();
   });
 });

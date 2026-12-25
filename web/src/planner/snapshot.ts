@@ -181,6 +181,7 @@ export interface SimSnapshot {
   initFarmableBandPotential: number;
   initChipFarmReady: boolean;
   initTwoEnemySandbag: boolean;
+  initIsolatedRecBoss: boolean;
   initHasRecNonBoss: boolean;
   initLurableSandbag: boolean;
   initLurable: { slot: number; rx: number; ry: number; dist: number } | null;
@@ -564,6 +565,7 @@ export interface ChipFarmTarget {
   target: BattleUnit;
   isPreDuelBoss: boolean;
   isNonBossSandbag: boolean;
+  isIsolatedRecBoss?: boolean;
 }
 
 /**
@@ -643,20 +645,33 @@ export function findLurableSandbag(
   terrain?: Uint8Array | null,
   victorySlot: number = ENEMY_COMMANDER,
 ): { enemy: BattleUnit; rx: number; ry: number; distToRec: number } | null {
-  if (!terrain || s.ours.length < 2 || s.enemies.length < 2 || s.enemies.length > 3) return null;
+  if (!terrain || s.ours.length < 2 || s.enemies.length < 1 || s.enemies.length > 3) return null;
   if (s.ours.some((u) => u.cls === CLASS_BAND && (u.flags & UnitFlag.Confused) === 0)) return null;
   const cmd = victorySlot !== NONE ? s.enemies.find((e) => e.slot === victorySlot) : undefined;
-  if (!cmd || cmd.mode !== MODE_HOLD || RECOVERY.has(terrain[cmd.y * s.width + cmd.x])) return null;
-  const nonBoss = s.enemies.filter((e) => e.slot !== cmd.slot);
-  if (nonBoss.some((e) => RECOVERY.has(terrain[e.y * s.width + e.x]))) return null;
-  const candidates =
-    s.enemies.length === 2
-      ? nonBoss.filter((e) => e.mode !== MODE_HOLD)
-      : nonBoss.filter((e) => e.mode !== MODE_HOLD && ratio(e) <= 0.45);
-  const rMax = s.enemies.length === 2 ? 10 : 3;
+  let candidates: BattleUnit[] = [];
+  let avoidCmd = false;
+  if (s.enemies.length === 1) {
+    const lone = s.enemies[0];
+    if (lone.mode === MODE_HOLD || RECOVERY.has(terrain[lone.y * s.width + lone.x])) return null;
+    candidates = [lone];
+  } else {
+    if (!cmd || cmd.mode !== MODE_HOLD || RECOVERY.has(terrain[cmd.y * s.width + cmd.x])) return null;
+    const nonBoss = s.enemies.filter((e) => e.slot !== cmd.slot);
+    if (nonBoss.some((e) => RECOVERY.has(terrain[e.y * s.width + e.x]))) return null;
+    candidates =
+      s.enemies.length === 2
+        ? nonBoss.filter((e) => e.mode !== MODE_HOLD)
+        : nonBoss.filter((e) => e.mode !== MODE_HOLD && ratio(e) <= 0.45);
+    avoidCmd = true;
+  }
   let best: { enemy: BattleUnit; rx: number; ry: number; distToRec: number; score: number } | null = null;
   for (const other of candidates) {
     const mt = CLASS_MOVE_TYPE[other.cls] ?? 0;
+    const foeMove = CLASS_MOVE[other.cls] ?? 4;
+    const baseMax = s.enemies.length === 1 ? 6 : s.enemies.length === 2 ? 10 : 3;
+    // An already-weak enemy (<=42% HP) only gets MAIN.EXE isWeak (+50) recovery attraction to tiles
+    // within 1 move; capping rMax prevents multi-turn stalls chasing unreachable distant villages!
+    const rMax = ratio(other) <= 0.42 ? Math.min(baseMax, foeMove + 1) : baseMax;
     const noCounter = CLASS_ATTACK_TYPE[other.cls] !== 0 ? 1 : 0;
     for (let y = Math.max(0, other.y - rMax); y <= Math.min(s.height - 1, other.y + rMax); y++) {
       for (let x = Math.max(0, other.x - rMax); x <= Math.min(s.width - 1, other.x + rMax); x++) {
@@ -664,7 +679,7 @@ export function findLurableSandbag(
         if (!RECOVERY.has(terrain[idx]) || moveCost(mt, terrain[idx]) === 0xff) continue;
         const d = Math.abs(x - other.x) + Math.abs(y - other.y);
         if (d > rMax) continue;
-        if (Math.abs(x - cmd.x) + Math.abs(y - cmd.y) <= 2) continue;
+        if (avoidCmd && cmd && Math.abs(x - cmd.x) + Math.abs(y - cmd.y) <= 2) continue;
         const def = terrainDefence(terrain[idx]);
         const sc = noCounter * 20 + def * 0.5 + other.level * 2 - d * 6;
         if (!best || sc > best.score) {
@@ -678,9 +693,9 @@ export function findLurableSandbag(
 
 /**
  * Identifies a general safe physical chip-farming target when turns remain:
- * 1) Lone enemy standing on a HP-regenerating tile (`RECOVERY`: village/fortress/barracks, >=35% HP).
+ * 1) Lone enemy standing on a HP-regenerating tile (`RECOVERY`: village/fortress/barracks, >=25% HP).
  * 2) Two enemies remaining with NO 군악대: static `MODE_HOLD` boss (not on recovery) + 1 non-boss standing
- *    on a `RECOVERY` tile that heals +20% HP every turn.
+ *    on a `RECOVERY` tile that heals +150..+250 HP every turn.
  * 3) Lone static boss with a live battle-ending duel/event actor where at least one OTHER healthy
  *    `needsExp` ally can safely chip above `computeDuelSafeHpFloor` before the duel finishes it!
  */
@@ -715,7 +730,7 @@ export function pickChipFarmTarget(
 
   if (s.enemies.length === 1) {
     const lone = s.enemies[0];
-    if (RECOVERY.has(terrain[lone.y * s.width + lone.x]) && ratio(lone) >= 0.35 && hasChipperFor(lone)) {
+    if (RECOVERY.has(terrain[lone.y * s.width + lone.x]) && ratio(lone) >= 0.25 && hasChipperFor(lone)) {
       return { target: lone, isPreDuelBoss: false, isNonBossSandbag: false };
     }
     if (isSleepingEnemy(lone) && stageIntel) {
@@ -744,13 +759,32 @@ export function pickChipFarmTarget(
       return { target: other, isPreDuelBoss: false, isNonBossSandbag: true };
     }
   }
+
+  // General Isolated Recovery-Tile Boss Farming: when the commander stands on a RECOVERY tile right beside
+  // our squad (dist <= 4) while all remaining non-bosses (<= 4) are distant sleeping garrison guards (dist >= 12),
+  // chip-farming + MP-draining the regenerating boss right here yields 3x+ more EXP than marching across the map!
+  if (s.enemies.length >= 2 && s.enemies.length <= 5 && victorySlot !== NONE) {
+    const cmd = s.enemies.find((e) => e.slot === victorySlot);
+    if (
+      cmd &&
+      RECOVERY.has(terrain[cmd.y * s.width + cmd.x]) &&
+      ratio(cmd) >= 0.25 &&
+      s.ours.some((u) => dist(u, cmd) <= 4) &&
+      hasChipperFor(cmd) &&
+      s.enemies.every(
+        (e) => e.slot === cmd.slot || (isSleepingEnemy(e) && s.ours.every((u) => dist(u, e) >= 12)),
+      )
+    ) {
+      return { target: cmd, isPreDuelBoss: false, isNonBossSandbag: false, isIsolatedRecBoss: true };
+    }
+  }
   return null;
 }
 
 /**
- * Selects up to 2 overkill-safe chippers for `target` using exact `MAIN.EXE` `physicalDamage` math so
- * recovery-tile sandbags and pre-duel bosses are NEVER accidentally killed (nor pushed below
- * `computeDuelSafeHpFloor`), and `leader`/`vipSlot` never melee-charges a fortress boss during 군악대 farming.
+ * Selects up to 3 overkill-safe chippers for `target` using exact deterministic `MAIN.EXE` `physicalDamage`
+ * math so recovery-tile sandbags (+150..+250 HP/turn) and pre-duel bosses are NEVER accidentally killed
+ * (nor pushed below `computeDuelSafeHpFloor`), and `leader`/`vipSlot` never risk fatal retaliation.
  */
 export function selectSafeChippers(
   s: BattleState,
@@ -778,11 +812,16 @@ export function selectSafeChippers(
   const tgtAtk = attackPower(tgtOff, target.morale, () => undefined);
   const duelFloor = computeDuelSafeHpFloor(s, terrain, target, stageIntel, victorySlot);
   const tgtOnRec = RECOVERY.has(tgtTerr);
+  const tgtMoraleLow = target.morale <= 20;
+  // MAIN.EXE physicalDamage is 100% deterministic and RECOVERY tiles heal +150..+250 HP every turn;
+  // keeping minRemain tight (8% / 45 HP) lets fighters chip 42%-55% HP sandbags back into isWeak (<=40%)!
   const minRemain =
     duelFloor > 0
       ? duelFloor
-      : tgtOnRec && classReach(target.cls) === 1
-        ? Math.max(150, Math.round(target.maxTroops * 0.36))
+      : tgtOnRec
+        ? tgtMoraleLow
+          ? Math.max(100, Math.round(target.maxTroops * 0.2))
+          : Math.max(45, Math.round(target.maxTroops * 0.08))
         : Math.max(90, Math.round(target.maxTroops * 0.22));
   let hpBudget = target.troops - minRemain;
   if (hpBudget <= 0) return [];
@@ -803,8 +842,10 @@ export function selectSafeChippers(
     if ((x.flags & UnitFlag.Confused) !== 0 || classReach(x.cls) <= 0) continue;
     if (isEndingActor(x)) continue;
     const isProt = x.slot === s.leader || x.slot === vipSlot;
-    if (hasBand && classReach(x.cls) === 1) continue;
-    if (!ignoreAllyHp && ratio(x) < (isProt ? 0.68 : 0.58)) continue;
+    const isRanged = classReach(x.cls) >= 2;
+    if (hasBand && !isRanged) continue;
+    const minAllyRatio = isRanged ? (isProt ? 0.55 : 0.38) : isProt ? 0.62 : 0.48;
+    if (!ignoreAllyHp && ratio(x) < minAllyRatio) continue;
     const xNow = castableTactics({ cls: x.cls, level: x.level } as Parameters<typeof castableTactics>[0], x.mp, s.learnTable);
     if (xNow.some((t) => t >= 30 && t <= 35)) continue;
     if (inDebuffFn && inDebuffFn(x, xNow)) continue;
@@ -828,10 +869,11 @@ export function selectSafeChippers(
       defenderHp: target.troops,
       counter: false,
     });
-    const meleeCounterRisk = tgtOnRec && classReach(x.cls) === 1 && classReach(target.cls) === 1 && CLASS_ATTACK_TYPE[x.cls] === 0;
-    const worstDmg = Math.ceil(dmg * (meleeCounterRisk ? 1.55 : 1.25));
-    if (worstDmg >= target.troops * 0.78 || worstDmg > hpBudget) continue;
-    if (isProt && classReach(x.cls) === 1) {
+    const meleeCounterRisk = tgtOnRec && !isRanged && classReach(target.cls) === 1 && CLASS_ATTACK_TYPE[x.cls] === 0;
+    // MAIN.EXE physicalDamage is 100% deterministic (never random); extra factor only covers counterattacks!
+    const worstDmg = Math.ceil(dmg * (meleeCounterRisk ? 1.45 : 1.06));
+    if (worstDmg >= target.troops * 0.82 || worstDmg > hpBudget) continue;
+    if (!isRanged) {
       const retal = physicalDamage({
         attack: tgtAtk,
         defence: defencePower(xOff, x.morale, () => undefined),
@@ -841,7 +883,7 @@ export function selectSafeChippers(
         defenderHp: ignoreAllyHp ? x.maxTroops : x.troops,
         counter: false,
       });
-      if (retal >= (ignoreAllyHp ? x.maxTroops : x.troops) * 0.45) continue;
+      if (retal >= (ignoreAllyHp ? x.maxTroops : x.troops) * (isProt ? 0.5 : 0.85)) continue;
     }
     cands.push({ unit: x, dmg: worstDmg });
   }
@@ -852,15 +894,34 @@ export function selectSafeChippers(
       a.unit.level - b.unit.level ||
       dist(a.unit, target) - dist(b.unit, target),
   );
-  const picked: BattleUnit[] = [];
-  for (const c of cands) {
-    if (picked.length >= 2) break;
-    if (c.dmg <= hpBudget) {
-      picked.push(c.unit);
-      hpBudget -= c.dmg;
+  const pickGreedy = (list: { unit: BattleUnit; dmg: number }[]) => {
+    let rem = hpBudget;
+    let total = 0;
+    const out: BattleUnit[] = [];
+    for (const c of list) {
+      if (out.length >= 3) break;
+      if (c.dmg <= rem) {
+        out.push(c.unit);
+        rem -= c.dmg;
+        total += c.dmg;
+      }
+    }
+    return { units: out, total };
+  };
+  let best = pickGreedy(cands);
+  // MAIN.EXE AiMode.Wait (+50 recovery-tile attraction) only holds while hp <= 40% (isWeak).
+  // If a mobile recovery-tile sandbag healed above 40% and our low-level-first pick leaves it >40%
+  // (so it would walk off the village on enemy turn!), prefer a heavier safe subset that pins it <=40%!
+  const weakThresh = Math.trunc(target.maxTroops / 5) * 2;
+  if (tgtOnRec && target.mode !== MODE_HOLD && target.troops - best.total > weakThresh && cands.length > 1) {
+    const needPinDmg = target.troops - weakThresh;
+    const byHeavy = cands.slice().sort((a, b) => b.dmg - a.dmg || a.unit.level - b.unit.level);
+    const heavy = pickGreedy(byHeavy);
+    if (heavy.total >= needPinDmg || heavy.total > best.total) {
+      best = heavy;
     }
   }
-  return picked;
+  return best.units;
 }
 
 export function computeFarmResources(
@@ -868,7 +929,15 @@ export function computeFarmResources(
   terrain?: Uint8Array | null,
   stageIntel: StageIntel | null = null,
   victorySlot: number = ENEMY_COMMANDER,
-): { hasBand: boolean; bandCount: number; farmableMp: number; bandPotential: number; chipFarmReady: boolean; twoEnemySandbag: boolean } {
+): {
+  hasBand: boolean;
+  bandCount: number;
+  farmableMp: number;
+  bandPotential: number;
+  chipFarmReady: boolean;
+  twoEnemySandbag: boolean;
+  isolatedRecBoss: boolean;
+} {
   const bandCount = s.ours.filter((u) => u.cls === CLASS_BAND).length;
   const hasBand = bandCount > 0;
   const anyNeedyAlly = s.ours.some((a) => a.troops < a.maxTroops || a.morale < 100 || (a.flags & UnitFlag.Confused) !== 0);
@@ -921,7 +990,8 @@ export function computeFarmResources(
   const chipInfo = pickChipFarmTarget(s, terrain, stageIntel, victorySlot);
   const chipFarmReady = Boolean(chipInfo);
   const twoEnemySandbag = Boolean(chipInfo?.isNonBossSandbag);
-  return { hasBand, bandCount, farmableMp, bandPotential, chipFarmReady, twoEnemySandbag };
+  const isolatedRecBoss = Boolean(chipInfo?.isIsolatedRecBoss);
+  return { hasBand, bandCount, farmableMp, bandPotential, chipFarmReady, twoEnemySandbag, isolatedRecBoss };
 }
 
 /**
@@ -1325,6 +1395,7 @@ export function buildSnapshot(
     initFarmableBandPotential: farmRes.bandPotential,
     initChipFarmReady: farmRes.chipFarmReady,
     initTwoEnemySandbag: farmRes.twoEnemySandbag,
+    initIsolatedRecBoss: farmRes.isolatedRecBoss,
     initHasRecNonBoss,
     initLurableSandbag,
     initLurable,
@@ -1443,7 +1514,10 @@ export function augmentPlannerActions(
   const used = new Set(actions.map((a) => a.slot));
   const gridField = { width: s.width, height: s.height } as Field;
   const allies = [...s.bySlot.values()].filter((u) => u.slot < PLAYER_SLOTS);
-  const lateSpared = s.enemies.length <= 2;
+  const lateSpared =
+    s.enemies.length <= 2 ||
+    (s.enemies.length <= 5 &&
+      s.enemies.filter((e) => !isSleepingEnemy(e) || s.ours.some((u) => dist(u, e) < 12)).length <= 1);
 
   const unitsInShape = (u: BattleUnit, shape: number, wantAllies: boolean): BattleUnit[] => {
     const cells = new Set(rangeCells(gridField, u.x, u.y, shape, wantAllies).map(([x, y]) => y * s.width + x));
@@ -1674,11 +1748,17 @@ export function computeDynamicFinishTurns(
     // Safe Full-Turn Drain (2099+): when ONLY the lone boss remains, no ambushes exist, the squad still has
     // active farming resources (군악대 / MP / chipper), and 3+ healthy fighters are already staged beside the boss,
     // tighten finishTurns to exact kill window + safety buffer (extra buffer for fortress-regenerating bosses!).
-    if (hasFarmRes && initMinCmdDist <= 3 && initAvgCmdDist <= 9 && fighterCount >= (bossOnRecovery ? 4 : 3)) {
-      const killTurns = (bossOnRecovery ? 5 : 1) + (bossHpRatio > 0.7 ? 2 : bossHpRatio > 0.35 ? 1 : 0);
-      const buf = bossOnRecovery ? 3 : 1;
-      const floor = bossOnRecovery ? 8 : 3;
-      return Math.max(floor, Math.min(Math.max(floor, baseFinishTurns + (bossOnRecovery ? 6 : 2)), killTurns + buf));
+    if (hasFarmRes && initMinCmdDist <= 4 && initAvgCmdDist <= 10 && fighterCount >= 3) {
+      const killTurns = bossOnRecovery
+        ? bossHpRatio > 0.7
+          ? 5
+          : bossHpRatio > 0.35
+            ? 4
+            : 3
+        : 1 + (bossHpRatio > 0.7 ? 2 : bossHpRatio > 0.35 ? 1 : 0);
+      const buf = bossOnRecovery ? (fighterCount >= 4 ? 1 : 2) : 1;
+      const floor = bossOnRecovery ? (fighterCount >= 4 ? 5 : 6) : 3;
+      return Math.max(floor, Math.min(Math.max(floor, baseFinishTurns + (bossOnRecovery ? 4 : 2)), killTurns + buf));
     }
     const regenExtra = bossOnRecovery ? (fighterCount < 4 ? 6 : 4) : 2;
     const fastSteps = Math.ceil(initMinCmdDist / 2.4) + regenExtra;
@@ -2153,11 +2233,11 @@ export function filterSafeItemActions(
     const curAtk = threatsAt(u.x, u.y);
     if (curAtk <= 0) return true;
     const destAtk = threatsAt(o.tx, o.ty);
-    const clearlySafer = destAtk === 0 || (curAtk >= 2 && destAtk < curAtk && destAtk <= 1);
+    const clearlySafer = destAtk === 0 || (curAtk >= 2 && destAtk < curAtk && (destAtk <= 1 || curAtk - destAtk >= 2));
     if (!clearlySafer) return true;
-    // Stepping out of a killbox to a 0-attacker (or strictly safer <=1-attacker) tile beats standing in place to eat a bean!
+    // Stepping out of a killbox (curAtk >= 2) to a strictly safer tile beats standing in place to eat a bean and take another full volley!
     const isProt = u.slot === s.leader || u.slot === vipSlot;
-    return isProt && (destAtk > 0 ? ratio(u) < 0.35 : ratio(u) < 0.15);
+    return isProt && (destAtk > 0 ? curAtk <= 1 && ratio(u) < 0.25 : ratio(u) < 0.12);
   });
 }
 

@@ -464,7 +464,7 @@ export function buildMacroPlans(
     fpMacro.finishTurns,
     Boolean(cmd && RECOVERY.has(terrain[cmd.y * s.width + cmd.x])),
     hasAreaAmbushMacro,
-    s.enemies.length <= 1 && !hasFutureTurnAmbushMacro,
+    (s.enemies.length <= 1 || farmResMacro.isolatedRecBoss) && !hasFutureTurnAmbushMacro,
     cmd ? ratio(cmd) : 1,
     fighterCountMacro,
     hasFarmResMacro,
@@ -1075,6 +1075,36 @@ export function buildMacroPlans(
       const tgt = nonBossPool.reduce((a, e) =>
         dist(u, e) + ratio(e) * 1.5 < dist(u, a) + ratio(a) * 1.5 ? e : a,
       );
+      const reachU = Math.max(1, classReach(u.cls));
+      const mpU = CLASS_MOVE[u.cls] ?? 4;
+      if (
+        (ratio(sparedForFarm) < 0.72 || sparedForFarm.troops <= 450) &&
+        dist(u, sparedForFarm) <= mpU + reachU &&
+        dist(u, tgt) > reachU
+      ) {
+        const stepPast =
+          reachableCells(u, s, terrain, occupied, nbClaimed)
+            .filter(
+              (c) =>
+                dist(c, sparedForFarm) > reachU &&
+                tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.7,
+            )
+            .sort((a, b) => dist(a, tgt) - dist(b, tgt) || dist(b, sparedForFarm) - dist(a, sparedForFarm))[0] ??
+          reachableCells(u, s, terrain, occupied, nbClaimed)
+            .filter((c) => dist(c, sparedForFarm) > reachU)
+            .sort((a, b) => dist(a, tgt) - dist(b, tgt))[0];
+        if (stepPast) {
+          nbClaimed.add(stepPast.idx);
+          return {
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: stepPast.x,
+            ty: stepPast.y,
+            text: `${u.name}: 보스 보존 우회 → ${tgt.name} (${stepPast.x},${stepPast.y})`,
+          };
+        }
+      }
       return guardDeferredActor(u, {
         slot: u.slot,
         mode: MODE_MOVE,
@@ -1226,8 +1256,15 @@ export function buildMacroPlans(
               text: `${u.name}: ${label} 인접 돌입 (${safeAdj.x},${safeAdj.y})`,
             };
           }
-          const curDist = dist(u, rival);
-          const closerCells = cells.filter((c) => dist(c, rival) < curDist);
+          const rivalDistMap = computeExitDistMap(s.width, s.height, terrain, u.cls, [
+            { x1: rival.x, y1: rival.y, x2: rival.x, y2: rival.y },
+          ]);
+          const rivalDist = (x: number, y: number): number => {
+            const c = rivalDistMap[y * s.width + x];
+            return c < EXIT_UNREACHABLE ? c : dist({ x, y }, rival) * 4;
+          };
+          const curDist = rivalDist(u.x, u.y);
+          const closerCells = cells.filter((c) => rivalDist(c.x, c.y) < curDist);
           const safeCloser =
             inFinish || unlocksMap
               ? closerCells
@@ -1238,7 +1275,7 @@ export function buildMacroPlans(
                 );
           const marchStep = (safeCloser.length ? safeCloser : inFinish || unlocksMap ? closerCells : []).sort(
             (a, b) =>
-              dist(a, rival) - dist(b, rival) ||
+              rivalDist(a.x, a.y) - rivalDist(b.x, b.y) ||
               tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
           )[0];
           if (marchStep) {
@@ -1312,10 +1349,14 @@ export function buildMacroPlans(
         const target = nonBoss.reduce((a, e) => (ratio(e) + dist(u, e) * 0.08 < ratio(a) + dist(u, a) * 0.08 ? e : a));
         const reachU = Math.max(1, classReach(u.cls));
         const mpU = CLASS_MOVE[u.cls] ?? 4;
-        if (cmd && ratio(cmd) < 0.65 && dist(u, cmd) <= mpU + reachU && dist(u, target) > mpU + reachU) {
-          const stepPast = reachableCells(u, s, terrain, occupied, sweepClaimed)
-            .filter((c) => dist(c, cmd) > Math.max(2, reachU) && tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.65)
-            .sort((a, b) => dist(a, target) - dist(b, target) || tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y))[0];
+        if (cmd && (ratio(cmd) < 0.72 || cmd.troops <= 450) && dist(u, cmd) <= mpU + reachU && dist(u, target) > reachU) {
+          const stepPast =
+            reachableCells(u, s, terrain, occupied, sweepClaimed)
+              .filter((c) => dist(c, cmd) > reachU && tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.7)
+              .sort((a, b) => dist(a, target) - dist(b, target) || tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y))[0] ??
+            reachableCells(u, s, terrain, occupied, sweepClaimed)
+              .filter((c) => dist(c, cmd) > reachU)
+              .sort((a, b) => dist(a, target) - dist(b, target))[0];
           if (stepPast) {
             sweepClaimed.add(stepPast.idx);
             return {
@@ -1375,11 +1416,20 @@ export function buildMacroPlans(
       };
       const rCells = reachableCells(runner, s, terrain, occupied, new Set());
       const bestCell = rCells.reduce((best, c) => {
-        const sc = (x: { x: number; y: number; idx: number }) =>
-          (isInExitZone(stageIntel, runner.officer, x.x, x.y) ? 500 : 0) -
-          exitCostAt(x.x, x.y, x.idx) * 25 -
-          tmap.attackersAt(x.x, x.y) * 14 +
-          Math.max(0, tmap.defAt(x.idx));
+        const sc = (x: { x: number; y: number; idx: number }) => {
+          const inExit = isInExitZone(stageIntel, runner.officer, x.x, x.y);
+          const inc = inExit ? 0 : tmap.incomingDamageAt(runner, x.x, x.y, x.idx);
+          const incPen = inc >= runner.troops * 0.65 ? 110 : (inc / Math.max(1, runner.troops)) * 45;
+          const sleepPen = inExit || remaining <= 5 ? 0 : tmap.sleepingAttackersAt(x.x, x.y) * 18;
+          return (
+            (inExit ? 500 : 0) -
+            exitCostAt(x.x, x.y, x.idx) * 25 -
+            tmap.attackersAt(x.x, x.y) * 14 -
+            sleepPen -
+            incPen +
+            Math.max(0, tmap.defAt(x.idx))
+          );
+        };
         return sc(c) > sc(best) ? c : best;
       });
       const exitOnly = stageIntel.preferredVictory === 'exit';
@@ -1746,10 +1796,17 @@ export function buildMacroPlans(
   //      and anchor 군악대 at dist 2 so its '+' cross recharges adjacent farmers' MP EVERY turn on MODE_HOLD!
   //      Guards against accidental counterattack suicide when the spared enemy is low-HP and not yet confused.
   const chipInfoMacro = pickChipFarmTarget(s, terrain, stageIntel, victorySlot);
-  const loneSpared = s.enemies.length === 1 ? s.enemies[0] : chipInfoMacro?.isNonBossSandbag ? chipInfoMacro.target : null;
+  const loneSpared =
+    s.enemies.length === 1
+      ? s.enemies[0]
+      : chipInfoMacro?.isNonBossSandbag || chipInfoMacro?.isIsolatedRecBoss
+        ? chipInfoMacro.target
+        : null;
   const loneStaticSafe = Boolean(loneSpared && s.enemies.length === 1 && isSleepingEnemy(loneSpared));
   const anyVipWoundedForDrain =
-    !loneStaticSafe && ((leader && ratio(leader) < 0.65) || (vipUnit && ratio(vipUnit) < 0.65));
+    !loneStaticSafe &&
+    ((leader && (ratio(leader) < 0.35 || (ratio(leader) < 0.52 && tmap.attackersAt(leader.x, leader.y) >= 2))) ||
+      (vipUnit && (ratio(vipUnit) < 0.35 || (ratio(vipUnit) < 0.52 && tmap.attackersAt(vipUnit.x, vipUnit.y) >= 2))));
   if (
     strategy.farming &&
     !inFinish &&
@@ -1866,8 +1923,8 @@ export function buildMacroPlans(
                       ? 72
                       : -Math.min(...bandSpots.map((p) => dist(p, x))) * 14
                     : bandSpots.some((p) => dist(p, x) <= 2)
-                      ? -55
-                      : 18
+                      ? -140
+                      : 28
                   : 0;
               return (df === 2 ? 44 : df === 3 ? 32 : -Math.abs(df - 2) * 12) + diag2 + knight + spongeAdj + bandRel - atk * 26 + tmap.defAt(x.idx) * 0.4;
             };
@@ -1928,15 +1985,25 @@ export function buildMacroPlans(
               return false;
             });
           });
+        const isEndingEventActorOnFoe = Boolean(
+          stageIntel &&
+            [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])].some(
+              (ev) =>
+                ev.enemyOfficer === loneSpared.officer &&
+                (ev.actorOfficer === 0x400 || ev.actorOfficer === u.officer) &&
+                isBattleEndingEvent(ev, s, victorySlot),
+            ),
+        );
         const supNeedsSpongeAlign = Boolean(
           isSup &&
             spongeSpot &&
             (Math.max(Math.abs(u.x - spongeSpot.x), Math.abs(u.y - spongeSpot.y)) > 1 || dFoe <= 1),
         );
-        // If unit can ALREADY cast a +8/+12 farm tactic this turn (and won't counterattack-kill the spared enemy!), HOLD to cast!
+        // If unit can ALREADY cast a +8/+12 farm tactic this turn (and won't counterattack-kill or trigger a duel!), HOLD to cast!
         if (
           needsExp(u) &&
           !(wouldCounterKill && dFoe === 1) &&
+          !(isEndingEventActorOnFoe && dFoe <= 1) &&
           !supNeedsSpongeAlign &&
           (hasAreaNow || canDebuffNow || needyInRange) &&
           (!bandSpots.length || adjBand || u.mp >= 4)
@@ -1944,9 +2011,9 @@ export function buildMacroPlans(
           drainClaimed.add(u.y * s.width + u.x);
           return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 착즙 책략 대기` };
         }
-        // Otherwise move into band '+' cross, exact 3x3 debuff reach, or 수송대 3x3 sponge-heal box!
+        // Otherwise move into band '+' cross, exact 3x3 debuff reach (diagonal dist=2 for duel actors!), or 수송대 3x3 sponge-heal box!
         if (needsExp(u) && (hasDebuffPot || hasAreaPot || isSup)) {
-          const avoidDist1 = wouldCounterKill || isSup;
+          const avoidDist1 = wouldCounterKill || isSup || isEndingEventActorOnFoe;
           const needyForSup =
             isSup && u.mp >= 6
               ? spongeSpot
@@ -1961,11 +2028,11 @@ export function buildMacroPlans(
               const df = dist(x, loneSpared);
               const isDiag = Math.abs(x.x - loneSpared.x) === 1 && Math.abs(x.y - loneSpared.y) === 1;
               const nearB = bandSpots.some((bs) => dist(x, bs) === 1) ? 78 : 0;
-              const counterPen = avoidDist1 && df === 1 ? -95 : 0;
+              const counterPen = avoidDist1 && df === 1 ? -140 : 0;
               const inDebuff =
                 hasDebuffPot
                   ? inDebuffRange(x.x, x.y, availPot)
-                    ? (isDiag ? 76 : df >= 2 ? 70 : 66)
+                    ? (isDiag ? 82 : df >= 2 ? 72 : 64)
                     : -df * 18
                   : 0;
               const supHealPull = needyForSup
@@ -1997,18 +2064,6 @@ export function buildMacroPlans(
             return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: stepBack.x, ty: stepBack.y, text: `${u.name}: 반격 킬 방지 이격 (${stepBack.x},${stepBack.y})` };
           }
         }
-        // Pure +4 / no-tactic / MP-dry unit: if loneSpared stands on a recovery tile (fortress/village/barracks)
-        // at >=45% HP (works for MODE_HOLD, MODE_WAIT like 원소, and regenerating defenders!), let 1..2 healthy non-duel-ending
-        // fighters (ranged archers first, then lowest-level units for max combatExp!) safely chip-attack every turn!
-        const isEndingEventActorOnFoe = Boolean(
-          stageIntel &&
-            [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])].some(
-              (ev) =>
-                ev.enemyOfficer === loneSpared.officer &&
-                (ev.actorOfficer === 0x400 || ev.actorOfficer === u.officer) &&
-                isBattleEndingEvent(ev, s, victorySlot),
-            ),
-        );
         // Never let a battle-ending duel/event actor stay adjacent to loneSpared during FARM_DRAIN!
         if (isEndingEventActorOnFoe && dFoe <= 1) {
           const uCells = reachableCells(u, s, terrain, occupied, drainClaimed);
@@ -2124,6 +2179,7 @@ export function buildMacroPlans(
   if (lurableMacro) {
     const { enemy: sandbagFoe, rx, ry, distToRec } = lurableMacro;
     const cmdFoe = s.enemies.find((e) => e.slot === victorySlot);
+    const otherCmd = cmdFoe && cmdFoe.slot !== sandbagFoe.slot ? cmdFoe : undefined;
     const otherNonBoss = s.enemies.find((e) => e.slot !== victorySlot && e.slot !== sandbagFoe.slot);
     const lureClaimed = new Set<number>([ry * s.width + rx]);
     const foeMove = CLASS_MOVE[sandbagFoe.cls] ?? 4;
@@ -2189,7 +2245,7 @@ export function buildMacroPlans(
                 dist(c, pullTarget) >= minRecDist &&
                 dist(c, sandbagFoe) >= 2 &&
                 dist(c, sandbagFoe) <= maxWakeDist &&
-                (!cmdFoe || dist(c, cmdFoe) >= 2) &&
+                (!otherCmd || dist(c, otherCmd) >= 2) &&
                 (!foeIsWeak || !inCorridor(c.x, c.y)),
             )
             .sort((a, b) => dist(a, pullTarget) - dist(b, pullTarget))[0] ??
@@ -2199,7 +2255,7 @@ export function buildMacroPlans(
                 dist(c, pullTarget) >= minRecDist &&
                 dist(c, sandbagFoe) >= 2 &&
                 dist(c, sandbagFoe) <= foePullReach &&
-                (!cmdFoe || dist(c, cmdFoe) >= 2),
+                (!otherCmd || dist(c, otherCmd) >= 2),
             )
             .sort((a, b) => dist(a, pullTarget) - dist(b, pullTarget))[0];
         if (baitSpot) {
@@ -2216,7 +2272,7 @@ export function buildMacroPlans(
       }
       const tooCloseToRec = dist(u, pullTarget) < minRecDist;
       const tooCloseToFoe = dist(u, sandbagFoe) <= 1;
-      const tooCloseToCmd = Boolean(cmdFoe && dist(u, cmdFoe) <= 1);
+      const tooCloseToCmd = Boolean(otherCmd && dist(u, otherCmd) <= 1);
       const blockingPath = !farFromRec && foeIsWeak && inCorridor(u.x, u.y);
       if (farFromRec || tooCloseToRec || tooCloseToFoe || tooCloseToCmd || blockingPath) {
         const uCells = reachableCells(u, s, terrain, occupied, lureClaimed);
@@ -2225,7 +2281,7 @@ export function buildMacroPlans(
             (c) =>
               dist(c, pullTarget) >= minRecDist &&
               dist(c, sandbagFoe) >= 2 &&
-              (!cmdFoe || dist(c, cmdFoe) >= 2) &&
+              (!otherCmd || dist(c, otherCmd) >= 2) &&
               (!foeIsWeak || !inCorridor(c.x, c.y)),
           )
           .sort(
@@ -2238,7 +2294,7 @@ export function buildMacroPlans(
               (c) =>
                 dist(c, pullTarget) >= minRecDist &&
                 dist(c, sandbagFoe) >= 2 &&
-                (!cmdFoe || dist(c, cmdFoe) >= 2),
+                (!otherCmd || dist(c, otherCmd) >= 2),
             )
             .sort((a, b) => dist(b, sandbagFoe) - dist(a, sandbagFoe))[0];
         if (stepOff) {
@@ -2416,8 +2472,25 @@ export function buildMacroPlans(
         return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 지원 책략 육성 대기` };
       }
       if (u.mp < 4) return o;
-      if (!foeInAtkReach && (isCaster || u.slot === s.leader || o.mode === MODE_HOLD)) {
-        return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 책략 육성 대기` };
+      if (!foeInAtkReach) {
+        if (isCaster || u.slot === s.leader || o.mode === MODE_HOLD) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 후방 책략 육성 대기` };
+        }
+        const uTacs = castableTactics({ cls: u.cls, level: u.level } as Parameters<typeof castableTactics>[0], u.mp, s.learnTable);
+        const canSafeDebuffNow = uTacs.some((t) => {
+          if (t < 15 || t > 20) return false;
+          const p = TACTIC_POWER[t];
+          return s.enemies.some((e) => {
+            const dx = Math.abs(u.x - e.x);
+            const dy = Math.abs(u.y - e.y);
+            const cheb = Math.max(dx, dy);
+            const manh = dx + dy;
+            return p === 0 ? cheb <= 1 : p === 1 ? manh <= 2 : cheb <= 2 && manh <= 3;
+          });
+        });
+        if (canSafeDebuffNow) {
+          return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 대각 책략 육성 대기` };
+        }
       }
       return o;
     });

@@ -337,9 +337,9 @@ try {
       if (!vipIds.has(o.index)) continue;
       const wantHealId = o.dyn.level >= 40 ? 0x20 : o.dyn.level >= 20 ? 0x1f : 0x1e;
       const wantPrice = wantHealId === 0x20 ? ricePrice : wantHealId === 0x1f ? barleyPrice : beanPrice;
-      const targetCount = o.index === 0 ? 3 : 2;
+      const targetCount = 4;
       const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
-      for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 60; k++) {
+      for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 50; k++) {
         const free = o.dyn.items.indexOf(0xff);
         if (free < 0) break;
         o.dyn.items[free] = wantHealId;
@@ -352,7 +352,7 @@ try {
       const wantHealId = o.dyn.level >= 22 && state.progress.money >= 280 ? 0x1f : 0x1e;
       const wantPrice = wantHealId === 0x1f ? barleyPrice : beanPrice;
       const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
-      for (let k = healCount; k < 2 && state.progress.money >= wantPrice + 80; k++) {
+      for (let k = healCount; k < 3 && state.progress.money >= wantPrice + 60; k++) {
         const free = o.dyn.items.indexOf(0xff);
         if (free < 0) break;
         o.dyn.items[free] = wantHealId;
