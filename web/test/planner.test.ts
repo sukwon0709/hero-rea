@@ -3555,4 +3555,111 @@ describe('multi-turn lookahead planner', () => {
     const dest = findRescueApproachCell(s, s.ours[0], terrain, tmap, occupied, NONE);
     expect(dest).toBeNull();
   });
+
+  it('sprints lone leader to an endsBattle persuasion target during severe combat crisis instead of deferring', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 58;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 10;
+    ds[0xe198] = 5;
+    ds[0xe199] = 40;
+    ds[0x3ad5] = 0b1;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 75;
+      ds[o + 0x19] = 75;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    // Solo leader (1 vs 4 severe combat crisis) 3 tiles from battle-ending persuasion target
+    putU(0, 0, 7, 5, 0, 7, 900, 7);
+    putU(15, 375, 4, 5, 13, 12, 1100, 2);
+    putU(16, 21, 12, 5, 0, 10, 900, 0);
+    putU(17, 22, 13, 5, 0, 10, 900, 0);
+    putU(18, 23, 14, 5, 0, 10, 900, 0);
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 10);
+    const intel = {
+      duels: [],
+      adjEvents: [{ actorOfficer: 0, enemyOfficer: 375, kind: 'defect' as const, endsBattle: true, removesCount: 1 }],
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 0,
+      hasCombatVictory: true,
+      routVictoryOnly: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2, stageIntel: intel });
+    const o0 = res.orders.find((o) => o.slot === 0)!;
+    const adjTarget = Math.abs(o0.tx - 4) + Math.abs(o0.ty - 5) === 1;
+    expect(adjTarget || o0.tx < 7).toBe(true);
+  });
+
+  it('recruits a lone low-HP defect ally instead of killing them when the persuader is alive with turns left', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 59;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 10;
+    ds[0xe198] = 18;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 95;
+      ds[o + 0x19] = 90;
+      ds[o + 0x1a] = 60;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    // Leader 3 tiles from low-HP recruitable defect officer; strong cavalry right beside defect officer must NOT kill him!
+    putU(0, 0, 5, 5, 0, 8, 950, 7);
+    putU(1, 2, 9, 5, 7, 15, 1600, 7);
+    putU(15, 228, 8, 5, 9, 12, 320, 2);
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 10);
+    const intel = {
+      duels: [],
+      adjEvents: [{ actorOfficer: 0, enemyOfficer: 228, kind: 'defect' as const, endsBattle: true, removesCount: 1 }],
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 0,
+      hasCombatVictory: true,
+      routVictoryOnly: true,
+      exits: [],
+      preferredVictory: 'combat-team-exp' as const,
+    };
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 300, maxDepth: 2, stageIntel: intel });
+    const o0 = res.orders.find((o) => o.slot === 0)!;
+    const o1 = res.orders.find((o) => o.slot === 1)!;
+    expect(Math.abs(o0.tx - 8) + Math.abs(o0.ty - 5)).toBe(1);
+    expect(o1.target).not.toBe(15);
+  });
 });

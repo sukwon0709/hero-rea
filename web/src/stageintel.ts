@@ -362,6 +362,7 @@ function analyzeEventTermination(
   enemyOfficers: Set<number>,
   recs: EventRecord[],
   stage: Stage,
+  ctx: ScriptContextInfo,
   flags: Uint8Array,
 ): { endsBattle: boolean; unlocksMap: boolean; removesCount: number; routsOfficers: number[] } {
   const direct = inspectTerminationCommands(cmds, enemyOfficers);
@@ -378,6 +379,10 @@ function analyzeEventTermination(
     if (f >= 0 && f < 256 && nextFlags.length >= 32) {
       nextFlags[f >> 3] |= 0x80 >> (f & 7);
     }
+  }
+
+  if (!endsBattle && peekLeaveGroupVictory(stage, ctx, cmds, nextFlags).isVictory) {
+    endsBattle = true;
   }
 
   const gotoDirect = peekGotoBlockTermination(stage, cmds, enemyOfficers, nextFlags);
@@ -403,6 +408,9 @@ function analyzeEventTermination(
     if (sub.endsBattle) endsBattle = true;
     if (sub.unlocksMap) unlocksMap = true;
     for (const off of sub.removed) removed.add(off);
+    if (!endsBattle && peekLeaveGroupVictory(stage, ctx, cmds2, nextFlags).isVictory) {
+      endsBattle = true;
+    }
     const gotoSub = peekGotoBlockTermination(stage, cmds2, enemyOfficers, nextFlags);
     if (gotoSub.endsBattle) endsBattle = true;
     if (gotoSub.unlocksMap) unlocksMap = true;
@@ -550,7 +558,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               const defeatsEnemy = cmds.some(
                 (c) => (c.name === 'REMOVE' && c.officer === r.p2) || c.name === 'BATTLE_END',
               );
-              const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, flags);
+              const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, ctx, flags);
               duels.push({
                 actorOfficer: r.p1,
                 enemyOfficer: r.p2,
@@ -564,7 +572,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
             }
           } else {
             // Non-duel beneficial adjacency events: defection/recruit, enemy leaves, enemy halved, free item, or MAP_CHIP unlock
-            const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, flags);
+            const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, ctx, flags);
             const kind: AdjacencyEvent['kind'] | null = cmds.some((c) => c.name === 'UNIT_FORCE' && c.officer === r.p2)
               ? 'defect'
               : cmds.some((c) => c.name === 'REMOVE' && c.officer === r.p2)
@@ -813,6 +821,16 @@ export function isBattleEndingEvent(
  * 3) The rival is a sleeping garrison unit inside a guarded pack (>=2 other enemies within dist 3) while mobile foes fight (`isolateSleeping`).
  * Map-unlocking events (`unlocksMap`, e.g. lowering a drawbridge via MAP_CHIP) are NEVER deferred unless they directly end the battle.
  */
+/** True when our squad is severely outnumbered so battle-ending events rescue the stage immediately instead of deferring. */
+export function isSevereCombatCrisis(allyCount: number, enemyCount: number): boolean {
+  return (
+    (allyCount <= 1 && enemyCount >= 3) ||
+    (allyCount <= 2 && enemyCount >= 5) ||
+    (allyCount <= 3 && enemyCount >= 10) ||
+    (enemyCount >= 18 && enemyCount >= allyCount * 4)
+  );
+}
+
 export function isEventDeferred(
   ev: { enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[]; unlocksMap?: boolean },
   s: BattleState,
@@ -821,7 +839,7 @@ export function isEventDeferred(
   farming: boolean,
   isolateSleeping = false,
 ): boolean {
-  if (inFinish || !farming) return false;
+  if (inFinish || !farming || isSevereCombatCrisis(s.ours.length, s.enemies.length)) return false;
   const rival = s.enemies.find((e) => e.officer === ev.enemyOfficer);
   if (!rival) return false;
   const otherEnemies = s.enemies.filter((e) => e.slot !== rival.slot);

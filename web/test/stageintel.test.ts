@@ -897,6 +897,70 @@ describe('stageintel live script analyzer', () => {
     expect(intel.exits[0]).toMatchObject({ officer: 0, x1: 10, y1: 1, x2: 12, y2: 2, teamBonusExp: 50 });
     expect(isInExitZone(intel, 0, 11, 2)).toBe(true);
   });
+
+  it('detects trigger-4 defect/persuasion events that LEAVE_GROUP into a BATTLE_END group as endsBattle and un-defers them in severe combat crisis', () => {
+    const stage: Stage = {
+      chapter: 1,
+      index: 2,
+      data: new Uint8Array(500),
+      blocks: [
+        {
+          index: 0,
+          offset: 0,
+          records: [
+            { index: 0, trigger: 4, group: 0, resident: false, p1: 0, p2: 5, p3: 0, code: 100 },
+            { index: 1, trigger: 7, group: 0, resident: false, p1: 0, p2: 0, p3: 0, code: 150 },
+            { index: 2, trigger: 0, group: 1, resident: false, p1: 0, p2: 0, p3: 0, code: 200 },
+          ],
+          groupStarts: [0, 2],
+        },
+      ],
+      commands: new Map<number, Command>([
+        [100, { op: 40, name: 'UNIT_FORCE', size: 4, officer: 5, force: 0 } as unknown as Command],
+        [104, { op: 19, name: 'LEAVE_GROUP', size: 1 } as unknown as Command],
+        [105, { op: 255, name: 'END', size: 1 } as unknown as Command],
+        [150, { op: 19, name: 'LEAVE_GROUP', size: 1 } as unknown as Command],
+        [151, { op: 255, name: 'END', size: 1 } as unknown as Command],
+        [200, { op: 17, name: 'BATTLE_END', size: 3, map: 4096 } as unknown as Command],
+        [203, { op: 255, name: 'END', size: 1 } as unknown as Command],
+      ]),
+    };
+
+    const buf = makeDumpWithContext({ victoryEnabled: false, group: 0 });
+    const ds = buf.subarray(1);
+    const r1 = 0xe2a2 + 1 * 14;
+    ds[r1 + 9] = 0; // slot 1 off-field so only 1 ally remains (1 vs 3 severe combat crisis)
+    // Add 2 extra enemies (slots 16 and 17) so 1 ally vs 3 enemies = severe combat crisis
+    for (const [slot, off, x, y] of [
+      [16, 6, 8, 5],
+      [17, 7, 9, 5],
+    ] as [number, number, number, number][]) {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = 0;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x1e] = 500 & 0xff;
+      ds[o + 0x1f] = 500 >> 8;
+      ds[o + 0x20] = 0;
+      ds[o + 0x21] = 8;
+    }
+    const sCrisis = parseState(buf)!;
+    const intel = analyzeStageIntel(sCrisis, stage)!;
+    expect(intel.adjEvents).toHaveLength(1);
+    expect(intel.adjEvents![0]).toMatchObject({ actorOfficer: 0, enemyOfficer: 5, kind: 'defect', endsBattle: true });
+    // Severe crisis (1 vs 3+): never defer!
+    expect(isEventDeferred(intel.adjEvents![0], sCrisis, 0xff, false, true, false)).toBe(false);
+
+    // With 2 allies vs 3 enemies (not severe crisis): still defer battle-ending persuasion while other foes remain!
+    ds[r1 + 9] = 2;
+    const sHealthy = parseState(buf)!;
+    expect(isEventDeferred(intel.adjEvents![0], sHealthy, 0xff, false, true, false)).toBe(true);
+  });
 });
 
 

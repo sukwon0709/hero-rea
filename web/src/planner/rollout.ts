@@ -70,6 +70,7 @@ import {
   isEventDeferred,
   isInAmbushZone,
   isInExitZone,
+  isSevereCombatCrisis,
   type StageIntel,
 } from '../stageintel';
 import {
@@ -222,45 +223,59 @@ function rolloutStepOrders(
     }
 
     const cmd = victorySlot !== NONE ? (bs.enemies.find((e) => e.slot === victorySlot) ?? null) : null;
-    if (cmd && (intel?.hasCombatVictory ?? true)) {
+    // Also detect active battle-ending / recruit-defect events on rout-only stages (where victorySlot === NONE)
+    let eventFinishTarget: BattleUnit | null = cmd;
+    let bossEventActorSlot = NONE;
+    if (intel?.duels?.length) {
+      for (let i = 0; i < intel.duels.length; i++) {
+        if (triggeredDuels.has(i)) continue;
+        const d = intel.duels[i];
+        const rival = cmd ? (d.enemyOfficer === cmd.officer ? cmd : null) : d.endsBattle ? (bs.enemies.find((e) => e.officer === d.enemyOfficer) ?? null) : null;
+        if (!rival) continue;
+        const actor =
+          d.actorOfficer === 0x400
+            ? bs.ours.slice().sort((a, b) => dist(a, rival) - dist(b, rival))[0]
+            : bs.ours.find((u) => u.officer === d.actorOfficer);
+        if (actor && !hasMpOverflowRisk(actor) && ratio(actor) >= 0.45 && dist(actor, rival) <= 10) {
+          bossEventActorSlot = actor.slot;
+          eventFinishTarget = rival;
+          break;
+        }
+      }
+    }
+    if (bossEventActorSlot === NONE && intel?.adjEvents?.length) {
+      for (let i = 0; i < intel.adjEvents.length; i++) {
+        if (triggeredAdj.has(i)) continue;
+        const ev = intel.adjEvents[i];
+        const rival = cmd
+          ? (ev.enemyOfficer === cmd.officer ? cmd : null)
+          : ev.endsBattle || ev.kind === 'defect'
+            ? (bs.enemies.find((e) => e.officer === ev.enemyOfficer) ?? null)
+            : null;
+        if (!rival) continue;
+        const actor =
+          ev.actorOfficer === 0x400
+            ? bs.ours.slice().sort((a, b) => dist(a, rival) - dist(b, rival))[0]
+            : bs.ours.find((u) => u.officer === ev.actorOfficer);
+        if (actor && !hasMpOverflowRisk(actor) && ratio(actor) >= 0.45 && dist(actor, rival) <= 10) {
+          bossEventActorSlot = actor.slot;
+          eventFinishTarget = rival;
+          break;
+        }
+      }
+    }
+    if (eventFinishTarget && (intel?.hasCombatVictory ?? true)) {
+      const cmd = eventFinishTarget;
       const exitRunnerSlot =
         escapeMode && intel && intel.exits.length > 0
           ? (bs.ours.find((u) => u.officer === intel.exits[0].officer) ?? bs.ours.find((u) => u.slot === bs.leader))?.slot ?? NONE
           : NONE;
-      // Check if an active duel or persuasion/adjacency event can finish the enemy commander during inFinish
-      let bossEventActorSlot = NONE;
-      if (intel?.duels?.length) {
-        for (let i = 0; i < intel.duels.length; i++) {
-          if (triggeredDuels.has(i)) continue;
-          const d = intel.duels[i];
-          if (d.enemyOfficer !== cmd.officer) continue;
-          const actor =
-            d.actorOfficer === 0x400
-              ? bs.ours.slice().sort((a, b) => dist(a, cmd) - dist(b, cmd))[0]
-              : bs.ours.find((u) => u.officer === d.actorOfficer);
-          if (actor && !hasMpOverflowRisk(actor) && ratio(actor) >= 0.45 && dist(actor, cmd) <= 8) {
-            bossEventActorSlot = actor.slot;
-            break;
-          }
-        }
-      }
-      if (bossEventActorSlot === NONE && intel?.adjEvents?.length) {
-        for (let i = 0; i < intel.adjEvents.length; i++) {
-          if (triggeredAdj.has(i)) continue;
-          const ev = intel.adjEvents[i];
-          if (ev.enemyOfficer !== cmd.officer) continue;
-          const actor =
-            ev.actorOfficer === 0x400
-              ? bs.ours.slice().sort((a, b) => dist(a, cmd) - dist(b, cmd))[0]
-              : bs.ours.find((u) => u.officer === ev.actorOfficer);
-          if (actor && !hasMpOverflowRisk(actor) && ratio(actor) >= 0.45 && dist(actor, cmd) <= 8) {
-            bossEventActorSlot = actor.slot;
-            break;
-          }
-        }
-      }
       const eventActorUnit = bossEventActorSlot !== NONE ? bs.bySlot.get(bossEventActorSlot) : null;
-      const preserveForEvent = Boolean(eventActorUnit && dist(eventActorUnit, cmd) <= 4 && ratio(cmd) <= 0.45);
+      const preserveForEvent = Boolean(
+        eventActorUnit &&
+          ((dist(eventActorUnit, cmd) <= 4 && ratio(cmd) <= 0.45) ||
+            (intel?.adjEvents?.some((ev) => ev.kind === 'defect' && ev.enemyOfficer === cmd.officer) && dist(eventActorUnit, cmd) <= 8)),
+      );
       const otherFoes = bs.enemies.filter((e) => e.slot !== cmd.slot);
       const remainingRoll = bs.turnLimit > 0 ? bs.turnLimit - (bs.turn + 1) : Infinity;
       const finLeaderMinHp = remainingRoll <= 4 ? 0.45 : 0.55;
@@ -1195,7 +1210,8 @@ function rolloutStepOrders(
           continue;
         }
       }
-      if (o.target === victorySlot || (deferredRival && (o.mode === MODE_ATTACK || o.target === deferredRival.slot))) {
+      const isProt = u.slot === bs.leader || u.slot === vipSlot;
+      if (o.target === victorySlot || (deferredRival && ((o.mode === MODE_ATTACK && (!isProt || dist(u, deferredRival) <= mpU + 2)) || o.target === deferredRival.slot))) {
         o.mode = MODE_MOVE;
         o.target = foe.slot;
         o.tx = foe.x;
@@ -1214,15 +1230,17 @@ function rolloutStepOrders(
   // 2) Continue steering active READY duelists & special adjacency officers toward their targets
   //    (NEVER rush deferred battle-ending/commander/multi-rout duels while other enemies remain,
   //     and never dive a wounded duelist alone into a surrounded enemy pack!)
+  const rollCrisis = isSevereCombatCrisis(bs.ours.length, bs.enemies.length);
   const leaderAliveSafe = (!leader || ratio(leader) >= 0.42) && (!vip || ratio(vip) >= 0.42);
-  if (leaderAliveSafe) {
-    const safeDuelDive = (actor: BattleUnit, rival: BattleUnit): boolean => {
+  if (leaderAliveSafe || rollCrisis) {
+    const safeDuelDive = (actor: BattleUnit, rival: BattleUnit, endsBattle: boolean): boolean => {
+      if (rollCrisis && endsBattle) return true;
       const nearbyEnemies = bs.enemies.filter((e) => e.slot !== rival.slot && dist(e, rival) <= 3).length;
       const minHp = nearbyEnemies <= 1 ? 0.45 : nearbyEnemies >= 3 ? 0.78 : 0.55;
       if (ratio(actor) < minHp) return false;
       return true;
     };
-    const readyEntries: { actor: BattleUnit; rival: BattleUnit; label: string; unlocksMap: boolean; d: number }[] = [];
+    const readyEntries: { actor: BattleUnit; rival: BattleUnit; label: string; unlocksMap: boolean; endsBattle: boolean; d: number }[] = [];
     const protectedRivalSlots = new Set<number>();
     const collect = (
       ev: { actorOfficer: number; enemyOfficer: number; endsBattle?: boolean; removesCount?: number; routsOfficers?: number[]; unlocksMap?: boolean },
@@ -1232,12 +1250,14 @@ function rolloutStepOrders(
       if (!rival) return;
       protectedRivalSlots.add(rival.slot);
       if (isEventDeferred(ev, bs, victorySlot, false, Boolean(strategy.farming), hasMixed)) return;
+      const endsBattle = isBattleEndingEvent(ev, bs, victorySlot);
+      if (!leaderAliveSafe && !endsBattle) return;
       const actor =
         ev.actorOfficer === 0x400
           ? bs.ours.slice().sort((a, b) => dist(a, rival) - dist(b, rival))[0]
           : bs.ours.find((u) => u.officer === ev.actorOfficer);
-      if (actor && !hasMpOverflowRisk(actor) && safeDuelDive(actor, rival)) {
-        readyEntries.push({ actor, rival, label, unlocksMap: Boolean(ev.unlocksMap), d: dist(actor, rival) });
+      if (actor && !hasMpOverflowRisk(actor) && safeDuelDive(actor, rival, endsBattle)) {
+        readyEntries.push({ actor, rival, label, unlocksMap: Boolean(ev.unlocksMap), endsBattle, d: dist(actor, rival) });
       }
     };
     const duels = intel.duels ?? [];
@@ -1253,10 +1273,11 @@ function rolloutStepOrders(
     for (const e of readyEntries) {
       if (chosenActorSlots.has(e.actor.slot)) continue;
       chosenActorSlots.add(e.actor.slot);
+      const crisisSprint = rollCrisis && e.endsBattle;
       bySlot.set(e.actor.slot, {
         slot: e.actor.slot,
-        mode: MODE_MOVE,
-        target: e.rival.slot,
+        mode: crisisSprint ? MODE_MOVE_ONLY : MODE_MOVE,
+        target: crisisSprint ? NONE : e.rival.slot,
         tx: e.rival.x,
         ty: e.rival.y,
         text: `${e.actor.name}: ${e.label} 추격`,
@@ -1642,7 +1663,7 @@ function runSingleRollout(
             removeRouted(d.routsOfficers);
           }
           checkFlags();
-          if (d.endsBattle && !d.routsOfficers?.length && (d.removesCount ?? 0) < 2) {
+          if (d.endsBattle) {
             won = true;
           }
           break;
@@ -1690,7 +1711,7 @@ function runSingleRollout(
             removeRouted(ev.routsOfficers);
           }
           checkFlags();
-          if (ev.endsBattle && !ev.routsOfficers?.length && (ev.removesCount ?? 0) < 2) {
+          if (ev.endsBattle) {
             won = true;
           }
           break;
@@ -2218,10 +2239,30 @@ function runSingleRollout(
       units[snap.victorySlot]?.status === Status.Field &&
       RECOVERY.has(state.terrain[units[snap.victorySlot].y * snap.width + units[snap.victorySlot].x]),
   );
+  let initLoneDefectLowHp = false;
+  if (snap.initEnemyCount === 1 && intel?.adjEvents?.length) {
+    for (let i = PLAYER_SLOTS; i < UNIT_SLOTS; i++) {
+      const su = snap.units[i];
+      if (su.status !== Status.Field) continue;
+      const eOff = snap.officerIds[su.officer];
+      const so = snap.officers[su.officer];
+      const isDefectTarget = intel.adjEvents.some(
+        (ev) =>
+          ev.kind === 'defect' &&
+          ev.enemyOfficer === eOff &&
+          (ev.actorOfficer === 0x400 || snap.playerSlots.some((ps) => snap.units[ps].status === Status.Field && snap.officerIds[snap.units[ps].officer] === ev.actorOfficer)),
+      );
+      if (isDefectTarget && (so.hp < 420 || so.hp / Math.max(1, maxHp(so)) < 0.55)) {
+        initLoneDefectLowHp = true;
+      }
+      break;
+    }
+  }
   const safeFarmingWindow =
     strategy.farming &&
     !inFinish &&
     !bossNotSpawnedYet &&
+    !initLoneDefectLowHp &&
     snap.turnLimit > 0 &&
     remaining >= dynamicFinishTurns + 2 &&
     !hasFutureTurnAmbush &&
@@ -2239,6 +2280,7 @@ function runSingleRollout(
 
   let missedDuels = 0;
   let missedAdj = 0;
+  let missedDefects = 0;
   let missedUnlockEvents = 0;
   let untriggeredRivalDmg = 0;
   let eventApproachScore = 0;
@@ -2267,6 +2309,7 @@ function runSingleRollout(
       ev: {
         actorOfficer: number;
         enemyOfficer: number;
+        kind?: string;
         endsBattle?: boolean;
         removesCount?: number;
         routsOfficers?: number[];
@@ -2296,11 +2339,15 @@ function runSingleRollout(
         isBattleEnd || (!isMapUnlock && !ev.routsOfficers?.length && (ev.removesCount ?? 0) >= 2),
       );
       const waitingOnRouted = !isMapUnlock && hasAliveRoutedEnd(ev.routsOfficers);
+      const isDefect = 'kind' in ev && ev.kind === 'defect';
       if (actorUnit && !rivalUnit) {
         if (isMapUnlock) {
           missedUnlockEvents++;
           if (isDuel) missedDuels++;
           else missedAdj++;
+        } else if (isDefect && initLeaderRatio >= 0.45 && allyDeaths === 0) {
+          missedDefects++;
+          missedAdj++;
         } else if (initLeaderRatio >= 0.45 && allyDeaths === 0 && (!inFinish || isEnding)) {
           if (isDuel) missedDuels++;
           else missedAdj++;
@@ -2325,9 +2372,13 @@ function runSingleRollout(
         if (isMapUnlock) {
           recordApproach(actorUnit.slot, 2, dist(actorUnit, rivalUnit), 1_400);
         } else if (isEnding) {
-          // Defer commander/battle-ending duels until ALL other enemies are routed & safe farming completes (or inFinish begins)!
-          if (!safeFarmingWindow && (inFinish || !strategy.farming || nonBossEnemiesLeft === 0)) {
-            recordApproach(actorUnit.slot, 1, dist(actorUnit, rivalUnit), isDuel ? 1_200 : 1_100);
+          // Defer commander/battle-ending duels until ALL other enemies are routed & safe farming completes (or inFinish/crisis)!
+          const crisisNow =
+            isSevereCombatCrisis(endPlayerCount, endEnemyCount) || isSevereCombatCrisis(snap.initPlayerCount, snap.initEnemyCount);
+          if (isBattleEnd && crisisNow) {
+            recordApproach(actorUnit.slot, 2, dist(actorUnit, rivalUnit), 4_500);
+          } else if (!safeFarmingWindow && (inFinish || !strategy.farming || nonBossEnemiesLeft === 0)) {
+            recordApproach(actorUnit.slot, 1, dist(actorUnit, rivalUnit), isDefect ? 2_400 : isDuel ? 1_200 : 1_100);
           }
         } else if (!inFinish && !waitingOnRouted) {
           const sleepingPack =
@@ -2870,7 +2921,8 @@ function runSingleRollout(
 
   const normalDuels = Math.max(0, triggeredDuels.size - prematureDuelCount - readyFinishDuels - deferredFarmDuels);
   const normalAdj = Math.max(0, triggeredAdj.size - prematureAdjCount - readyFinishAdj - deferredFarmAdj);
-  const healthyTeam = leaderMinHpRatio >= 0.35 && allyDeaths === 0;
+  const initCrisis = isSevereCombatCrisis(snap.initPlayerCount, snap.initEnemyCount);
+  const healthyTeam = !initCrisis && leaderMinHpRatio >= 0.35 && allyDeaths === 0;
   const uncollectedTreasures = Math.max(0, activeTreasures.length - collectedTreasures.size);
   let switchApproachScore = 0;
   for (let si = 0; si < activeSwitches.length; si++) {
@@ -2930,6 +2982,7 @@ function runSingleRollout(
     (!inFinish ? collectedTreasures.size * 38_000 : 0) -
     missedDuels * 45_000 -
     missedAdj * 38_000 -
+    missedDefects * 120_000 -
     missedUnlockEvents * 40_000 -
     untriggeredRivalDmg * 25 -
     lostEventActors * 65_000 +
@@ -2983,6 +3036,7 @@ function runSingleRollout(
       strategy.farming &&
       !inFinish &&
       !bossNotSpawnedYet &&
+      !initLoneDefectLowHp &&
       !wonViaExit &&
       snap.turnLimit > 0 &&
       remaining >= dynamicFinishTurns + 3 &&
@@ -2998,6 +3052,10 @@ function runSingleRollout(
       // Emergency escape during finish phase or combat crisis: beats timeout/wipeout decisively while preferring combat win (+240k)!
       score += 175_000;
       if (inFinish || !healthyTeam || isCombatCrisis(snap.initPlayerCount, snap.initEnemyCount)) desiredWin = true;
+    } else if (missedDefects > 0 && !wonViaExit && remaining >= 4) {
+      // Never trade a permanent recruitable ally (kind === 'defect') for an early kill when their persuader is alive with turns left!
+      score -= 120_000;
+      prematureEnd = true;
     } else if (safeFarmingWindow || prematureFarmEnd) {
       // Discourage ending 10+ turns early while safe band/caster/chip EXP farming is active (victory bonus waits cleanly for inFinish!)
       score -= 220_000;
@@ -3010,7 +3068,7 @@ function runSingleRollout(
       // Hold off 1-2 turns to collect reachable treasures or meet an imminent reinforcement wave before ending!
       score -= 45_000 + uncollectedTreasures * 30_000 + (skippedImminentWave ? 35_000 : 0);
       prematureEnd = true;
-    } else if (inFinish || nonBossEnemiesLeft === 0 || (initLeaderRatio < 0.5 && leaderMinHpRatio < 0.35)) {
+    } else if (inFinish || nonBossEnemiesLeft === 0 || initCrisis || (initLeaderRatio < 0.5 && leaderMinHpRatio < 0.35)) {
       score += 240_000;
       desiredWin = true;
     } else {

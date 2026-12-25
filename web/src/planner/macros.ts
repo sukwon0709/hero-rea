@@ -45,6 +45,7 @@ import {
   isBattleEndingEvent,
   isEventDeferred,
   isInExitZone,
+  isSevereCombatCrisis,
   type StageIntel,
 } from "../stageintel";
 import { findRescueApproachCell, pickIsolatedVanguard } from "./candidates";
@@ -138,8 +139,10 @@ export function buildMacroPlans(
     const rivals = deferredRivalsBySlot.get(u.slot);
     if (!rivals || !rivals.length) return proposed;
     const tgtUnit = proposed.target !== NONE ? s.bySlot.get(proposed.target) : undefined;
+    const mpU = CLASS_MOVE[u.cls] ?? 4;
+    const isProt = u.slot === s.leader || u.slot === vipSlot;
     const risky =
-      proposed.mode === MODE_ATTACK ||
+      (proposed.mode === MODE_ATTACK && (!isProt || rivals.some((r) => dist(u, r) <= mpU + 2))) ||
       (tgtUnit && rivals.some((r) => r.slot === tgtUnit.slot || dist(tgtUnit, r) <= 2)) ||
       (proposed.mode !== MODE_HOLD && proposed.mode !== MODE_WAIT && rivals.some((r) => dist({ x: proposed.tx, y: proposed.ty }, r) === 1));
     if (!risky) return proposed;
@@ -187,6 +190,19 @@ export function buildMacroPlans(
     const allyCx = others.length ? others.reduce((acc, a) => acc + a.x, 0) / others.length : u.x;
     const allyCy = others.length ? others.reduce((acc, a) => acc + a.y, 0) / others.length : u.y;
     const nearRec = ratio(u) < 0.7 ? findNearestSafeRecovery(u, s, terrain, tmap, occupied, 10) : null;
+    const nearHealer =
+      ratio(u) < 0.55
+        ? others
+            .filter(
+              (h) =>
+                h.mp >= 6 &&
+                (h.flags & UnitFlag.Confused) === 0 &&
+                (h.cls === CLASS_SUPPLY || canCastHpHeal(h, s.learnTable)) &&
+                dist(u, h) <= 8,
+            )
+            .sort((a, b) => dist(u, a) - dist(u, b))[0]
+        : undefined;
+    const dHealer0 = nearHealer ? dist(u, nearHealer) : 0;
     const isProtRet = u.slot === s.leader || u.slot === vipSlot;
     const uCells = reachableCells(u, s, terrain, occupied, claimed);
     const safe = uCells.reduce((a, c) => {
@@ -197,6 +213,7 @@ export function buildMacroPlans(
         const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 80 : 0;
         const dSquad = atk === 0 ? Math.max(0, Math.abs(x.x - allyCx) + Math.abs(x.y - allyCy) - 4) : 0;
         const recPull = nearRec ? (nearRec.d - dist(x, nearRec)) * 11 : 0;
+        const healerPull = nearHealer && atk === 0 ? (dHealer0 - dist(x, nearHealer)) * 14 : 0;
         const ed = minEnemyDist(s, x);
         let pocketPen = 0;
         if (isProtRet && ed <= 6) {
@@ -215,6 +232,7 @@ export function buildMacroPlans(
           tmap.terrainAdvantageAt(x.x, x.y, x.idx) +
           (RECOVERY.has(terrain[x.idx]) ? 42 : 0) +
           recPull +
+          healerPull +
           Math.min(ed, 7) * 4 -
           dSquad * 2.0 -
           sleepPen -
@@ -240,6 +258,25 @@ export function buildMacroPlans(
     const idx = u.y * s.width + u.x;
     if (tmap.attackersAt(u.x, u.y) > 0 || tmap.elemHazardAt(u.x, u.y, idx, u.intel) > 0) {
       return retreatWounded(u, claimed);
+    }
+    const hurt = u.cls === CLASS_SUPPLY && canCastHpHeal(u, s.learnTable) ? findPriorityWoundedAlly(s, vipSlot, u.slot) : null;
+    if (hurt && dist(u, hurt) <= 2) {
+      return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: holdText };
+    }
+    const goal = hurt ?? squadRearCentroid(s, u.slot);
+    if (goal && dist(u, goal) > (hurt ? 2 : 3)) {
+      const step = pickSafeSupportStep(u, goal, s, terrain, occupied, claimed, tmap);
+      if (step && tmap.elemHazardAt(step.x, step.y, step.idx, u.intel) === 0) {
+        claimed.add(step.idx);
+        return {
+          slot: u.slot,
+          mode: MODE_MOVE_ONLY,
+          target: NONE,
+          tx: step.x,
+          ty: step.y,
+          text: `${u.name}: ${hurt ? '치유 합류 이동' : '본대 지원 합류'} (${step.x},${step.y})`,
+        };
+      }
     }
     return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: holdText };
   };
@@ -475,10 +512,21 @@ export function buildMacroPlans(
     (!leader || (ratio(leader) >= 0.72 && (leader.flags & UnitFlag.Confused) === 0)) &&
     (!vipUnitMacro || (ratio(vipUnitMacro) >= 0.72 && (vipUnitMacro.flags & UnitFlag.Confused) === 0)) &&
     !s.ours.some((u) => (u.flags & UnitFlag.Confused) !== 0 || ratio(u) < 0.55);
+  const loneDefectLowHp = Boolean(
+    s.enemies.length === 1 &&
+      stageIntel?.adjEvents?.some(
+        (ev) =>
+          ev.kind === 'defect' &&
+          ev.enemyOfficer === s.enemies[0].officer &&
+          (ev.actorOfficer === 0x400 || s.ours.some((u) => u.officer === ev.actorOfficer)),
+      ) &&
+      (ratio(s.enemies[0]) < 0.55 || s.enemies[0].troops < 420),
+  );
   const safeFarmAtTurn0 =
     strategy.farming &&
     !inFinish &&
     !bossNotSpawnedYet &&
+    !loneDefectLowHp &&
     squadHealthyForFarm &&
     s.turnLimit > 0 &&
     remaining >= dynFinishMacro + 2 &&
@@ -1265,15 +1313,16 @@ export function buildMacroPlans(
           };
           const curDist = rivalDist(u.x, u.y);
           const closerCells = cells.filter((c) => rivalDist(c.x, c.y) < curDist);
+          const crisisEnds = endsBattle && isSevereCombatCrisis(s.ours.length, s.enemies.length);
           const safeCloser =
-            inFinish || unlocksMap
+            inFinish || unlocksMap || crisisEnds
               ? closerCells
               : closerCells.filter(
                   (c) =>
                     tmap.attackersAt(c.x, c.y) <= 2 &&
                     tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.7,
                 );
-          const marchStep = (safeCloser.length ? safeCloser : inFinish || unlocksMap ? closerCells : []).sort(
+          const marchStep = (safeCloser.length ? safeCloser : inFinish || unlocksMap || crisisEnds ? closerCells : []).sort(
             (a, b) =>
               rivalDist(a.x, a.y) - rivalDist(b.x, b.y) ||
               tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
@@ -2510,8 +2559,8 @@ export function buildMacroPlans(
     }
   }
 
-  // 16) Single-Tank Controlled Pull / Bait (lure 1..2 sleeping NON-BOSS enemies with tankiest unit while squad stages behind!)
-  if (!inFinish && tmap.hasSleepingEnemies && s.ours.length >= 2) {
+  // 16) Single-Tank Controlled Pull / Bait (lure 1..2 sleeping NON-BOSS enemies out of a group while squad stages behind!)
+  if (!inFinish && !safeFarmAtTurn0 && s.enemies.length >= 2 && tmap.hasSleepingEnemies && s.ours.length >= 2) {
     const tank = s.ours
       .filter(
         (u) =>

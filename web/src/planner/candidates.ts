@@ -52,6 +52,7 @@ import {
   isInAmbushZone,
   isInExitZone,
   isInTreasureZone,
+  isSevereCombatCrisis,
   type StageIntel,
 } from '../stageintel';
 import {
@@ -776,22 +777,23 @@ export function unitOrderChoices(
           text: `${u.name}: ${label} 인접 돌입 (${adj.x},${adj.y})`,
         });
       } else {
+        const crisisEnding = endsNow && isSevereCombatCrisis(s.ours.length, s.enemies.length);
         const enemiesNearRival = s.enemies.filter((e) => e.slot !== rival.slot && dist(e, rival) <= 3).length;
         const unsafeSoloDive =
-          !inFinish && !ev.unlocksMap && (ratio(u) < 0.62 || (enemiesNearRival >= 3 && ratio(u) < 0.85));
+          !inFinish && !ev.unlocksMap && !crisisEnding && (ratio(u) < 0.62 || (enemiesNearRival >= 3 && ratio(u) < 0.85));
         if (!unsafeSoloDive) {
           // Side-grunt-immune MODE_MOVE_ONLY sprint toward the duel rival so MAIN.EXE doesn't get distracted!
           const curDist = dist(u, rival);
           const closerCells = cells.filter((c) => dist(c, rival) < curDist);
           const safeCloser =
-            inFinish || ev.unlocksMap
+            inFinish || ev.unlocksMap || crisisEnding
               ? closerCells
               : closerCells.filter(
                   (c) =>
                     tmap.attackersAt(c.x, c.y) <= 2 &&
                     tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.7,
                 );
-          const marchStep = (safeCloser.length ? safeCloser : inFinish || ev.unlocksMap ? closerCells : []).sort(
+          const marchStep = (safeCloser.length ? safeCloser : inFinish || ev.unlocksMap || crisisEnding ? closerCells : []).sort(
             (a, b) =>
               dist(a, rival) - dist(b, rival) ||
               tmap.incomingDamageAt(u, a.x, a.y, a.idx) - tmap.incomingDamageAt(u, b.x, b.y, b.idx),
