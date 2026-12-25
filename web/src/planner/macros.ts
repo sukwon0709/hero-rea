@@ -58,7 +58,9 @@ import {
   dist,
   ENEMY_COMMANDER,
   EXIT_UNREACHABLE,
+  filterSafeItemActions,
   findLurableSandbag,
+  findNearestSafeRecovery,
   findPriorityWoundedAlly,
   inPhysicalAttackRange,
   isCombatCrisis,
@@ -99,7 +101,7 @@ export function buildMacroPlans(
       const u = s.bySlot.get(a.slot);
       return !u || !hasMpOverflowRisk(u);
     });
-    const items = itemActions ?? decideItemActions(s, orders, acts, vipSlot);
+    const items = itemActions ?? filterSafeItemActions(s, orders, decideItemActions(s, orders, acts, vipSlot), vipSlot, tmap);
     const sig = planSignature(orders, acts, items, []);
     if (!seen.has(sig)) {
       seen.add(sig);
@@ -184,6 +186,8 @@ export function buildMacroPlans(
     const others = s.ours.filter((a) => a.slot !== u.slot);
     const allyCx = others.length ? others.reduce((acc, a) => acc + a.x, 0) / others.length : u.x;
     const allyCy = others.length ? others.reduce((acc, a) => acc + a.y, 0) / others.length : u.y;
+    const nearRec = ratio(u) < 0.7 ? findNearestSafeRecovery(u, s, terrain, tmap, occupied, 10) : null;
+    const isProtRet = u.slot === s.leader || u.slot === vipSlot;
     const uCells = reachableCells(u, s, terrain, occupied, claimed);
     const safe = uCells.reduce((a, c) => {
       const sc = (x: { x: number; y: number; idx: number }) => {
@@ -192,15 +196,29 @@ export function buildMacroPlans(
         const inc = tmap.incomingDamageAt(u, x.x, x.y, x.idx);
         const sleepPen = isolateSleepingEarly ? tmap.sleepingAttackersAt(x.x, x.y) * 80 : 0;
         const dSquad = atk === 0 ? Math.max(0, Math.abs(x.x - allyCx) + Math.abs(x.y - allyCy) - 4) : 0;
+        const recPull = nearRec ? (nearRec.d - dist(x, nearRec)) * 11 : 0;
+        const ed = minEnemyDist(s, x);
+        let pocketPen = 0;
+        if (isProtRet && ed <= 6) {
+          let openDirs = 0;
+          if (x.x > 0 && terrain[x.idx - 1] !== 5 && terrain[x.idx - 1] !== 9 && terrain[x.idx - 1] !== 10) openDirs++;
+          if (x.x + 1 < s.width && terrain[x.idx + 1] !== 5 && terrain[x.idx + 1] !== 9 && terrain[x.idx + 1] !== 10) openDirs++;
+          if (x.y > 0 && terrain[x.idx - s.width] !== 5 && terrain[x.idx - s.width] !== 9 && terrain[x.idx - s.width] !== 10) openDirs++;
+          if (x.y + 1 < s.height && terrain[x.idx + s.width] !== 5 && terrain[x.idx + s.width] !== 9 && terrain[x.idx + s.width] !== 10) openDirs++;
+          if (openDirs <= 1) pocketPen = 42;
+          else if (openDirs === 2) pocketPen = 16;
+        }
         return (
           (atk === 0 ? 55 : -atk * 24) -
           (inc >= u.troops ? 120 : (inc / Math.max(1, u.troops)) * 65) -
           haz * 1.8 +
           tmap.terrainAdvantageAt(x.x, x.y, x.idx) +
-          (RECOVERY.has(terrain[x.idx]) ? 32 : 0) +
-          Math.min(minEnemyDist(s, x), 7) * 4 -
+          (RECOVERY.has(terrain[x.idx]) ? 42 : 0) +
+          recPull +
+          Math.min(ed, 7) * 4 -
           dSquad * 2.0 -
-          sleepPen
+          sleepPen -
+          pocketPen
         );
       };
       return sc(c) > sc(a) ? c : a;
@@ -1292,6 +1310,24 @@ export function buildMacroPlans(
         if ((u.slot === s.leader || u.slot === vipSlot) && ratio(u) < 0.72) return retreatWounded(u, sweepClaimed);
         if (ratio(u) < 0.48) return retreatWounded(u, sweepClaimed);
         const target = nonBoss.reduce((a, e) => (ratio(e) + dist(u, e) * 0.08 < ratio(a) + dist(u, a) * 0.08 ? e : a));
+        const reachU = Math.max(1, classReach(u.cls));
+        const mpU = CLASS_MOVE[u.cls] ?? 4;
+        if (cmd && ratio(cmd) < 0.65 && dist(u, cmd) <= mpU + reachU && dist(u, target) > mpU + reachU) {
+          const stepPast = reachableCells(u, s, terrain, occupied, sweepClaimed)
+            .filter((c) => dist(c, cmd) > Math.max(2, reachU) && tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.65)
+            .sort((a, b) => dist(a, target) - dist(b, target) || tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y))[0];
+          if (stepPast) {
+            sweepClaimed.add(stepPast.idx);
+            return {
+              slot: u.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: stepPast.x,
+              ty: stepPast.y,
+              text: `${u.name}: 보스 보존 우회 · ${target.name} 이동 (${stepPast.x},${stepPast.y})`,
+            };
+          }
+        }
         return guardDeferredActor(u, {
           slot: u.slot,
           mode: MODE_MOVE,
@@ -1347,10 +1383,11 @@ export function buildMacroPlans(
         return sc(c) > sc(best) ? c : best;
       });
       const exitOnly = stageIntel.preferredVictory === 'exit';
-      const screenExitPath = exitOnly || !cmd || combatCrisisMacro;
       const runnerExitDist = exitCostAt(runner.x, runner.y, runner.y * s.width + runner.x);
+      const enemiesAhead = s.enemies.filter((e) => exitCostAt(e.x, e.y, e.y * s.width + e.x) < runnerExitDist && dist(e, runner) <= 7);
+      const screenExitPath = exitOnly || !cmd || combatCrisisMacro || enemiesAhead.length > 0;
       const aheadBlocker = screenExitPath
-        ? s.enemies.find((e) => exitCostAt(e.x, e.y, e.y * s.width + e.x) < runnerExitDist && dist(e, runner) <= 6)
+        ? enemiesAhead.sort((a, b) => dist(a, runner) - dist(b, runner))[0] ?? null
         : null;
       const claimedEscort = new Set<number>([bestCell.idx]);
       const exitOrders: Order[] = s.ours.map((u) => {
@@ -1516,21 +1553,39 @@ export function buildMacroPlans(
     for (const tr of stageIntel?.treasures ?? []) {
       const cx = Math.floor((tr.x1 + tr.x2) / 2);
       const cy = Math.floor((tr.y1 + tr.y2) / 2);
-      const collector = s.ours
-        .filter((u) => (tr.officer === 0x400 || u.officer === tr.officer) && !hasMpOverflowRisk(u) && ratio(u) >= 0.55)
-        .sort((a, b) => dist(a, { x: cx, y: cy }) - dist(b, { x: cx, y: cy }))[0];
+      const guardsNear = s.enemies.filter((e) => dist(e, { x: cx, y: cy }) <= 5).length;
+      if (guardsNear >= 2 && s.enemies.length >= 3) continue;
+      const eligible = s.ours
+        .filter((u) => (tr.officer === 0x400 || u.officer === tr.officer) && !hasMpOverflowRisk(u) && ratio(u) >= 0.6)
+        .sort((a, b) => {
+          const aProt = a.slot === s.leader || a.slot === vipSlot ? 1 : 0;
+          const bProt = b.slot === s.leader || b.slot === vipSlot ? 1 : 0;
+          return (tr.officer === 0x400 ? aProt - bProt : 0) || dist(a, { x: cx, y: cy }) - dist(b, { x: cx, y: cy });
+        });
+      const collector = eligible[0];
       if (collector) {
         const idx = evOrders.findIndex((o) => o.slot === collector.slot);
         if (idx >= 0) {
-          evOrders[idx] = {
-            slot: collector.slot,
-            mode: MODE_MOVE_ONLY,
-            target: NONE,
-            tx: cx,
-            ty: cy,
-            text: `${collector.name}: 보물 회수 (${cx},${cy})`,
-          };
-          changed = true;
+          const isProt = collector.slot === s.leader || collector.slot === vipSlot;
+          const cCells = reachableCells(collector, s, terrain, occupied, new Set<number>()).filter(
+            (c) =>
+              (isProt ? tmap.attackersAt(c.x, c.y) === 0 : tmap.attackersAt(c.x, c.y) <= 1) &&
+              tmap.incomingDamageAt(collector, c.x, c.y, c.idx) < collector.troops * 0.45,
+          );
+          const step = cCells
+            .filter((c) => dist(c, { x: cx, y: cy }) < dist(collector, { x: cx, y: cy }))
+            .sort((a, b) => dist(a, { x: cx, y: cy }) - dist(b, { x: cx, y: cy }) || tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y))[0];
+          if (step) {
+            evOrders[idx] = {
+              slot: collector.slot,
+              mode: MODE_MOVE_ONLY,
+              target: NONE,
+              tx: step.x,
+              ty: step.y,
+              text: `${collector.name}: 보물 회수 (${step.x},${step.y})`,
+            };
+            changed = true;
+          }
         }
       }
     }

@@ -325,9 +325,10 @@ export function needsExp(u: Pick<BattleUnit, 'level' | 'intel'>): boolean {
 /** True when our squad has collapsed or faces overwhelming odds where emergency escape takes priority. */
 export function isCombatCrisis(allyCount: number, enemyCount: number): boolean {
   return (
-    (allyCount <= 3 && enemyCount >= allyCount + 2) ||
-    (allyCount <= 2 && enemyCount >= 2) ||
-    (enemyCount >= 6 && enemyCount >= allyCount * 2)
+    (allyCount <= 1 && enemyCount >= 2) ||
+    (allyCount <= 2 && enemyCount >= 4) ||
+    (allyCount <= 3 && enemyCount >= 10) ||
+    (enemyCount >= 18 && enemyCount >= allyCount * 4)
   );
 }
 
@@ -1685,10 +1686,10 @@ export function computeDynamicFinishTurns(
     const cap = turnLimit > 0 ? Math.max(baseFinishTurns + 1, Math.floor(turnLimit * 0.5)) : baseFinishTurns + 1;
     return Math.max(baseFinishTurns + 1, Math.min(13, cap, Math.max(fastSteps, avgFast)));
   }
-  const effAvgDist = Math.min(initAvgCmdDist, initMinCmdDist + 10);
-  const avgSteps = Math.ceil(effAvgDist / 2.2) + 4;
-  const minSteps = Math.ceil(initMinCmdDist / 2.6) + 3;
-  const extra = (bossOnRecovery ? 2 : 0) + (hasAreaAmbush ? 3 : 0);
+  const effAvgDist = Math.min(initAvgCmdDist, initMinCmdDist + 8);
+  const avgSteps = Math.ceil(effAvgDist / 2.6) + 3;
+  const minSteps = Math.ceil(initMinCmdDist / 2.8) + 2;
+  const extra = (bossOnRecovery ? 2 : 0) + (hasAreaAmbush && initMinCmdDist > 6 ? 2 : 0);
   let travelTurns = Math.max(avgSteps, minSteps) + extra;
   // When a live duel actor can end the stage by stepping adjacent to the boss, finishing ignores boss HP
   // and fortress regeneration — keep the finish window tight so the squad sweeps all other enemies first!
@@ -1868,11 +1869,239 @@ export function pickMpOverflowSafeOrder(u: BattleUnit, s: BattleState, terrain: 
   };
 }
 
+let FLOOD_GRID_SCRATCH = new Uint8Array(0);
+let DIJKSTRA_COST_SCRATCH = new Int16Array(0);
+const FLOOD_DX = [0, 1, 0, -1];
+const FLOOD_DY = [-1, 0, 1, 0];
+
+function buildEnemyOccupancy(s: BattleState): Uint8Array {
+  const n = s.width * s.height;
+  const occ = new Uint8Array(n);
+  for (const e of s.enemies) {
+    occ[e.y * s.width + e.x] = 1;
+  }
+  return occ;
+}
+
+/**
+ * Mirrors MAIN.EXE's exact `floodMove` (1cb6:c9bc) pass-skipping loop (setting `d = min(costs set in current pass)`).
+ * Returns true if `goal` is reached (when `goal !== null`) or if any cell within attack reach of any enemy is reached
+ * (when `goal === null`, matching `BFS_FIND_FOE`).
+ */
+function mainExeFloodCheck(
+  u: BattleUnit,
+  startX: number,
+  startY: number,
+  s: BattleState,
+  terrain: Uint8Array,
+  enemyOcc: Uint8Array,
+  maxCost: number,
+  goalX: number,
+  goalY: number,
+  respectZoc: boolean,
+): boolean {
+  const w = s.width;
+  const h = s.height;
+  const n = w * h;
+  if (FLOOD_GRID_SCRATCH.length < n) FLOOD_GRID_SCRATCH = new Uint8Array(n);
+  const grid = FLOOD_GRID_SCRATCH;
+  grid.fill(NONE, 0, n);
+  const mt = CLASS_MOVE_TYPE[u.cls] ?? 0;
+  if (moveCost(mt, terrain[startY * w + startX]) === 0xff) return false;
+  grid[startY * w + startX] = 0;
+
+  const isEnemyAdj = (x: number, y: number): boolean => {
+    for (let dir = 0; dir < 4; dir++) {
+      const nx = x + FLOOD_DX[dir];
+      const ny = y + FLOOD_DY[dir];
+      if (nx >= 0 && ny >= 0 && nx < w && ny < h && enemyOcc[ny * w + nx]) return true;
+    }
+    return false;
+  };
+  const canHitAnyFoe = (x: number, y: number): boolean => {
+    const probe = { x, y, cls: u.cls };
+    for (const e of s.enemies) {
+      if (inPhysicalAttackRange(probe, e)) return true;
+      if (u.cls === CLASS_SORCERER && u.mp >= 4 && Math.abs(x - e.x) + Math.abs(y - e.y) <= 3) return true;
+    }
+    return false;
+  };
+
+  let d = 0;
+  for (;;) {
+    if (d >= maxCost) return false;
+    let changed = false;
+    let next = 0xff;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const v = grid[y * w + x];
+        if (v !== d) continue;
+        const isStart = x === startX && y === startY;
+        if (respectZoc && !isStart && isEnemyAdj(x, y)) continue;
+        for (let dir = 0; dir < 4; dir++) {
+          const nx = x + FLOOD_DX[dir];
+          const ny = y + FLOOD_DY[dir];
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          const ni = ny * w + nx;
+          if (grid[ni] !== NONE) continue;
+          const c = moveCost(mt, terrain[ni]);
+          if (c === 0xff || c + v > maxCost) continue;
+          if (enemyOcc[ni] && !(goalX === nx && goalY === ny)) continue;
+          grid[ni] = c + v;
+          changed = true;
+          if (grid[ni] < next) next = grid[ni];
+          if (goalX >= 0) {
+            if (nx === goalX && ny === goalY) return true;
+          } else if (canHitAnyFoe(nx, ny)) {
+            return true;
+          }
+        }
+      }
+    }
+    d = next;
+    if (!changed) return false;
+  }
+}
+
+/** True Dijkstra from `(u.x, u.y)` to find the genuinely closest walkable enemy across cliffs/rivers/mixed terrain. */
+function findNearestWalkableEnemy(u: BattleUnit, s: BattleState, terrain: Uint8Array): BattleUnit | null {
+  const w = s.width;
+  const h = s.height;
+  const n = w * h;
+  if (DIJKSTRA_COST_SCRATCH.length < n) DIJKSTRA_COST_SCRATCH = new Int16Array(n);
+  const cost = DIJKSTRA_COST_SCRATCH;
+  cost.fill(EXIT_UNREACHABLE, 0, n);
+  const mt = CLASS_MOVE_TYPE[u.cls] ?? 0;
+  const startIdx = u.y * w + u.x;
+  if (moveCost(mt, terrain[startIdx]) === 0xff) return null;
+  cost[startIdx] = 0;
+  const q: number[] = [startIdx];
+  for (let head = 0; head < q.length; head++) {
+    const idx = q[head];
+    const d = cost[idx];
+    const x = idx % w;
+    const y = (idx - x) / w;
+    for (let dir = 0; dir < 4; dir++) {
+      const nx = x + FLOOD_DX[dir];
+      const ny = y + FLOOD_DY[dir];
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const ni = ny * w + nx;
+      const mc = moveCost(mt, terrain[ni]);
+      if (mc === 0xff) continue;
+      const nd = d + mc;
+      if (nd < cost[ni]) {
+        cost[ni] = nd;
+        q.push(ni);
+      }
+    }
+  }
+  let bestFoe: BattleUnit | null = null;
+  let bestDist = EXIT_UNREACHABLE;
+  for (const e of s.enemies) {
+    // Check lowest walkable cost to any cell adjacent to `e` (or `e`'s own tile)
+    let fd = cost[e.y * w + e.x];
+    for (let dir = 0; dir < 4; dir++) {
+      const nx = e.x + FLOOD_DX[dir];
+      const ny = e.y + FLOOD_DY[dir];
+      if (nx >= 0 && ny >= 0 && nx < w && ny < h) {
+        const c = cost[ny * w + nx];
+        if (c < fd) fd = c;
+      }
+    }
+    if (fd < bestDist) {
+      bestDist = fd;
+      bestFoe = e;
+    }
+  }
+  return bestFoe;
+}
+
+/**
+ * Prevents MAIN.EXE's `floodMove` pass-skipping quirk (1cb6:c9bc) from freezing a unit ordered
+ * `MODE_ATTACK` or distant `MODE_MOVE` on mixed-cost terrain (e.g. cost-2 wasteland adjacent to cost-1 plain).
+ * Upgrades stalled orders to an explicit `MODE_MOVE` targeting the Dijkstra-nearest reachable enemy
+ * (or a verified 1-turn reachable waypoint along true Dijkstra when even reverse `floodMove` stalls).
+ */
+export function unstickFloodOrder(
+  u: BattleUnit,
+  o: Order,
+  s: BattleState,
+  terrain: Uint8Array,
+  enemyOcc?: Uint8Array,
+  occupied?: Set<number>,
+): Order {
+  if (!s.enemies.length || hasMpOverflowRisk(u) || (u.flags & UnitFlag.Confused) !== 0) return o;
+  if (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) return o;
+  if (o.mode !== MODE_ATTACK && !(o.mode === MODE_MOVE && o.target !== NONE)) return o;
+  // Already able to strike an enemy from current tile -> never stalls
+  for (const e of s.enemies) {
+    if (inPhysicalAttackRange(u, e)) return o;
+    if (u.cls === CLASS_SORCERER && u.mp >= 4 && dist(u, e) <= 3) return o;
+  }
+  const occ = enemyOcc ?? buildEnemyOccupancy(s);
+  const mp = CLASS_MOVE[u.cls] ?? 4;
+
+  const pickVerifiedWaypoint = (foe: BattleUnit): Order | null => {
+    const dMap = computeExitDistMap(s.width, s.height, terrain, u.cls, [{ x1: foe.x, y1: foe.y, x2: foe.x, y2: foe.y }]);
+    const curCost = dMap[u.y * s.width + u.x];
+    if (curCost >= EXIT_UNREACHABLE) return null;
+    const occSet = occupied ?? new Set([...s.bySlot.values()].map((x) => x.y * s.width + x.x));
+    const cells = reachableCells(u, s, terrain, occSet, new Set<number>());
+    const step = cells
+      .filter(
+        (c) =>
+          (c.x !== u.x || c.y !== u.y) &&
+          dMap[c.idx] < curCost &&
+          mainExeFloodCheck(u, u.x, u.y, s, terrain, occ, mp, c.x, c.y, true) &&
+          mainExeFloodCheck(u, c.x, c.y, s, terrain, occ, 0xff, u.x, u.y, false),
+      )
+      .sort((a, b) => dMap[a.idx] - dMap[b.idx])[0];
+    if (!step) return null;
+    return {
+      slot: u.slot,
+      mode: MODE_MOVE,
+      target: NONE,
+      tx: step.x,
+      ty: step.y,
+      text: o.text,
+    };
+  };
+
+  if (o.mode === MODE_ATTACK) {
+    if (mainExeFloodCheck(u, u.x, u.y, s, terrain, occ, 0xff, -1, -1, true)) return o;
+    const foe = findNearestWalkableEnemy(u, s, terrain);
+    if (!foe) return o;
+    // Prefer a verified 1-turn waypoint evaluated by MAIN.EXE's own floodMove(u, mp) so even immediate d=2 skips advance!
+    const wp = pickVerifiedWaypoint(foe);
+    if (wp) return wp;
+    if (mainExeFloodCheck(u, foe.x, foe.y, s, terrain, occ, 0xff, u.x, u.y, false)) {
+      return {
+        slot: u.slot,
+        mode: MODE_MOVE,
+        target: foe.slot,
+        tx: foe.x,
+        ty: foe.y,
+        text: o.text,
+      };
+    }
+    return o;
+  }
+
+  // MODE_MOVE with an explicit enemy target: guard against reverse floodMove stalling and falling back to stalled AttackNearest
+  const foe = s.bySlot.get(o.target);
+  if (!foe) return o;
+  if (mainExeFloodCheck(u, foe.x, foe.y, s, terrain, occ, 0xff, u.x, u.y, false)) return o;
+  if (mainExeFloodCheck(u, u.x, u.y, s, terrain, occ, 0xff, -1, -1, true)) return o;
+  return pickVerifiedWaypoint(foe) ?? o;
+}
+
 export function safeOrders(s: BattleState, base: Order[], terrain?: Uint8Array): Order[] {
   const bySlot = new Map(base.map((o) => [o.slot, o]));
+  const enemyOcc = terrain && s.enemies.length > 0 ? buildEnemyOccupancy(s) : undefined;
+  let occSet: Set<number> | undefined;
   return s.ours.map((u) => {
     if (terrain && hasMpOverflowRisk(u)) return pickMpOverflowSafeOrder(u, s, terrain);
-    return (
+    const raw =
       bySlot.get(u.slot) ?? {
         slot: u.slot,
         mode: MODE_ATTACK,
@@ -1880,9 +2109,100 @@ export function safeOrders(s: BattleState, base: Order[], terrain?: Uint8Array):
         tx: u.x,
         ty: u.y,
         text: `${u.name}: 가까운 적 교전`,
-      }
-    );
+      };
+    if (!terrain || !enemyOcc) return raw;
+    if (raw.mode === MODE_ATTACK || (raw.mode === MODE_MOVE && raw.target !== NONE)) {
+      if (!occSet) occSet = new Set([...s.bySlot.values()].map((x) => x.y * s.width + x.x));
+      return unstickFloodOrder(u, raw, s, terrain, enemyOcc, occSet);
+    }
+    return raw;
   });
+}
+
+/**
+ * Prevents standing self-heal items (which set `UnitFlag.Acted` and cancel movement) from freezing a wounded
+ * unit inside enemy threat range when its order is an explicit `MODE_MOVE_ONLY` retreat to a 0-attacker tile.
+ * Retreating to safety first avoids eating an immediate counter-turn of damage and saves healing beans!
+ */
+export function filterSafeItemActions(
+  s: BattleState,
+  orders: Order[],
+  items: ItemAction[],
+  vipSlot: number = NONE,
+  tmap?: TacticalMap,
+): ItemAction[] {
+  if (!items.length) return items;
+  const orderBySlot = new Map(orders.map((o) => [o.slot, o]));
+  const threatsAt = (x: number, y: number): number => {
+    if (tmap) return tmap.attackersAt(x, y);
+    let cnt = 0;
+    for (const e of s.enemies) {
+      const mv = e.mode === MODE_HOLD ? 0 : (CLASS_MOVE[e.cls] ?? 4);
+      const r = Math.max(classReach(e.cls), e.cls === CLASS_SORCERER && e.mp >= 4 ? 3 : 0);
+      if (r > 0 && Math.abs(x - e.x) + Math.abs(y - e.y) <= mv + r) cnt++;
+    }
+    return cnt;
+  };
+  return items.filter((ia) => {
+    // Keep heals given TO another ally and keep offensive tactic books (itemId >= 0x20)
+    if (ia.slot !== ia.target) return true;
+    const o = orderBySlot.get(ia.slot);
+    if (!o || o.mode !== MODE_MOVE_ONLY) return true;
+    const u = s.bySlot.get(ia.slot);
+    if (!u || (o.tx === u.x && o.ty === u.y)) return true;
+    const curAtk = threatsAt(u.x, u.y);
+    if (curAtk <= 0) return true;
+    const destAtk = threatsAt(o.tx, o.ty);
+    const clearlySafer = destAtk === 0 || (curAtk >= 2 && destAtk < curAtk && destAtk <= 1);
+    if (!clearlySafer) return true;
+    // Stepping out of a killbox to a 0-attacker (or strictly safer <=1-attacker) tile beats standing in place to eat a bean!
+    const isProt = u.slot === s.leader || u.slot === vipSlot;
+    return isProt && (destAtk > 0 ? ratio(u) < 0.35 : ratio(u) < 0.15);
+  });
+}
+
+/**
+ * Finds the nearest safe passable `RECOVERY` tile (`t7/t8/t12/t13`, +20% HP/turn for free) within `maxDist`
+ * of unit `u` so wounded heroes actively march to villages/fortresses to heal instead of idling at 40% HP.
+ */
+export function findNearestSafeRecovery(
+  u: BattleUnit,
+  s: BattleState,
+  terrain: Uint8Array,
+  tmap: TacticalMap,
+  occupied?: Set<number>,
+  maxDist = 10,
+): { x: number; y: number; d: number } | null {
+  const mt = CLASS_MOVE_TYPE[u.cls] ?? 0;
+  const mp = CLASS_MOVE[u.cls] ?? 4;
+  const w = s.width;
+  const h = s.height;
+  const uIdx = u.y * w + u.x;
+  let best: { x: number; y: number; d: number } | null = null;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (!RECOVERY.has(terrain[idx])) continue;
+      if (moveCost(mt, terrain[idx]) === 0xff) continue;
+      const d = Math.abs(x - u.x) + Math.abs(y - u.y);
+      if (d > maxDist) continue;
+      if (occupied && idx !== uIdx && occupied.has(idx)) continue;
+      if (tmap.attackersAt(x, y) > 0) continue;
+      if (d > 0 && minEnemyDist(s, { x, y }) < 3) continue;
+      // For multi-turn recovery marches, skip tiles located behind active enemy packs (midpoint blocked by enemies)
+      if (d > mp) {
+        const mx = (u.x + x) * 0.5;
+        const my = (u.y + y) * 0.5;
+        const blocked = s.enemies.some((e) => {
+          const dMid = Math.abs(e.x - mx) + Math.abs(e.y - my);
+          return dMid <= Math.min(5, d * 0.55);
+        });
+        if (blocked) continue;
+      }
+      if (!best || d < best.d) best = { x, y, d };
+    }
+  }
+  return best;
 }
 
 /**

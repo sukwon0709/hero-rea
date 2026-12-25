@@ -59,6 +59,7 @@ import {
   dist,
   ENEMY_COMMANDER,
   EXIT_UNREACHABLE,
+  findNearestSafeRecovery,
   findPriorityWoundedAlly,
   isCombatCrisis,
   isThreatenedBySlot,
@@ -819,21 +820,29 @@ export function unitOrderChoices(
   const avoidDeferredDuel = (x: number, y: number) =>
     deferredRivalsForMe.some((r) => Math.abs(x - r.x) + Math.abs(y - r.y) === 1);
 
-  // Treasure pickup candidate for eligible units when turns remain
+  // Treasure pickup candidate for eligible units when turns remain and area isn't heavily guarded
   if (!inFinish && stageIntel?.treasures?.length && ratio(u) >= 0.55) {
     for (const tr of stageIntel.treasures) {
       if (tr.officer !== 0x400 && tr.officer !== u.officer) continue;
       const tcx = Math.floor((tr.x1 + tr.x2) / 2);
       const tcy = Math.floor((tr.y1 + tr.y2) / 2);
       if (dist(u, { x: tcx, y: tcy }) > 14) continue;
-      const bestStep = cells.reduce((best, c) => {
+      const guardsNear = s.enemies.filter((e) => dist(e, { x: tcx, y: tcy }) <= 5).length;
+      if (guardsNear >= 2 && s.enemies.length >= 3) continue;
+      const safeCells = cells.filter(
+        (c) =>
+          (isProtected ? tmap.attackersAt(c.x, c.y) === 0 : tmap.attackersAt(c.x, c.y) <= 1) &&
+          tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.45,
+      );
+      if (!safeCells.length) continue;
+      const bestStep = safeCells.reduce((best, c) => {
         const sc = (x: { x: number; y: number; idx: number }) =>
           (isInTreasureZone(stageIntel, u.officer, x.x, x.y) ? 400 : 0) -
           dist(x, { x: tcx, y: tcy }) * 14 -
-          tmap.attackersAt(x.x, x.y) * 8;
+          tmap.attackersAt(x.x, x.y) * 16;
         return sc(c) > sc(best) ? c : best;
       });
-      if (bestStep.x !== u.x || bestStep.y !== u.y) {
+      if ((bestStep.x !== u.x || bestStep.y !== u.y) && dist(bestStep, { x: tcx, y: tcy }) < dist(u, { x: tcx, y: tcy })) {
         add({
           slot: u.slot,
           mode: MODE_MOVE_ONLY,
@@ -1367,7 +1376,15 @@ export function unitOrderChoices(
         // and keep retreating fighters cohesive with allies/healers instead of scattering to opposite corners!
         const isEdgeX = c.x === 0 || c.x === s.width - 1;
         const isEdgeY = c.y === 0 || c.y === s.height - 1;
-        const cornerPen = isProtected && ed <= 6 ? (isEdgeX && isEdgeY ? 26 : isEdgeX || isEdgeY ? 10 : 0) : 0;
+        let openDirs = 0;
+        if (c.x > 0 && terrain[c.idx - 1] !== 5 && terrain[c.idx - 1] !== 9 && terrain[c.idx - 1] !== 10) openDirs++;
+        if (c.x + 1 < s.width && terrain[c.idx + 1] !== 5 && terrain[c.idx + 1] !== 9 && terrain[c.idx + 1] !== 10) openDirs++;
+        if (c.y > 0 && terrain[c.idx - s.width] !== 5 && terrain[c.idx - s.width] !== 9 && terrain[c.idx - s.width] !== 10) openDirs++;
+        if (c.y + 1 < s.height && terrain[c.idx + s.width] !== 5 && terrain[c.idx + s.width] !== 9 && terrain[c.idx + s.width] !== 10) openDirs++;
+        const cornerPen =
+          isProtected && ed <= 6
+            ? (isEdgeX && isEdgeY ? 26 : isEdgeX || isEdgeY ? 10 : 0) + (openDirs <= 1 ? 36 : openDirs === 2 ? 14 : 0)
+            : 0;
         const nearestAllyD = otherAllies.length ? Math.min(...otherAllies.map((a) => dist(c, a))) : 0;
         const cohesion = otherAllies.length ? (nearestAllyD <= 3 ? 12 : -(nearestAllyD - 3) * 5) : 0;
         const healerBonus =
@@ -1417,6 +1434,39 @@ export function unitOrderChoices(
         ty: pick.c.y,
         text: `${u.name}: ${tag} (${pick.c.x},${pick.c.y})`,
       });
+    }
+
+    // Multi-turn safe RECOVERY-tile march for wounded units (<65% HP) when a safe village/fortress is 1..10 tiles away
+    if (ratio(u) < 0.65 && !RECOVERY.has(terrain[u.y * s.width + u.x])) {
+      const nearRec = findNearestSafeRecovery(u, s, terrain, tmap, occupied, 10);
+      if (nearRec && nearRec.d > 0) {
+        const recStep = cells
+          .filter(
+            (c) =>
+              !avoidExitTrap(c.x, c.y) &&
+              !avoidAmbush(c.x, c.y) &&
+              !avoidDeferredDuel(c.x, c.y) &&
+              dist(c, nearRec) < nearRec.d &&
+              (tmap.attackersAt(c.x, c.y) === 0 ||
+                (!isProtected && tmap.attackersAt(c.x, c.y) <= 1 && tmap.incomingDamageAt(u, c.x, c.y, c.idx) < u.troops * 0.4)),
+          )
+          .sort(
+            (a, b) =>
+              tmap.attackersAt(a.x, a.y) - tmap.attackersAt(b.x, b.y) ||
+              dist(a, nearRec) - dist(b, nearRec) ||
+              tmap.defAt(b.idx) - tmap.defAt(a.idx),
+          )[0];
+        if (recStep) {
+          add({
+            slot: u.slot,
+            mode: MODE_MOVE_ONLY,
+            target: NONE,
+            tx: recStep.x,
+            ty: recStep.y,
+            text: `${u.name}: 회복 지형 복귀 (${recStep.x},${recStep.y})`,
+          });
+        }
+      }
     }
   }
 

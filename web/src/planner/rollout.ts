@@ -80,7 +80,9 @@ import {
   computeExitDistMap,
   dist,
   EXIT_UNREACHABLE,
+  filterSafeItemActions,
   findLurableSandbag,
+  findNearestSafeRecovery,
   findPriorityWoundedAlly,
   inPhysicalAttackRange,
   isCombatCrisis,
@@ -95,6 +97,7 @@ import {
   selectSafeChippers,
   snapshotToBattleState,
   squadRearCentroid,
+  unstickFloodOrder,
   type CandidatePlan,
   type PlannerOptions,
   type RolloutSummary,
@@ -1114,7 +1117,15 @@ function rolloutStepOrders(
       }
     }
   }
-  if (!intel && !hasMixed && !(strategy.farming && nonBoss.length > 0)) return bs.ours.map((u) => bySlot.get(u.slot)!);
+  const finishOrders = () =>
+    bs.ours.map((u) => {
+      const o = bySlot.get(u.slot)!;
+      if (o.mode === MODE_ATTACK || (o.mode === MODE_MOVE && o.target !== NONE)) {
+        return unstickFloodOrder(u, o, bs, terrain);
+      }
+      return o;
+    });
+  if (!intel && !hasMixed && !(strategy.farming && nonBoss.length > 0)) return finishOrders();
 
   // 0) Mixed aggro discipline: while mobile vanguard enemies are alive, focus mobile enemies first
   //    instead of blindly rushing into sleeping WAIT/HOLD defenders!
@@ -1171,7 +1182,7 @@ function rolloutStepOrders(
       }
     }
   }
-  if (!intel) return bs.ours.map((u) => bySlot.get(u.slot)!);
+  if (!intel) return finishOrders();
 
   // 1) Escape-only stage: keep runner AND escorts retreating toward exit zone together
   if (intel.preferredVictory === 'exit' && intel.exits.length > 0) {
@@ -1254,16 +1265,22 @@ function rolloutStepOrders(
     }
   }
 
-  // 3) Steer nearest healthy eligible ally toward an uncollected nearby treasure tile when safe
+  // 3) Steer nearest healthy eligible ally toward an uncollected nearby treasure tile when unguarded
   if (leaderHealthy && intel.treasures?.length) {
     for (let i = 0; i < intel.treasures.length; i++) {
       if (collectedTreasures.has(i)) continue;
       const tr = intel.treasures[i];
       const tx = Math.floor((tr.x1 + tr.x2) / 2);
       const ty = Math.floor((tr.y1 + tr.y2) / 2);
+      const guardsNear = bs.enemies.filter((e) => dist(e, { x: tx, y: ty }) <= 5).length;
+      if (guardsNear >= 2 && bs.enemies.length >= 3) continue;
       const eligible = bs.ours
-        .filter((u) => (tr.officer === 0x400 || u.officer === tr.officer) && !hasMpOverflowRisk(u) && ratio(u) >= 0.55)
-        .sort((a, b) => dist(a, { x: tx, y: ty }) - dist(b, { x: tx, y: ty }));
+        .filter((u) => (tr.officer === 0x400 || u.officer === tr.officer) && !hasMpOverflowRisk(u) && ratio(u) >= 0.6)
+        .sort((a, b) => {
+          const aProt = a.slot === bs.leader || a.slot === vipSlot ? 1 : 0;
+          const bProt = b.slot === bs.leader || b.slot === vipSlot ? 1 : 0;
+          return (tr.officer === 0x400 ? aProt - bProt : 0) || dist(a, { x: tx, y: ty }) - dist(b, { x: tx, y: ty });
+        });
       if (eligible.length && dist(eligible[0], { x: tx, y: ty }) <= 7) {
         const u = eligible[0];
         bySlot.set(u.slot, {
@@ -1305,7 +1322,7 @@ function rolloutStepOrders(
     }
   }
 
-  return bs.ours.map((u) => bySlot.get(u.slot)!);
+  return finishOrders();
 }
 
 // Reusable synchronous rollout workspace (avoids allocating 45 Unit + 20 Officer + unitAt buffers per rollout!)
@@ -1917,7 +1934,7 @@ function runSingleRollout(
         const u = bs.bySlot.get(a.slot);
         return !u || !hasMpOverflowRisk(u);
       });
-      itemActions = decideItemActions(bs, orders, actions, snap.vipSlot);
+      itemActions = filterSafeItemActions(bs, orders, decideItemActions(bs, orders, actions, snap.vipSlot), snap.vipSlot);
       preMoves = [];
     }
 
@@ -2301,6 +2318,12 @@ function runSingleRollout(
         const tr = activeTreasures[ti];
         const cx = Math.floor((tr.x1 + tr.x2) / 2);
         const cy = Math.floor((tr.y1 + tr.y2) / 2);
+        let guardsNear = 0;
+        for (let es = PLAYER_SLOTS; es < UNIT_SLOTS; es++) {
+          const eu = units[es];
+          if (eu.status === Status.Field && Math.abs(eu.x - cx) + Math.abs(eu.y - cy) <= 5) guardsNear++;
+        }
+        if (guardsNear >= 2 && endEnemyCount >= 3) continue;
         let bestD = Infinity;
         for (const slot of snap.playerSlots) {
           const pu = units[slot];
@@ -2352,13 +2375,18 @@ function runSingleRollout(
         posScore += ((nearFight ? tAdv * 28 : def * 24) + clsAff * (nearFight ? 28 : 16)) * wMul;
       }
       if (
-        !finishFarCamp &&
+        (!finishFarCamp || (ratio(u) < 0.6 && remaining >= 7)) &&
         !finalCrunch &&
         RECOVERY.has(t) &&
         (ratio(u) < 0.85 || (nearFight && !inFinish) || (!endOnlyStatic && !snap.staticDefenders && !inFinish))
       ) {
         const safeWoundedLeaderRecover = (isLeader || isVip) && ratio(u) < 0.85 && ed >= 4;
-        posScore += (safeWoundedLeaderRecover ? 2_200 : ratio(u) < 0.85 ? 900 : 350) * wMul;
+        posScore += (safeWoundedLeaderRecover ? 2_200 : ratio(u) < 0.65 ? 1_550 : ratio(u) < 0.85 ? 900 : 350) * wMul;
+      } else if (!finalCrunch && ratio(u) < 0.58 && remaining >= 7 && !endBs.ours.some((a) => a.cls === CLASS_SUPPLY && a.mp >= 6 && dist(a, u) <= 4)) {
+        const nearRec = findNearestSafeRecovery(u, endBs, state.terrain, tmap, undefined, 10);
+        if (nearRec && nearRec.d > 0) {
+          posScore += (11 - nearRec.d) * 115 * wMul;
+        }
       }
       posScore -= haz * (finalCrunch ? 20 : 55) * wMul;
 
@@ -2394,13 +2422,22 @@ function runSingleRollout(
       if (!finalCrunch && keepFocusGuard && atk >= 3 && ratio(u) < 0.62) posScore -= (atk - 1) * 2_800 * wMul;
       if ((isLeader || isVip) && atk >= 1 && ratio(u) < 0.72) posScore -= atk * 2_400;
       // Leader/VIP 1-turn burst immunity: use exact incomingDamageAt physics so 2+ strong cavalry or
-      // rain-boosted casters that can 1-turn-kill 유비/VIP beyond the horizon are penalized cleanly!
+      // rain-boosted casters that can 1-turn-kill or cripple 유비/VIP beyond the horizon are penalized cleanly!
       if ((isLeader || isVip) && !finalCrunch) {
         if (atk >= 3) posScore -= (atk - 2) * 8_500;
         if (atk >= 2 && haz >= 20) posScore -= atk * 4_000;
         if (atk >= 2) {
           const inc = tmap.incomingDamageAt(u, u.x, u.y, idx);
-          if (inc >= u.troops * 0.95) posScore -= 28_000;
+          if (inc >= u.troops * 0.95) posScore -= 32_000;
+          else if (inc >= u.troops * 0.65) posScore -= 18_000;
+        }
+        if ((atk >= 1 || sleepAtk >= 1) && endBs.ours.length >= 2) {
+          const fighters = endBs.ours.filter(
+            (a) => a.slot !== snap.leader && a.slot !== snap.vipSlot && a.cls !== CLASS_BAND && a.cls !== CLASS_SUPPLY,
+          );
+          if (fighters.length > 0 && !fighters.some((a) => minEnemyDist(endBs, a) <= ed)) {
+            posScore -= atk >= 2 ? 12_000 : 7_500;
+          }
         }
       }
       if (isSupport && atk >= 1 && !finalCrunch) posScore -= atk * 2_200;
@@ -2601,7 +2638,9 @@ function runSingleRollout(
             u.cls !== CLASS_SUPPLY &&
             !((u.slot === snap.leader || u.slot === snap.vipSlot) && ratio(u) < (finalCrunch ? 0.4 : inFinish ? 0.55 : 0.65)),
         );
+        const nonProtMovers = movers.filter((u) => u.slot !== snap.leader && u.slot !== snap.vipSlot);
         const ref = movers.length ? movers : endBs.ours;
+        const spearRef = !finalCrunch && nonProtMovers.length >= 2 ? nonProtMovers : ref;
         const nearDists = ref.map((u) => minEnemyDist(endBs, u));
         const cmdDists = endCmd ? ref.map((u) => dist(u, endCmd)) : nearDists;
         const useWalkableCmd = Boolean(
@@ -2616,20 +2655,23 @@ function runSingleRollout(
           return dist(u, endCmd);
         };
         const walkCmdDists = endCmd ? ref.map(cmdDistOf) : nearDists;
+        const spearCmdDists = endCmd ? spearRef.map((u) => dist(u, endCmd)) : spearRef.map((u) => minEnemyDist(endBs, u));
+        const spearWalkCmdDists = endCmd ? spearRef.map(cmdDistOf) : spearRef.map((u) => minEnemyDist(endBs, u));
         const endSumNearDist = nearDists.reduce((a, b) => a + b, 0);
         const endSumCmdDist = cmdDists.reduce((a, b) => a + b, 0);
         const endSumWalkCmdDist = walkCmdDists.reduce((a, b) => a + b, 0);
         const endAvgNearDist = endSumNearDist / ref.length;
         const endAvgCmdDist = endSumCmdDist / ref.length;
-        const endMinCmdDist = Math.min(...cmdDists);
-        const endMinWalkCmdDist = Math.min(...walkCmdDists);
+        const endMinCmdDist = Math.min(...spearCmdDists);
+        const endMinWalkCmdDist = Math.min(...spearWalkCmdDists);
         const distShrank = Math.max(snap.initNearDist - endAvgNearDist, snap.initCmdDist - endAvgCmdDist);
 
         // Use PER-UNIT SUM distance (not average!) in finish & static-breach phases so large 8..15-unit armies
         // never let half the squad camp on forests while only 2 units march!
         if (inFinish && endCmd) {
+          const smallSquadScale = Math.max(1, 3 / ref.length);
           progressScore =
-            -endSumWalkCmdDist * (finalCrunch ? 1_600 : 1_250) -
+            -endSumWalkCmdDist * (finalCrunch ? 1_600 : 1_250) * smallSquadScale -
             endMinWalkCmdDist * 2_200 +
             (1 - ratio(endCmd)) * (finalCrunch ? 190_000 : snap.bossOnRecovery ? 145_000 : 110_000) +
             bossDmg * (finalCrunch ? 55 : snap.bossOnRecovery ? 32 : 24);
@@ -2673,6 +2715,11 @@ function runSingleRollout(
               const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
               const exitFeasible = escapeTurnsNeeded <= remaining + 6;
               const squadCollapsed = isCombatCrisis(endPlayerCount, endEnemyCount);
+              let exitBlockers = 0;
+              for (const e of endBs.enemies) {
+                const eCost = snap.exitDistMap ? snap.exitDistMap[e.y * snap.width + e.x] : dist(e, { x: ecx, y: ecy });
+                if (eCost < exitDist && dist(e, runner) <= 14) exitBlockers++;
+              }
               const routEscapeNow =
                 !endCmd &&
                 Boolean(intel.routVictoryOnly) &&
@@ -2680,13 +2727,16 @@ function runSingleRollout(
                 remaining <= Math.max(escapeTurnsNeeded + 3, Math.ceil(endEnemyCount * 1.7));
               const combatTooSlow = endCmd
                 ? endMinWalkCmdDist > remaining * 2.5 + 1 ||
-                  (remaining <= Math.max(4, escapeTurnsNeeded + 1) && ratio(endCmd) > 0.45) ||
+                  (remaining <= Math.min(6, Math.max(4, escapeTurnsNeeded + 1)) &&
+                    ratio(endCmd) > 0.45 &&
+                    (endMinWalkCmdDist > remaining * 1.8 || exitBlockers === 0)) ||
                   (remaining <= 3 && ratio(endCmd) > 0.25) ||
                   (squadCollapsed && ratio(endCmd) > 0.35)
                 : squadCollapsed ||
                   routEscapeNow ||
                   (endEnemyCount >= 2 && remaining <= escapeTurnsNeeded + 2);
-              if (squadCollapsed || (exitFeasible && (routEscapeNow || (inFinish && combatTooSlow)))) {
+              const soloExitBlocked = Boolean(endCmd && !squadCollapsed && exitBlockers >= 2 && endMinWalkCmdDist <= remaining * 2.2 + 1);
+              if (squadCollapsed || (!soloExitBlocked && exitFeasible && (routEscapeNow || (inFinish && combatTooSlow)))) {
                 const runnerPullCancel = inFinish
                   ? endCmd
                     ? cmdDistOf(runner) * (ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_600 : 1_250) : 0)
@@ -2861,11 +2911,15 @@ function runSingleRollout(
   if ((prematureDuelCount > 0 || prematureAdjCount > 0) && healthyTeam) prematureEnd = true;
 
   if (won) {
+    const initSquadHealthy =
+      !isCombatCrisis(snap.initPlayerCount, snap.initEnemyCount) &&
+      initLeaderRatio >= 0.5 &&
+      initVipHpRatio >= 0.5;
     const prematureBossKill =
       strategy.farming &&
       !inFinish &&
       nonBossEnemiesLeft >= 1 &&
-      healthyTeam;
+      (healthyTeam || initSquadHealthy);
     const skippedTreasures =
       strategy.farming &&
       !inFinish &&
