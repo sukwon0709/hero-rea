@@ -620,10 +620,10 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
         } else if (r.trigger === 6 || r.trigger === 11) {
           const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
           if (actorOk) {
-            const x1 = r.p2 & 0xff;
-            const y1 = (r.p2 >> 8) & 0xff;
-            const x2 = r.trigger === 11 ? r.p3 & 0xff : x1;
-            const y2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : y1;
+            const x1 = (r.p2 >> 8) & 0xff;
+            const y1 = r.p2 & 0xff;
+            const x2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : x1;
+            const y2 = r.trigger === 11 ? r.p3 & 0xff : y1;
             const ax1 = Math.min(x1, x2);
             const ay1 = Math.min(y1, y2);
             const ax2 = Math.max(x1, x2);
@@ -656,10 +656,10 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       if ((r.trigger === 6 || r.trigger === 11) && !isVictory && !hasGameOver) {
         const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
         const itemIds = cmds.filter((c): c is Extract<Command, { name: 'ADD_ITEM' }> => c.name === 'ADD_ITEM').map((c) => c.item);
-        const x1 = r.p2 & 0xff;
-        const y1 = (r.p2 >> 8) & 0xff;
-        const x2 = r.trigger === 11 ? r.p3 & 0xff : x1;
-        const y2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : y1;
+        const x1 = (r.p2 >> 8) & 0xff;
+        const y1 = r.p2 & 0xff;
+        const x2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : x1;
+        const y2 = r.trigger === 11 ? r.p3 & 0xff : y1;
         const tx1 = Math.min(x1, x2);
         const ty1 = Math.min(y1, y2);
         const tx2 = Math.max(x1, x2);
@@ -690,14 +690,14 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
         hasTargetDefeatedVictory = true;
         if (bonusExp > combatVictoryBonusExp) combatVictoryBonusExp = bonusExp;
       } else if (r.trigger === 6 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
-        const x = r.p2 & 0xff;
-        const y = (r.p2 >> 8) & 0xff;
+        const x = (r.p2 >> 8) & 0xff;
+        const y = r.p2 & 0xff;
         exits.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, teamBonusExp: bonusExp });
       } else if (r.trigger === 11 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
-        const x1 = r.p2 & 0xff;
-        const y1 = (r.p2 >> 8) & 0xff;
-        const x2 = r.p3 & 0xff;
-        const y2 = (r.p3 >> 8) & 0xff;
+        const x1 = (r.p2 >> 8) & 0xff;
+        const y1 = r.p2 & 0xff;
+        const x2 = (r.p3 >> 8) & 0xff;
+        const y2 = r.p3 & 0xff;
         exits.push({
           officer: r.p1,
           x1: Math.min(x1, x2),

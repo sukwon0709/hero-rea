@@ -2075,7 +2075,7 @@ export function decideItemActions(
     return best?.action ?? null;
   };
 
-  // 1) Emergency 유비 & VIP protection (HP < 55%, or < 65% with nearby enemy threat; or confused)
+  // 1) Emergency 유비 & VIP protection (HP < 62%, or < 78% with enemy threat within 6 tiles; or confused)
   const leader = s.bySlot.get(s.leader);
   const protectedTargets: BattleUnit[] = [];
   if (leader) protectedTargets.push(leader);
@@ -2084,10 +2084,10 @@ export function decideItemActions(
     if (vip) protectedTargets.push(vip);
   }
   for (const pUnit of protectedTargets) {
-    const pThreat = minEnemyDist(s, pUnit) <= 3;
-    const pHpUrgent = ratio(pUnit) < 0.55 || (ratio(pUnit) < 0.65 && pThreat);
-    if (pHpUrgent && (!tacticHpHealed.has(pUnit.slot) || ratio(pUnit) < 0.35)) {
-      const act = pickBestItemForTarget(pUnit, 1, ratio(pUnit) < 0.45);
+    const pThreat = minEnemyDist(s, pUnit) <= 6;
+    const pHpUrgent = ratio(pUnit) < 0.62 || (ratio(pUnit) < 0.78 && pThreat);
+    if (pHpUrgent && (!tacticHpHealed.has(pUnit.slot) || ratio(pUnit) < 0.42)) {
+      const act = pickBestItemForTarget(pUnit, 1, ratio(pUnit) < (pThreat ? 0.65 : 0.45));
       if (act) {
         actions.push(act);
         usedActors.add(act.slot);

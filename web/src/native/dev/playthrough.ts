@@ -792,13 +792,13 @@ export class Playthrough {
       case 4:
         return { type: 'adjacent', other: r.p1, officer: r.p2 };
       case 6:
-        return { type: 'unitAt', officer: r.p1, x: r.p2 & 0xff, y: r.p2 >> 8 };
+        return { type: 'unitAt', officer: r.p1, x: r.p2 >> 8, y: r.p2 & 0xff };
       case 7:
         return { type: 'targetDefeated' };
       case 9:
         return { type: 'turn', turn: r.p1 };
       case 11:
-        return { type: 'unitInArea', officer: r.p1, x: r.p2 & 0xff, y: r.p2 >> 8 };
+        return { type: 'unitInArea', officer: r.p1, x: r.p2 >> 8, y: r.p2 & 0xff };
       case 12:
         return { type: 'unitDefeated', officer: r.p1 };
       case 0:
