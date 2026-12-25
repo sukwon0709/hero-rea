@@ -21,10 +21,10 @@ import {
   setRuntimeHorizonWeights,
   type RolloutSummary,
 } from '../src/planner';
-import { buildSnapshot } from '../src/planner/snapshot';
-import { createAiState, rebuildUnitMap } from '../src/engine/battle/ai';
+import { buildSnapshot, filterSafeItemActions, isCombatCrisis, safeOrders } from '../src/planner/snapshot';
+import { createAiState, planUnit, rebuildUnitMap } from '../src/engine/battle/ai';
 import { Rng } from '../src/engine/battle/rules';
-import { CLASS_COUNT, Status, UnitFlag } from '../src/engine/battle/types';
+import { CLASS_COUNT, NONE, Status, UnitFlag } from '../src/engine/battle/types';
 import type { StageIntel } from '../src/stageintel';
 
 function makeFullDump() {
@@ -3176,5 +3176,149 @@ describe('multi-turn lookahead planner', () => {
     const x2 = oB2.mode === MODE_MOVE_ONLY || oB2.mode === MODE_MOVE ? oB2.tx : 18;
     // Distance between the two Lv.28 군악대 must shrink from 16!
     expect(Math.abs(x1 - x2)).toBeLessThan(16);
+  });
+
+  it('unstickFloodOrder rescues MODE_ATTACK units frozen by MAIN.EXE mixed-cost floodMove pass-skipping', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 51;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 8;
+    ds[0xe198] = 0;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    ds.fill(0xff, 0x36c8, 0x36c8 + 36 * CLASS_COUNT);
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 10] = UnitFlag.Visible;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 60;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 1, 5, 0, 5, 700, 7); // 유비
+    putU(1, 1, 3, 1, 6, 6, 900, 7); // cavalry (move=6) on mixed cost-2 wasteland / cost-1 plains
+    putU(15, 20, 13, 3, 0, 6, 800, 3); // distant visible enemy across the mixed terrain
+
+    const s = parseState(file)!;
+    // Authentic MAIN.EXE floodMove d=2 pass-skipping pocket:
+    // From (3,1) on t11 (cost=2 for cavalry): pass d=0 sets (2,1)=1 (t0) and (4,1)=(3,0)=(3,2)=2 (t11), next=1.
+    // Pass d=1 expands (2,1) into (2,0)=3 (t11) while (1,1)/(2,2)/(1,0) are impassable cliffs (t9), setting next=3
+    // and permanently skipping d=2! Pass d=3 dead-ends at (2,0) -> planAttackNearest returns route=[]!
+    const terrain = new Uint8Array(16 * 8).fill(11);
+    terrain[1 * 16 + 2] = 0; // (2,1) cost=1
+    terrain[1 * 16 + 1] = 9; // cliff west of (2,1)
+    terrain[2 * 16 + 2] = 9; // cliff south of (2,1)
+    terrain[0 * 16 + 1] = 9; // cliff west of (2,0)
+    for (let x = 5; x < 16; x++) for (let y = 0; y < 8; y++) terrain[y * 16 + x] = 0;
+
+    // Confirm raw MODE_ATTACK genuinely freezes slot 1 at (3,1) in MAIN.EXE's exact planUnit
+    const snapRaw = buildSnapshot(s, terrain);
+    const unitAtRaw = new Uint8Array(16 * 8).fill(NONE);
+    const fieldRaw = { width: 16, height: 8, terrain, unitAt: unitAtRaw, units: snapRaw.units, officers: snapRaw.officers };
+    rebuildUnitMap(fieldRaw);
+    snapRaw.units[1].mode = MODE_ATTACK;
+    const rawPlan = planUnit(createAiState(fieldRaw, new Rng(1), snapRaw.items, snapRaw.learn, 0), snapRaw.units[1]);
+    expect(rawPlan?.route.length ?? 0).toBe(0);
+
+    // safeOrders detects the MAIN.EXE floodMove stall and upgrades slot 1 so planUnit actually advances!
+    const fixed = safeOrders(
+      s,
+      [
+        { slot: 0, mode: MODE_HOLD, target: NONE, tx: 1, ty: 2, text: 'hold' },
+        { slot: 1, mode: MODE_ATTACK, target: NONE, tx: 3, ty: 1, text: 'attack' },
+      ],
+      terrain,
+    );
+    const o1 = fixed.find((o) => o.slot === 1)!;
+    expect(o1.mode).toBe(MODE_MOVE);
+
+    const snapFix = buildSnapshot(s, terrain);
+    const unitAtFix = new Uint8Array(16 * 8).fill(NONE);
+    const fieldFix = { width: 16, height: 8, terrain, unitAt: unitAtFix, units: snapFix.units, officers: snapFix.officers };
+    rebuildUnitMap(fieldFix);
+    snapFix.units[1].mode = o1.mode;
+    snapFix.units[1].target = o1.target;
+    snapFix.units[1].tx = o1.tx;
+    snapFix.units[1].ty = o1.ty;
+    const fixedPlan = planUnit(createAiState(fieldFix, new Rng(1), snapFix.items, snapFix.learn, 0), snapFix.units[1]);
+    expect((fixedPlan?.route.length ?? 0)).toBeGreaterThan(0);
+    expect(fixedPlan!.dest![0]).toBeGreaterThan(3);
+  });
+
+  it('isCombatCrisis ignores normal outnumbered battle openings and triggers only on genuine squad collapse', () => {
+    expect(isCombatCrisis(4, 10)).toBe(false);
+    expect(isCombatCrisis(5, 11)).toBe(false);
+    expect(isCombatCrisis(5, 17)).toBe(false);
+    expect(isCombatCrisis(3, 9)).toBe(false);
+    expect(isCombatCrisis(2, 6)).toBe(true);
+    expect(isCombatCrisis(1, 3)).toBe(true);
+    expect(isCombatCrisis(4, 20)).toBe(true);
+  });
+
+  it('filterSafeItemActions does not freeze a retreating wounded ally inside enemy threat range', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 52;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 10;
+    ds[0xe198] = 2;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11;
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = 0;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 60;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      ds[o + 0x23] = 0; // 콩
+      for (let k = 1; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 2, 5, 0, 5, 800, 7);
+    putU(1, 1, 7, 5, 6, 5, 220, 7); // wounded fighter right next to enemy at (8,5)
+    putU(15, 20, 8, 5, 0, 5, 800, 2); // MODE_HOLD enemy at (8,5)
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 10);
+    const tmap = buildTacticalMap(s, terrain);
+    const orders = [
+      { slot: 0, mode: MODE_HOLD, target: NONE, tx: 2, ty: 5, text: 'hold' },
+      { slot: 1, mode: MODE_MOVE_ONLY, target: NONE, tx: 3, ty: 5, text: 'retreat' },
+    ];
+    const items = [
+      { slot: 1, itemIdx: 0, itemId: 0, target: 1, heal: 500, text: 'self-bean' },
+      { slot: 0, itemIdx: 0, itemId: 0, target: 1, heal: 500, text: 'ally-bean' },
+    ];
+    const kept = filterSafeItemActions(s, orders, items, NONE, tmap);
+    // Self-heal on the retreating fighter (slot 1 -> 1) is dropped so slot 1 actually escapes to safety at (3,5);
+    // ally-assisted heal (slot 0 -> 1) is preserved.
+    expect(kept.some((ia) => ia.slot === 1 && ia.target === 1)).toBe(false);
+    expect(kept.some((ia) => ia.slot === 0 && ia.target === 1)).toBe(true);
   });
 });
