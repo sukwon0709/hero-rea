@@ -167,7 +167,7 @@ export function planTurn(
     fp.finishTurns,
     snap.bossOnRecovery,
     snap.hasAreaAmbush,
-    snap.initEnemyCount <= 1 && !snap.hasFutureTurnAmbush,
+    (snap.initEnemyCount <= 1 || snap.initIsolatedRecBoss) && !snap.hasFutureTurnAmbush,
     snap.initCmdHpRatio,
     snap.initFighterCount,
     hasFarmResPlan,
@@ -185,7 +185,7 @@ export function planTurn(
     !snap.hasFutureTurnAmbush &&
     !snap.imminentReinforcement &&
     !(snap.stageIntel?.mapSwitches?.length) &&
-    snap.initEnemyCount <= (snap.initTwoEnemySandbag ? 2 : fp.spareEnemies) &&
+    snap.initEnemyCount <= (snap.initIsolatedRecBoss ? 5 : snap.initTwoEnemySandbag ? 2 : fp.spareEnemies) &&
     (snap.staticDefenders || snap.initPlayerCount >= 3);
   const phase: BattlePhase = classifyBattlePhase(snap, st, inFinish, safeFarmWindow);
 

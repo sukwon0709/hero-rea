@@ -339,8 +339,9 @@ function rolloutStepOrders(
   // Safe end-of-battle EXP farming posture on ply >= 1: hold position around 군악대 / safe tiles
   // so multi-turn lookahead evaluates the full farming EXP stream without accidentally killing the last spared enemy!
   const chipInfoRoll = pickChipFarmTarget(bs, terrain, intel, victorySlot);
+  const chipMultiRoll = Boolean(chipInfoRoll?.isNonBossSandbag || chipInfoRoll?.isIsolatedRecBoss);
   const loneStaticRoll = bs.enemies.length === 1 && isSleepingEnemy(bs.enemies[0]);
-  const foeCandRoll = chipInfoRoll?.isNonBossSandbag ? chipInfoRoll.target : bs.enemies[0];
+  const foeCandRoll = chipMultiRoll && chipInfoRoll ? chipInfoRoll.target : bs.enemies[0];
   const hasLiveFarmRoll = Boolean(
     chipInfoRoll ||
       bs.ours.some((u) => u.cls === CLASS_BAND && (u.flags & UnitFlag.Confused) === 0) ||
@@ -348,17 +349,17 @@ function rolloutStepOrders(
       (foeCandRoll && RECOVERY.has(terrain[foeCandRoll.y * bs.width + foeCandRoll.x])),
   );
   if (
-    (safeFarmEligible || Boolean(chipInfoRoll?.isNonBossSandbag)) &&
+    (safeFarmEligible || chipMultiRoll) &&
     hasLiveFarmRoll &&
     strategy.farming &&
-    (bs.enemies.length <= Math.max(1, fpRoll.spareEnemies) || Boolean(chipInfoRoll?.isNonBossSandbag)) &&
+    (bs.enemies.length <= Math.max(1, fpRoll.spareEnemies) || chipMultiRoll) &&
     (leaderHealthy || loneStaticRoll)
   ) {
     const bands = bs.ours.filter((u) => u.cls === CLASS_BAND);
     const bandSlotSet = new Set(bands.map((b) => b.slot));
     const occupiedRoll = new Set([...bs.bySlot.values()].map((u) => u.y * bs.width + u.x));
     const claimedRoll = new Set<number>();
-    const foe = chipInfoRoll?.isNonBossSandbag ? chipInfoRoll.target : bs.enemies[0];
+    const foe = chipMultiRoll && chipInfoRoll ? chipInfoRoll.target : bs.enemies[0];
     const foeIdx = foe ? foe.y * bs.width + foe.x : -1;
     const foeOnRec = Boolean(foe && foe.mode === MODE_HOLD && foeIdx >= 0 && RECOVERY.has(terrain[foeIdx]));
     const hasBossEvent = Boolean(
@@ -789,12 +790,13 @@ function rolloutStepOrders(
     return bs.ours.map((u) => bySlot.get(u.slot)!);
   }
   const lurableRoll =
-    strategy.farming && !inFinish && leaderHealthy && bs.enemies.length >= 2 && bs.enemies.length <= 3
+    strategy.farming && !inFinish && leaderHealthy && bs.enemies.length >= 1 && bs.enemies.length <= 3
       ? findLurableSandbag(bs, terrain, victorySlot)
       : null;
   if (lurableRoll) {
     const { enemy: sandbagFoe, rx, ry, distToRec } = lurableRoll;
     const cmdFoe = bs.enemies.find((e) => e.slot === victorySlot);
+    const otherCmd = cmdFoe && cmdFoe.slot !== sandbagFoe.slot ? cmdFoe : undefined;
     const otherNonBoss = bs.enemies.find((e) => e.slot !== victorySlot && e.slot !== sandbagFoe.slot);
     const lureOcc = new Set([...bs.bySlot.values()].map((u) => u.y * bs.width + u.x));
     const lureClaim = new Set<number>([ry * bs.width + rx]);
@@ -860,7 +862,7 @@ function rolloutStepOrders(
                 dist(c, pullTarget) >= minRecDist &&
                 dist(c, sandbagFoe) >= 2 &&
                 dist(c, sandbagFoe) <= maxWakeDist &&
-                (!cmdFoe || dist(c, cmdFoe) >= 2) &&
+                (!otherCmd || dist(c, otherCmd) >= 2) &&
                 (!foeIsWeak || !inCorridor(c.x, c.y)),
             )
             .sort((a, b) => dist(a, pullTarget) - dist(b, pullTarget))[0] ??
@@ -870,7 +872,7 @@ function rolloutStepOrders(
                 dist(c, pullTarget) >= minRecDist &&
                 dist(c, sandbagFoe) >= 2 &&
                 dist(c, sandbagFoe) <= foePullReach &&
-                (!cmdFoe || dist(c, cmdFoe) >= 2),
+                (!otherCmd || dist(c, otherCmd) >= 2),
             )
             .sort((a, b) => dist(a, pullTarget) - dist(b, pullTarget))[0];
         if (baitSpot) {
@@ -888,14 +890,14 @@ function rolloutStepOrders(
       }
       const tooCloseToRec = dist(u, pullTarget) < minRecDist;
       const blockingPath = !farFromRec && foeIsWeak && inCorridor(u.x, u.y);
-      if (farFromRec || tooCloseToRec || dist(u, sandbagFoe) <= 1 || (cmdFoe && dist(u, cmdFoe) <= 1) || blockingPath) {
+      if (farFromRec || tooCloseToRec || dist(u, sandbagFoe) <= 1 || (otherCmd && dist(u, otherCmd) <= 1) || blockingPath) {
         const uCells = reachableCells(u, bs, terrain, lureOcc, lureClaim);
         const stepOff = uCells
           .filter(
             (c) =>
               dist(c, pullTarget) >= minRecDist &&
               dist(c, sandbagFoe) >= 2 &&
-              (!cmdFoe || dist(c, cmdFoe) >= 2) &&
+              (!otherCmd || dist(c, otherCmd) >= 2) &&
               (!foeIsWeak || !inCorridor(c.x, c.y)),
           )
           .sort(
@@ -904,7 +906,7 @@ function rolloutStepOrders(
               dist(b, sandbagFoe) - dist(a, sandbagFoe),
           )[0] ??
           uCells
-            .filter((c) => dist(c, pullTarget) >= minRecDist && dist(c, sandbagFoe) >= 2 && (!cmdFoe || dist(c, cmdFoe) >= 2))
+            .filter((c) => dist(c, pullTarget) >= minRecDist && dist(c, sandbagFoe) >= 2 && (!otherCmd || dist(c, otherCmd) >= 2))
             .sort((a, b) => dist(b, sandbagFoe) - dist(a, sandbagFoe))[0];
         if (stepOff) {
           lureClaim.add(stepOff.idx);
@@ -1155,12 +1157,16 @@ function rolloutStepOrders(
     }
   }
   // 0b) Sweep non-boss enemies first before attacking the commander while farming with turns remaining,
-  //     and keep deferred battle-ending event actors away from stepping adjacent to their boss rival prematurely!
+  //     and keep deferred battle-ending event actors (and allies near a low-HP spared boss!) from killing the boss prematurely!
   if (strategy.farming && nonBoss.length > 0) {
+    const cmdRoll = victorySlot !== NONE ? bs.enemies.find((e) => e.slot === victorySlot) : undefined;
+    const cmdLowHp = Boolean(cmdRoll && (ratio(cmdRoll) < 0.72 || cmdRoll.troops <= 450));
+    const bypassOcc = cmdLowHp ? new Set([...bs.bySlot.values()].map((x) => x.y * bs.width + x.x)) : null;
+    const bypassClaimed = cmdLowHp ? new Set<number>() : null;
     for (const u of bs.ours) {
       if (hasMpOverflowRisk(u)) continue;
       const o = bySlot.get(u.slot);
-      if (!o) continue;
+      if (!o || o.mode === MODE_HOLD || o.mode === MODE_WAIT || o.mode === MODE_MOVE_ONLY) continue;
       const deferredRival = intel
         ? [...(intel.duels ?? []), ...(intel.adjEvents ?? [])]
             .filter(
@@ -1171,10 +1177,25 @@ function rolloutStepOrders(
             .map((ev) => bs.enemies.find((e) => e.officer === ev.enemyOfficer))
             .find((r): r is BattleUnit => Boolean(r))
         : undefined;
+      const safeNonBoss = deferredRival ? nonBoss.filter((e) => dist(e, deferredRival) >= 3) : nonBoss;
+      const pool = safeNonBoss.length > 0 ? safeNonBoss : nonBoss;
+      const foe = pool.reduce((a, e) => (dist(u, e) + ratio(e) * 4 < dist(u, a) + ratio(a) * 4 ? e : a));
+      const reachU = Math.max(1, classReach(u.cls));
+      const mpU = CLASS_MOVE[u.cls] ?? 4;
+      if (cmdLowHp && cmdRoll && bypassOcc && bypassClaimed && dist(u, cmdRoll) <= mpU + reachU && dist(u, foe) > reachU) {
+        const stepPast = reachableCells(u, bs, terrain, bypassOcc, bypassClaimed)
+          .filter((c) => dist(c, cmdRoll) > reachU)
+          .sort((a, b) => dist(a, foe) - dist(b, foe) || dist(b, cmdRoll) - dist(a, cmdRoll))[0];
+        if (stepPast) {
+          bypassClaimed.add(stepPast.idx);
+          o.mode = MODE_MOVE_ONLY;
+          o.target = NONE;
+          o.tx = stepPast.x;
+          o.ty = stepPast.y;
+          continue;
+        }
+      }
       if (o.target === victorySlot || (deferredRival && (o.mode === MODE_ATTACK || o.target === deferredRival.slot))) {
-        const safeNonBoss = deferredRival ? nonBoss.filter((e) => dist(e, deferredRival) >= 3) : nonBoss;
-        const pool = safeNonBoss.length > 0 ? safeNonBoss : nonBoss;
-        const foe = pool.reduce((a, e) => (dist(u, e) + ratio(e) * 4 < dist(u, a) + ratio(a) * 4 ? e : a));
         o.mode = MODE_MOVE;
         o.target = foe.slot;
         o.tx = foe.x;
@@ -1465,7 +1486,7 @@ function runSingleRollout(
     fp.finishTurns,
     snap.bossOnRecovery,
     snap.hasAreaAmbush,
-    snap.initEnemyCount <= 1 && !snap.hasFutureTurnAmbush,
+    (snap.initEnemyCount <= 1 || snap.initIsolatedRecBoss) && !snap.hasFutureTurnAmbush,
     snap.initCmdHpRatio,
     snap.initFighterCount,
     snapHasFarmRes,
@@ -1497,10 +1518,10 @@ function runSingleRollout(
     snap.turnLimit > 0 &&
     snapRemaining >= snapDynamicFinish + 2 &&
     !hasFutureTurnAmbushSnap &&
-    (activeTreasures.length === 0 || snap.initEnemyCount <= 1) &&
+    (activeTreasures.length === 0 || snap.initEnemyCount <= 1 || snap.initTwoEnemySandbag || snap.initIsolatedRecBoss) &&
     activeSwitches.length === 0 &&
     !snap.imminentReinforcement &&
-    snap.initEnemyCount <= Math.max(3, fp.spareEnemies) &&
+    snap.initEnemyCount <= (snap.initIsolatedRecBoss ? 5 : Math.max(3, fp.spareEnemies)) &&
     snap.initCmdDist < 12 &&
     initLeaderHpRatio >= 0.72 &&
     initVipHpRatio >= 0.72 &&
@@ -1838,6 +1859,8 @@ function runSingleRollout(
   };
 
   let itemsCost = 0;
+  let ply0WeightedExp = 0;
+  let ply0WeightedLevels = 0;
 
   const itemScoreCost = (id: number): number => {
     const bSpec = tacticBookSpec(id);
@@ -1846,7 +1869,7 @@ function runSingleRollout(
     if (!spec) return 2_500;
     if (spec.area) return 4_500 + spec.power * 1_000;
     if (spec.kind === 3) return 4_200 + spec.power * 1_100;
-    if (spec.kind === 1) return 2_200 + spec.power * 1_650;
+    if (spec.kind === 1) return 1_400 + spec.power * 1_650;
     return 1_800 + spec.power * 600;
   };
 
@@ -1923,11 +1946,7 @@ function runSingleRollout(
         snap.initCmdY,
       );
       actions = (
-        snapSafeFarmEligible ||
-        (strategy.farming &&
-          !snapInFinish &&
-          (bs.enemies.length <= 2 ||
-            (bs.enemies.length <= bs.ours.length && bs.ours.some((u) => u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY))))
+        snapSafeFarmEligible || (strategy.farming && !snapInFinish)
           ? augmentPlannerActions(bs, strategy, orders, snap.vipSlot, snapInFinish)
           : decideActions(bs, strategy, orders, snap.vipSlot)
       ).filter((a) => {
@@ -2006,6 +2025,18 @@ function runSingleRollout(
         if (won || leaderDied || vipDied) break;
       }
     }
+    if (ply === 0) {
+      for (const slot of snap.playerSlots) {
+        const o = officers[units[slot].officer];
+        const startVal = snap.initExpTotal.get(slot) ?? 0;
+        const startLevel = Math.floor(startVal / 100);
+        const curVal = o.level * 100 + o.exp;
+        const dExp = Math.max(0, curVal - startVal);
+        const urgW = snap.initUrgencyWeight.get(slot) ?? 1.0;
+        ply0WeightedExp += dExp * urgW;
+        ply0WeightedLevels += Math.max(0, o.level - startLevel) * urgW;
+      }
+    }
   }
   recordLeaderMinHp();
 
@@ -2029,7 +2060,9 @@ function runSingleRollout(
       !snapInFinish &&
       earlyHealthy &&
       (earlyNonBoss >= 1 ||
-        (snapSafeFarmEligible && leaderMinHpRatio >= 0.72 && vipMinHpRatio >= 0.72) ||
+        ((snapSafeFarmEligible || snap.initHasRecNonBoss || snap.initLurableSandbag || snap.initIsolatedRecBoss) &&
+          leaderMinHpRatio >= 0.65 &&
+          vipMinHpRatio >= 0.65) ||
         (!wonViaExit && earlyUncollected && snapRemaining >= snapDynamicFinish + 2) ||
         (!wonViaExit && snap.imminentReinforcement && snapRemaining >= snapDynamicFinish + 5));
     if (!isPrematureWinBonus) {
@@ -2143,7 +2176,7 @@ function runSingleRollout(
     fp.finishTurns,
     snap.bossOnRecovery,
     snap.hasAreaAmbush,
-    snap.initEnemyCount <= 1 && !snap.hasFutureTurnAmbush,
+    (snap.initEnemyCount <= 1 || snap.initIsolatedRecBoss) && !snap.hasFutureTurnAmbush,
     snap.initCmdHpRatio,
     snap.initFighterCount,
     hasFarmResource,
@@ -2180,6 +2213,11 @@ function runSingleRollout(
       break;
     }
   }
+  const endCmdOnRec = Boolean(
+    snap.victorySlot < UNIT_SLOTS &&
+      units[snap.victorySlot]?.status === Status.Field &&
+      RECOVERY.has(state.terrain[units[snap.victorySlot].y * snap.width + units[snap.victorySlot].x]),
+  );
   const safeFarmingWindow =
     strategy.farming &&
     !inFinish &&
@@ -2190,9 +2228,10 @@ function runSingleRollout(
     activeSwitches.length === 0 &&
     !snap.imminentReinforcement &&
     hasFarmResource &&
-    snap.initEnemyCount <= (snap.initTwoEnemySandbag ? 2 : Math.max(1, fp.spareEnemies)) &&
+    snap.initEnemyCount <= (snap.initIsolatedRecBoss ? 5 : snap.initTwoEnemySandbag ? 2 : Math.max(1, fp.spareEnemies)) &&
     (!snap.initTwoEnemySandbag || endHasRecNonBoss) &&
-    (snap.initCmdDist < 12 || hasAreaFarmer || snap.initTwoEnemySandbag) &&
+    (!snap.initIsolatedRecBoss || endCmdOnRec) &&
+    (snap.initCmdDist < 12 || hasAreaFarmer || snap.initTwoEnemySandbag || snap.initIsolatedRecBoss) &&
     (leaderMinHpRatio >= 0.65 || leaderSafeStaticFarm) &&
     vipMinHpRatio >= 0.65 &&
     allyDeaths === 0 &&
@@ -2961,7 +3000,7 @@ function runSingleRollout(
       if (inFinish || !healthyTeam || isCombatCrisis(snap.initPlayerCount, snap.initEnemyCount)) desiredWin = true;
     } else if (safeFarmingWindow || prematureFarmEnd) {
       // Discourage ending 10+ turns early while safe band/caster/chip EXP farming is active (victory bonus waits cleanly for inFinish!)
-      score -= 60_000;
+      score -= 220_000;
       prematureEnd = true;
     } else if (prematureBossKill) {
       // Do NOT reward early boss kills while non-boss enemies remain to be routed for team EXP!
@@ -2982,24 +3021,30 @@ function runSingleRollout(
     score += 45_000;
   }
 
-  // On early/no-band stages where the boss is NOT on a recovery tile, lure & preserve at least one non-boss enemy
-  // standing on a RECOVERY tile (fortress/village) so the squad can chip-farm it (+20% HP/turn) until inFinish!
+  // On early/no-band stages where the target is NOT yet on a recovery tile, lure & preserve a sandbag enemy
+  // (either a non-boss beside a static boss, OR a lone mobile boss near a recovery tile!) onto a RECOVERY tile
+  // (+150..+250 HP/turn) so the entire squad can chip-farm it until inFinish!
+  const loneBossLureActive = snap.initEnemyCount === 1 && !snap.bossOnRecovery && !snap.bossStatic && snap.initLurableSandbag;
   if (
     !won &&
     strategy.farming &&
     !inFinish &&
     !snap.initHasBand &&
-    snap.bossStatic &&
     !snap.bossOnRecovery &&
-    (snap.initHasRecNonBoss || snap.initLurableSandbag) &&
+    ((snap.bossStatic && (snap.initHasRecNonBoss || snap.initLurableSandbag)) || loneBossLureActive) &&
     remaining >= dynamicFinishTurns + 4 &&
     allyDeaths === 0 &&
     leaderMinHpRatio >= 0.55
   ) {
+    const endLurableOnRec = Boolean(
+      snap.initLurable &&
+        units[snap.initLurable.slot]?.status === Status.Field &&
+        RECOVERY.has(state.terrain[units[snap.initLurable.slot].y * snap.width + units[snap.initLurable.slot].x]),
+    );
     if (snap.initHasRecNonBoss && !endHasRecNonBoss) {
-      score -= 65_000;
-    } else if (!snap.initHasRecNonBoss && endHasRecNonBoss) {
-      score += 45_000;
+      score -= 160_000;
+    } else if ((!snap.initHasRecNonBoss && endHasRecNonBoss) || (loneBossLureActive && endLurableOnRec)) {
+      score += 55_000;
     } else if (snap.initLurable) {
       const lu = units[snap.initLurable.slot];
       if (lu && lu.status === Status.Field) {
@@ -3019,19 +3064,51 @@ function runSingleRollout(
   // Only relax slightly in finalCrunch (<=5 turns left with boss alive) so allies finish fortress bosses instead of timing out (-600k).
   score -= allyDeaths * (finalCrunch ? (initHasBoss ? 45_000 : 110_000) : 360_000);
   // Keep wounded heroes protected outside finalCrunch so fighters heal/retreat instead of dying to counterattacks.
-  score -= woundedAllyPenalty * (finalCrunch ? (initHasBoss ? 0 : 0.25) : inFinish ? (initHasBoss ? 0.35 : 0.85) : 1.0);
-  score += enemyKills * (safeFarmingWindow ? 0 : inFinish ? (initHasBoss ? (finalCrunch ? 200 : 800) : 6_500) : 7_500);
+  const safeChipTrade =
+    safeFarmingWindow &&
+    !hasAliveBand &&
+    snap.initChipFarmReady &&
+    allyDeaths === 0 &&
+    minAllyHpRatio >= 0.18 &&
+    leaderMinHpRatio >= 0.45;
+  score -=
+    woundedAllyPenalty *
+    (finalCrunch
+      ? initHasBoss
+        ? 0
+        : 0.25
+      : inFinish
+        ? initHasBoss
+          ? 0.35
+          : 0.85
+        : safeChipTrade
+          ? 0.25
+          : 1.0);
+  const calmFarmCombat =
+    strategy.farming &&
+    !inFinish &&
+    !safeFarmingWindow &&
+    !hasAliveBand &&
+    leaderMinHpRatio >= 0.65 &&
+    !snap.outnumbered &&
+    !snap.hasAreaAmbush &&
+    snap.initEnemyCount <= 6 &&
+    !isCombatCrisis(snap.initPlayerCount, snap.initEnemyCount) &&
+    remaining >= dynamicFinishTurns + 4;
+  score +=
+    enemyKills *
+    (safeFarmingWindow ? 0 : inFinish ? (initHasBoss ? (finalCrunch ? 200 : 800) : 6_500) : calmFarmCombat ? 6_200 : 7_500);
   const initNonBossCount = Math.max(0, snap.initEnemyCount - (initHasBoss ? 1 : 0));
   if (inFinish) {
     // Boss damage is already rewarded heavily in progressScore (+24..+36/HP); keep non-boss damage minimal so
     // the squad never gets distracted killing side grunts instead of marching through to finish the enemy commander!
     score += nonBossDmg * (finalCrunch ? 0.15 : 0.6) + bossDmg * 8.0 - allyDmg * (finalCrunch ? 1.5 : 3.5);
   } else if (safeFarmingWindow) {
-    score -= allyDmg * (!hasAliveBand && snap.initChipFarmReady ? 6.0 : 10.5);
+    score -= allyDmg * (safeChipTrade ? 3.5 : !hasAliveBand && snap.initChipFarmReady ? 5.5 : 10.5);
   } else if (strategy.farming && initNonBossCount >= 1) {
     const cmdOffId = initHasBoss ? snap.officerIds[snap.units[snap.victorySlot].officer] : -1;
     const hasBossDuel = activeDuels.some((d) => d.endsBattle || d.enemyOfficer === cmdOffId);
-    const nonBossW = snap.staticDefenders ? 6.5 : 5.5;
+    const nonBossW = snap.staticDefenders ? 6.0 : calmFarmCombat && !snap.outnumbered ? 4.4 : 5.5;
     const bossW = hasBossDuel ? 0 : 0.4;
     score += nonBossDmg * nonBossW + bossDmg * bossW - allyDmg * (snap.staticDefenders ? 8.5 : 10.5);
   } else if (snap.staticDefenders) {
@@ -3045,9 +3122,15 @@ function runSingleRollout(
   // MP conservation: keep negligible during farming so #30/#33/#15/#18 EXP casts are never penalized vs walking!
   score -= mpSpent * (safeFarmingWindow ? 2 : strategy.farming && !inFinish ? 6 : 35);
 
-  const expWeight = safeFarmingWindow ? 620 : strategy.farming && !inFinish ? 185 : finalCrunch ? 2 : 6;
-  const lvWeight = safeFarmingWindow ? 14_000 : strategy.farming && !inFinish ? 6_000 : finalCrunch ? 80 : 250;
-  score += weightedExpGained * expWeight + weightedLevelsGained * lvWeight;
+  const expWeight = safeFarmingWindow ? 620 : calmFarmCombat ? 310 : strategy.farming && !inFinish ? 185 : finalCrunch ? 2 : 6;
+  const lvWeight = safeFarmingWindow ? 14_000 : calmFarmCombat ? 9_500 : strategy.farming && !inFinish ? 6_000 : finalCrunch ? 80 : 250;
+  // Standard MDP temporal discount when no 군악대 battery is active (ply 0 = 1.0x, ply >= 1 = 0.72x in
+  // safeFarmingWindow / 0.88x in active combat) prevents horizon procrastination while keeping 1.0x for
+  // 군악대/수송대 multi-turn formation marches!
+  const expGamma = hasAliveBand ? 1.0 : safeFarmingWindow ? 0.72 : 0.88;
+  const discountedExp = ply0WeightedExp + Math.max(0, weightedExpGained - ply0WeightedExp) * expGamma;
+  const discountedLv = ply0WeightedLevels + Math.max(0, weightedLevelsGained - ply0WeightedLevels) * expGamma;
+  score += discountedExp * expWeight + discountedLv * lvWeight;
   score += posScore + progressScore - stallPenalty - itemsCost;
 
   // Lightweight learned end-of-horizon value model (active on non-terminal leaf states only)

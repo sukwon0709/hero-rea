@@ -492,7 +492,11 @@ export function findRescueApproachCell(
   const cells = reachableCells(u, s, terrain, occupied, new Set()).filter((c) => c.x !== u.x || c.y !== u.y);
   if (!cells.length) return null;
 
+  const isProt = u.slot === s.leader || u.slot === vipSlot;
   for (const tgt of targets) {
+    const tgtIsProt = tgt.slot === s.leader || tgt.slot === vipSlot;
+    const tgtCritical = tgtIsProt && (ratio(tgt) < 0.45 || (tgt.flags & UnitFlag.Confused) !== 0);
+    if (!tgtCritical && ratio(u) < (isProt ? 0.58 : 0.44)) continue;
     const tgtConf = (tgt.flags & UnitFlag.Confused) !== 0;
     const tgtOff = { cls: tgt.cls, level: tgt.level, hp: tgt.troops } as Parameters<typeof healUseful>[1];
     for (const { shape, kind } of shapes) {
@@ -503,9 +507,13 @@ export function findRescueApproachCell(
       let bestCell: { x: number; y: number; score: number } | null = null;
       for (const c of cells) {
         if (!rangeCells(gridField, c.x, c.y, shape, true).some(([x, y]) => x === tgt.x && y === tgt.y)) continue;
+        const atk = tmap.attackersAt(c.x, c.y);
+        const inc = tmap.incomingDamageAt(u, c.x, c.y, c.idx);
+        if (isProt && (atk >= 2 || inc >= u.troops * 0.55)) continue;
+        if (!isProt && (atk >= 3 || inc >= u.troops * (tgtCritical ? 0.92 : 0.75))) continue;
         const sc =
           Math.max(0, tmap.defAt(c.idx)) -
-          tmap.attackersAt(c.x, c.y) * 18 -
+          atk * 18 -
           tmap.elemHazardAt(c.x, c.y, c.idx, u.intel) * 1.4 +
           (RECOVERY.has(terrain[c.idx]) ? 20 : 0);
         if (!bestCell || sc > bestCell.score) bestCell = { x: c.x, y: c.y, score: sc };
