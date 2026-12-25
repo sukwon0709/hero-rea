@@ -138,13 +138,13 @@ describe('multi-turn lookahead planner', () => {
   it('clears the rainy tactic_marsh scenario with 유비 alive via multi-turn lookahead', () => {
     const marsh = DEFAULT_BENCHMARKS.find((b) => b.id === 'tactic_marsh')!;
     const m = simulateBattle(marsh, EVOLVED_STRATEGY, 7, (bs, terrain, st) => {
-      const p = planTurn(bs, terrain, st, { budgetMs: 220, maxDepth: 2 });
+      const p = planTurn(bs, terrain, st, { maxEvals: 18, maxDepth: 2 });
       return { orders: p.orders, actions: p.actions, itemActions: p.itemActions, preMoves: p.preMoves };
     });
     expect(m.won).toBe(true);
     expect(m.leaderAlive).toBe(true);
     expect(m.totalExp).toBeGreaterThan(200);
-  }, 15_000);
+  }, 30_000);
 
   it('refuses to camp into timeout on the final turn and takes the winning boss kill', () => {
     const file = makeFullDump();

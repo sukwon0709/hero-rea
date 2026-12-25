@@ -715,7 +715,8 @@ export function unitOrderChoices(
   const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
   const isProtected = u.slot === s.leader || u.slot === vipSlot;
   const mixedAggro = tmap.hasMobileEnemies && tmap.hasSleepingEnemies;
-  const imminentReinforce = Boolean(hasImminentTurnAmbush(stageIntel, s.turn, 5));
+  const immCand = hasImminentTurnAmbush(stageIntel, s.turn, 5);
+  const imminentReinforce = Boolean(immCand && (immCand.spawnCount ?? 2) >= 2);
   const isolateSleeping = !inFinish && (mixedAggro || imminentReinforce);
 
   const commander = victorySlot !== NONE ? (s.enemies.find((e) => e.slot === victorySlot) ?? null) : null;

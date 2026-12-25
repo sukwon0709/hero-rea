@@ -8,6 +8,7 @@ import {
   decideItemActions,
   DEFAULT_FARMING_PARAMS,
   DEFAULT_STRATEGY,
+  hasMpOverflowRisk,
   minEnemyDist,
   MODE_ATTACK,
   MODE_HOLD,
@@ -89,7 +90,10 @@ export function planTurn(
 
   const st = resolveStrategy(s, baseStrategy).strategy;
   const baseOrders = decide(s, terrain, baseStrategy);
-  const baseActions = decideActions(s, baseStrategy, baseOrders);
+  const baseActions = decideActions(s, baseStrategy, baseOrders).filter((a) => {
+    const u = s.bySlot.get(a.slot);
+    return !u || !hasMpOverflowRisk(u);
+  });
   const baseItemActions = decideItemActions(s, baseOrders, baseActions);
 
   if (!s.ours.length || !s.enemies.length) {
@@ -181,7 +185,7 @@ export function planTurn(
     !snap.hasFutureTurnAmbush &&
     !snap.imminentReinforcement &&
     !(snap.stageIntel?.mapSwitches?.length) &&
-    snap.initEnemyCount <= fp.spareEnemies &&
+    snap.initEnemyCount <= (snap.initTwoEnemySandbag ? 2 : fp.spareEnemies) &&
     (snap.staticDefenders || snap.initPlayerCount >= 3);
   const phase: BattlePhase = classifyBattlePhase(snap, st, inFinish, safeFarmWindow);
 
@@ -235,7 +239,7 @@ export function planTurn(
 
   const basePlan: CandidatePlan = {
     label: '기본 전략',
-    orders: safeOrders(s, baseOrders),
+    orders: safeOrders(s, baseOrders, snap.terrain),
     actions: baseActions,
     itemActions: baseItemActions,
     preMoves: [],
@@ -789,12 +793,16 @@ export function planTurn(
       if (!picked.some((e) => planKey(e.plan) === baseSig)) {
         picked.push({ plan: basePlan, eval: baseEval1 });
       }
-      // Never let myopic Depth-1 scores prune multi-turn FARM_DRAIN positioning or crisis escape macros before Depth 2!
+      // Never let myopic Depth-1 scores prune multi-turn FARM_DRAIN, sandbag lure/keep, or crisis escape macros before Depth 2!
       const pinLabels = safeFarmWindow
         ? ['2099+ 전원 착즙 파밍 진형']
-        : snap.stageIntel?.exits.length
-          ? ['비상 탈출', '유비 긴급 탈출', '유비 안전 탈출']
-          : [];
+        : snap.initHasRecNonBoss
+          ? ['회복 샌드백 보존 소탕', '2099+ 전원 착즙 파밍 진형']
+          : snap.initLurableSandbag
+            ? ['회복 지형 유인 착즙']
+            : snap.stageIntel?.exits.length
+              ? ['비상 탈출', '유비 긴급 탈출', '유비 안전 탈출']
+              : [];
       for (const lbl of pinLabels) {
         const hit = scored.find((e) => e.plan.label.includes(lbl));
         if (hit && !picked.some((p) => planKey(p.plan) === hit.sig)) {
