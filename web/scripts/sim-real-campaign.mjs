@@ -349,12 +349,14 @@ try {
     const sortedForBeans = [...roster].sort((a, b) => b.dyn.level - a.dyn.level);
     for (const o of sortedForBeans) {
       if (vipIds.has(o.index)) continue;
+      const wantHealId = o.dyn.level >= 22 && state.progress.money >= 280 ? 0x1f : 0x1e;
+      const wantPrice = wantHealId === 0x1f ? barleyPrice : beanPrice;
       const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
-      for (let k = healCount; k < 2 && state.progress.money >= beanPrice + 80; k++) {
+      for (let k = healCount; k < 2 && state.progress.money >= wantPrice + 80; k++) {
         const free = o.dyn.items.indexOf(0xff);
         if (free < 0) break;
-        o.dyn.items[free] = 0x1e;
-        state.progress.money -= beanPrice;
+        o.dyn.items[free] = wantHealId;
+        state.progress.money -= wantPrice;
       }
     }
   }
@@ -366,9 +368,9 @@ try {
     const origFormation = host.formation.bind(host);
     host.formation = async () => {
       runSmartPrep(g.state);
-      // Balanced 1599+ Lv.99 deployment: at most 2 군악대 (infinite mutual MP battery on 9+ slot stages) + 1 수송대,
-      // plus our strongest concentrated <Lv.99 core fighters (never benching 관우/장비/조운/마초/제갈량!)
-      // with a strong finish-line push above Lv.60 so core officers hit Lv.99 and immediately rotate out!
+      // Concentrated 1599+ Lv.99 deployment: at most 2 군악대 (infinite mutual MP battery on 8+ slot stages) + 1 수송대,
+      // plus our highest-level <Lv.99 core fighters & casters with a steep finish-line ramp so core officers
+      // rocket straight to Lv.99 and immediately rotate out for the next cohort!
       const units = g.script.units;
       const fixedOfficers = [];
       let totalSlots = 0;
@@ -384,20 +386,20 @@ try {
         const allRoster = m.rosterOfficers(g.state);
         const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_BAND).length;
         const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_SUPPLY).length;
-        const maxBands = totalSlots >= 9 ? 2 : 1;
+        const maxBands = totalSlots >= 8 ? 2 : 1;
         const maxSupplies = 1;
         const pool = allRoster.filter((o) => !fixedSet.has(o.index));
         const byLv99 = (a, b) => {
           const aCap = a.dyn.level >= 99 || (a.intel === 94 && a.dyn.level >= 98) ? 1 : 0;
           const bCap = b.dyn.level >= 99 || (b.intel === 94 && b.dyn.level >= 98) ? 1 : 0;
           if (aCap !== bCap) return aCap - bCap;
-          // Concentrate EXP into our highest-level <Lv.99 core officers (level dominates MAIN.EXE HP/ATK/DEF!)
-          // with a strong finish-line push above Lv.45 so core officers rocket straight over Lv.99 and rotate out!
+          // Steep concentration curve: push highest-level <Lv.99 officers + Lv.18+ 책략가 (#30/#33) over Lv.99
+          // without letting freshly joined mid-game officers displace core candidates already racing to Lv.99!
           const scoreOf = (o) =>
-            o.dyn.level * 1.2 +
-            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 10 : 0) +
-            (o.dyn.level >= 45 ? (o.dyn.level - 44) * 0.8 : 0) +
-            (o.dyn.level >= 65 ? 20 : 0);
+            o.dyn.level * 1.35 +
+            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 14 : 0) +
+            (o.dyn.level >= 35 ? (o.dyn.level - 34) * 1.1 : 0) +
+            (o.dyn.level >= 55 ? (o.dyn.level - 54) * 1.5 : 0);
           const diff = scoreOf(b) - scoreOf(a);
           if (diff !== 0) return diff;
           return (b.strength + b.intel) - (a.strength + a.intel) || a.index - b.index;
@@ -563,7 +565,7 @@ try {
             if (aSupUnlock !== bSupUnlock) return bSupUnlock - aSupUnlock;
             return b.level - a.level;
           })
-          .slice(0, 6)
+          .slice(0, 4)
           .map((u) => u.officer);
         const plan = m.planTurn(bs, sc.b.map.terrain, m.EVOLVED_STRATEGY, {
           maxEvaluations: maxEvals,

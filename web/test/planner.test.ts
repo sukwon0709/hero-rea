@@ -3079,4 +3079,102 @@ describe('multi-turn lookahead planner', () => {
     expect(oGu.mode === MODE_MOVE_ONLY || oGu.mode === MODE_MOVE).toBe(true);
     expect(oGu.tx).toBeGreaterThan(5);
   });
+
+  it('unlocks recovery-tile chip-farming on a lone MODE_WAIT fortress boss even with 0 tactics/MP', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 49;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 12;
+    ds[0xe198] = 10;
+    ds[0xe199] = 40;
+    ds[0x3ad5] = 0b111;
+    const lt = 0x36c8;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT); // zero tactics learned (early-game Ch.0-1)
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 6, 5, 0, 5, 740, 0, 7); // 유비
+    putU(1, 1, 7, 5, 3, 5, 700, 0, 7); // 간옹 (궁병, ranged chipper)
+    putU(2, 2, 7, 6, 6, 8, 920, 0, 7); // 관우
+    putU(15, 20, 10, 5, 1, 13, 1100, 0, 3); // MODE_WAIT (3) fortress boss at 100% HP!
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(16 * 12);
+    terrain[5 * 16 + 10] = 13; // fortress recovery tile
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 450, maxDepth: 2 });
+    expect(res.phase).toBe('FARM_DRAIN');
+    // At least one non-VIP fighter actively chips the MODE_WAIT fortress boss for +10..+16 EXP!
+    expect(res.orders.some((o) => o.slot !== 0 && o.mode === MODE_MOVE && o.target === 15)).toBe(true);
+  });
+
+  it('pulls separated Lv.24+ 군악대 closer across >10 tiles on split-spawn active-combat maps', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 50;
+    const ds = file.subarray(1);
+    ds[0xe194] = 24;
+    ds[0xe195] = 12;
+    ds[0xe198] = 4;
+    ds[0xe199] = 40;
+    ds[0x3ad5] = 0b1111;
+    const lt = 0x36c8;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 21 * CLASS_COUNT + 12] = 1;
+    ds[lt + 30 * CLASS_COUNT + 12] = 24;
+
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 85;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 12, 8, 2, 30, 2200, 20, 7); // 유비
+    putU(1, 1, 13, 8, 8, 32, 2600, 20, 7); // 관우
+    putU(2, 2, 2, 10, 12, 28, 1500, 8, 7); // 군악대 #1 (west wing, low MP -> needs partner!)
+    putU(3, 3, 18, 10, 12, 28, 1500, 8, 7); // 군악대 #2 (east wing, 16 tiles apart!)
+    putU(15, 20, 12, 1, 2, 30, 2200, 0, 2);
+    putU(16, 21, 11, 2, 2, 28, 2000, 0, 2);
+
+    const s = parseState(file)!;
+    const terrain = new Uint8Array(24 * 12);
+    const res = planTurn(s, terrain, EVOLVED_STRATEGY, { budgetMs: 450, maxDepth: 2 });
+    const oB1 = res.orders.find((o) => o.slot === 2)!;
+    const oB2 = res.orders.find((o) => o.slot === 3)!;
+    const x1 = oB1.mode === MODE_MOVE_ONLY || oB1.mode === MODE_MOVE ? oB1.tx : 2;
+    const x2 = oB2.mode === MODE_MOVE_ONLY || oB2.mode === MODE_MOVE ? oB2.tx : 18;
+    // Distance between the two Lv.28 군악대 must shrink from 16!
+    expect(Math.abs(x1 - x2)).toBeLessThan(16);
+  });
 });

@@ -579,9 +579,9 @@ function rolloutStepOrders(
           }
         }
       }
-      // Safe recovery-tile chip-farming on static regenerating bosses (e.g. fortress/village):
+      // Safe recovery-tile chip-farming on regenerating foes (fortress/village/barracks — works for MODE_HOLD, MODE_WAIT like 원소, etc.):
       // let 1..2 healthy non-duel fighters safely chip for +8..+16 combatExp while the foe regenerates!
-      if (foe && isSleepingEnemy(foe) && RECOVERY.has(terrain[foe.y * bs.width + foe.x]) && ratio(foe) >= 0.48) {
+      if (foe && RECOVERY.has(terrain[foe.y * bs.width + foe.x]) && ratio(foe) >= 0.45) {
         const isEndingActor = (x: BattleUnit) =>
           Boolean(
             intel &&
@@ -1870,11 +1870,11 @@ function runSingleRollout(
         }
       } else if (actorUnit && rivalUnit && !won) {
         // Penalize softening a protected duel/adjEvent rival so teammates don't chip them into counterattack death,
-        // except safe chip hits on a static recovery-tile boss staying >=45% HP (regenerates every turn!).
+        // except safe chip hits on a recovery-tile rival (>=45% HP) or static boss-duel rival (>=40% HP) before the duel!
+        const rivalHpRatio = officers[rivalUnit.officer].hp / Math.max(1, maxHp(officers[rivalUnit.officer]));
         const rivalOnSafeRec =
-          isSleepingEnemy(rivalUnit) &&
-          RECOVERY.has(state.terrain[rivalUnit.y * snap.width + rivalUnit.x]) &&
-          officers[rivalUnit.officer].hp >= maxHp(officers[rivalUnit.officer]) * 0.45;
+          (RECOVERY.has(state.terrain[rivalUnit.y * snap.width + rivalUnit.x]) && rivalHpRatio >= 0.45) ||
+          (isBattleEnd && rivalUnit.slot === snap.victorySlot && isSleepingEnemy(rivalUnit) && rivalHpRatio >= 0.4);
         if (!rivalOnSafeRec && !damagedRivalSlots.has(rivalUnit.slot) && (!inFinish || isMapUnlock || rivalUnit.slot !== snap.victorySlot)) {
           const initRival = snap.units[rivalUnit.slot];
           if (initRival?.status === Status.Field) {
@@ -2093,9 +2093,9 @@ function runSingleRollout(
             else if (safeFarmingWindow) {
               if (bDist === 2) posScore -= 1_200;
               else if (bDist <= 5) posScore += 900;
-              else posScore -= Math.min(bDist - 5, 10) * 180;
+              else posScore -= (bDist - 5) * 180;
             } else {
-              posScore -= Math.min(bDist, 10) * 95;
+              posScore -= bDist * 95;
             }
           } else if (safeFarmingWindow) {
             if (bDist <= 2) posScore -= (3 - bDist) * 1_600;
@@ -2116,7 +2116,7 @@ function runSingleRollout(
         if (!knowsArea) continue;
         const dBand = Math.min(...bands.map((b) => dist(u, b)));
         if (dBand === 1) posScore += 900;
-        else posScore -= Math.min(dBand - 1, 8) * 90;
+        else posScore -= (dBand - 1) * 90;
       }
     }
     const leadBand = bands[0];

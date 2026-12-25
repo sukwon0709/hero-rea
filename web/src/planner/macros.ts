@@ -462,7 +462,7 @@ export function buildMacroPlans(
     const foe = s.enemies[0];
     const farmClaimed = new Set<number>();
     const foeIdx = foe ? foe.y * s.width + foe.x : -1;
-    const foeOnRec = Boolean(foe && foe.mode === MODE_HOLD && foeIdx >= 0 && RECOVERY.has(terrain[foeIdx]));
+    const foeOnRec = Boolean(foe && foeIdx >= 0 && RECOVERY.has(terrain[foeIdx]));
     const hasBossEvent = Boolean(
       foe &&
         stageIntel &&
@@ -1766,7 +1766,11 @@ export function buildMacroPlans(
         const isSup = u.cls === CLASS_SUPPLY;
         const dFoe = dist(u, loneSpared);
         const adjBand = bandSpots.some((bs) => dist(u, bs) === 1);
-        const wouldCounterKill = foeMeleeCounterRisk && classReach(u.cls) === 1 && !hasConfuseNow;
+        const wouldCounterKill =
+          foeMeleeCounterRisk &&
+          classReach(u.cls) === 1 &&
+          !hasConfuseNow &&
+          (ratio(loneSpared) < 0.38 || loneSpared.troops < 320);
         const needyInRange =
           singleHealTacsNow.length > 0 &&
           singleHealTacsNow.some((t) => {
@@ -1796,7 +1800,7 @@ export function buildMacroPlans(
         }
         // Otherwise move into band '+' cross, exact 3x3 debuff reach, or <Lv.24 수송대 heal range!
         if (needsExp(u) && (hasDebuffPot || hasAreaPot || isSup)) {
-          const avoidDist1 = foeMeleeCounterRisk && classReach(u.cls) === 1 && !hasConfusePot;
+          const avoidDist1 = wouldCounterKill;
           const needyForSup =
             isSup && !hasAreaPot && u.mp >= 6
               ? s.ours
@@ -1845,10 +1849,10 @@ export function buildMacroPlans(
             return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: stepBack.x, ty: stepBack.y, text: `${u.name}: 반격 킬 방지 이격 (${stepBack.x},${stepBack.y})` };
           }
         }
-        // Pure +4 / no-tactic / MP-dry unit: if loneSpared is a static recovery-tile defender (fortress/village/barracks)
-        // at >=48% HP, let 1..2 healthy non-duel-ending fighters (ranged archers first, then lowest-level units for max combatExp!)
-        // safely chip-attack every turn while loneSpared regenerates HP, and step wounded units onto nearby recovery tiles!
-        const foeOnRecNow = isSleepingEnemy(loneSpared) && RECOVERY.has(terrain[loneSpared.y * s.width + loneSpared.x]);
+        // Pure +4 / no-tactic / MP-dry unit: if loneSpared stands on a recovery tile (fortress/village/barracks)
+        // at >=45% HP (works for MODE_HOLD, MODE_WAIT like 원소, and regenerating defenders!), let 1..2 healthy non-duel-ending
+        // fighters (ranged archers first, then lowest-level units for max combatExp!) safely chip-attack every turn!
+        const foeOnRecNow = RECOVERY.has(terrain[loneSpared.y * s.width + loneSpared.x]);
         const isEndingEventActorOnFoe = Boolean(
           stageIntel &&
             [...(stageIntel.duels ?? []), ...(stageIntel.adjEvents ?? [])].some(
