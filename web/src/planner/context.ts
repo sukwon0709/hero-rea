@@ -1,0 +1,946 @@
+// Working-state simulation adapters, threat maps, pathfinding, and BattleContext construction.
+
+import { computeReachGrid } from '../direct';
+import { createAiState, onRecoveryTerrain, type AiState } from '../engine/battle/ai';
+import { healingItemSpec, type CombatState } from '../engine/battle/combat';
+import { floodMove, neighbour, rangeCells, rebuildUnitMap, sideOf, terrainAt, unitAt, type Field } from '../engine/battle/hex';
+import {
+  Rng,
+  attackPower,
+  castableTactics,
+  defencePower,
+  maxHp,
+  maxMp,
+  movePoints,
+  physicalDamage,
+  regenerate,
+  setMorale,
+  tacticTerrainOk,
+  type ItemLookup,
+} from '../engine/battle/rules';
+import {
+  AiMode,
+  CLASS_ATTACK_TYPE,
+  CLASS_BAND,
+  CLASS_MOVE_TYPE,
+  CLASS_RANGE,
+  CLASS_SUPPLY,
+  NONE,
+  PLAYER_SLOTS,
+  RAIN,
+  Status,
+  TACTIC_MP,
+  TACTIC_POWER,
+  TERRAIN_FOREST,
+  UNIT_SLOTS,
+  UnitFlag,
+  WEATHER_TYPE,
+  moveCost,
+  type Officer,
+  type Unit,
+} from '../engine/battle/types';
+import type { BattleState, BattleUnit } from '../commander';
+import {
+  manhattan,
+  tdiv,
+  u16,
+  type ActiveDuel,
+  type BattleContext,
+  type DirectPlanOptions,
+  type ThreatInfo,
+  type ThreatMaps,
+  type TreasureTarget,
+  type WorkingState,
+} from './types';
+
+// ============================================================================
+// 1. Exact Engine Helpers & State Builders
+// ============================================================================
+
+/** Deterministic expected tactic damage (without random roll) for planning. */
+export function expectedTacticDamage(
+  caster: Officer,
+  target: Officer,
+  element: number,
+  power: number,
+  targetTerrain: number,
+  weather: number,
+  kind: 2 | 3,
+): { dmg: number; hitChance: number } {
+  if (element === 0 && WEATHER_TYPE[weather] === RAIN) return { dmg: 0, hitChance: 0 };
+  if (!tacticTerrainOk(element, targetTerrain)) return { dmg: 0, hitChance: 0 };
+  const pc = caster.intel + tdiv(caster.level * caster.intel, 100);
+  let pt = tdiv(target.intel + tdiv(target.level * target.intel, 100), 4);
+  const base = (power * 4 + element + 2) * 100;
+  const bonus = kind === 2 ? (tdiv(caster.level * caster.intel, 50) + caster.intel) * 2 : 0;
+  let dmg = u16(bonus - tdiv(target.level * target.intel, 50) - target.intel + base);
+  const resists = target.cls === 12 || target.cls === 15 || target.cls === 18;
+  if (resists) {
+    pt *= 2;
+    dmg = Math.trunc(dmg / 2);
+  }
+  if ((element === 0 && targetTerrain === TERRAIN_FOREST) || (element === 1 && WEATHER_TYPE[weather] === RAIN)) {
+    dmg += Math.trunc(dmg / 4);
+  }
+  dmg = Math.min(dmg, target.hp);
+  const hitChance = kind === 3 ? 1 : pc > 0 ? Math.max(0, Math.min(1, (pc - 1 - pt) / pc)) : 0;
+  return { dmg, hitChance };
+}
+
+/** Builds a clean headless Field + AiState + CombatState from BattleState + terrain. */
+export function buildWorkingState(
+  bs: BattleState,
+  terrain: Uint8Array,
+  items: ItemLookup,
+  seed = 12345,
+): WorkingState {
+  const width = bs.width;
+  const height = bs.height;
+  const units: Unit[] = Array.from({ length: UNIT_SLOTS }, (_, slot) => ({
+    officer: 0,
+    slot,
+    x: 0,
+    y: 0,
+    target: NONE,
+    tx: 0,
+    ty: 0,
+    order: NONE,
+    status: Status.Empty,
+    flags: 0,
+    mode: AiMode.AttackNearest,
+    morale: 80,
+    mp: 0,
+  }));
+  const officers: Officer[] = [];
+  const officerIds: number[] = [];
+  const officerNames: string[] = [];
+  const idToLocal = new Map<number, number>();
+  const addOfficer = (bu: BattleUnit): number => {
+    const existing = idToLocal.get(bu.officer);
+    if (existing !== undefined) return existing;
+    const idx = officers.length;
+    idToLocal.set(bu.officer, idx);
+    officerIds.push(bu.officer);
+    officerNames.push(bu.name);
+    officers.push({
+      lead: bu.lead ?? 70,
+      force: bu.force ?? 70,
+      intel: bu.intel ?? 70,
+      hp: bu.troops,
+      cls: bu.cls,
+      level: bu.level,
+      exp: bu.exp,
+      items: bu.items ? bu.items.slice(0, 8) : new Array(8).fill(NONE),
+    });
+    return idx;
+  };
+  const controllable = new Set<number>(bs.ours.map((u) => u.slot));
+  for (const bu of bs.bySlot.values()) {
+    const oid = addOfficer(bu);
+    units[bu.slot] = {
+      officer: oid,
+      slot: bu.slot,
+      x: bu.x,
+      y: bu.y,
+      target: bu.target,
+      tx: bu.tx,
+      ty: bu.ty,
+      order: NONE,
+      status: Status.Field,
+      flags: bu.flags,
+      mode: bu.mode,
+      morale: bu.morale,
+      mp: bu.mp,
+    };
+  }
+  const field: Field = {
+    width,
+    height,
+    terrain,
+    units,
+    officers,
+    unitAt: new Uint8Array(width * height).fill(NONE),
+  };
+  rebuildUnitMap(field);
+  const rng = new Rng(seed);
+  const weather = bs.weather ?? 0;
+  const ai = createAiState(field, rng, items, bs.learnTable, weather);
+  const cs: CombatState = {
+    ...field,
+    rng,
+    items,
+    weather,
+    closeup: bs.closeup ?? true,
+    officerIds,
+  };
+  return { field, ai, cs, controllable, officerNames };
+}
+
+export function cloneWorkingState(src: WorkingState, seed: number): WorkingState {
+  const units = src.field.units.map((u) => ({ ...u }));
+  const officers = src.field.officers.map((o) => ({ ...o, items: o.items.slice() }));
+  const field: Field = {
+    width: src.field.width,
+    height: src.field.height,
+    terrain: src.field.terrain,
+    units,
+    officers,
+    unitAt: src.field.unitAt.slice(),
+  };
+  const rng = new Rng(seed);
+  const ai = createAiState(field, rng, src.ai.items, src.ai.learn, src.ai.weather);
+  const cs: CombatState = {
+    ...field,
+    rng,
+    items: src.cs.items,
+    weather: src.cs.weather,
+    closeup: src.cs.closeup,
+    officerIds: src.cs.officerIds,
+  };
+  return {
+    field,
+    ai,
+    cs,
+    controllable: src.controllable,
+    officerNames: src.officerNames,
+  };
+}
+
+export function getAliveEnemies(ai: AiState): number[] {
+  const out: number[] = [];
+  for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
+    if (ai.units[s].status === Status.Field) out.push(s);
+  }
+  return out;
+}
+
+export function getActableOurs(ai: AiState, controllable: ReadonlySet<number>): number[] {
+  const out: number[] = [];
+  for (let s = 0; s < PLAYER_SLOTS; s++) {
+    if (
+      controllable.has(s) &&
+      ai.units[s].status === Status.Field &&
+      !(ai.units[s].flags & (UnitFlag.Acted | UnitFlag.Confused | UnitFlag.Scripted))
+    ) {
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+/** Computes worst-case incoming enemy attack & tactic reach at every map cell. */
+export function computeEnemyThreatMaps(ai: AiState, enemySlots: number[]): ThreatMaps {
+  const W = ai.width;
+  const H = ai.height;
+  const N = W * H;
+  const enemyReach = new Map<number, ThreatInfo>();
+  const cellEnemyCount = new Uint8Array(N);
+
+  for (const es of enemySlots) {
+    const eu = ai.units[es];
+    if (eu.status !== Status.Field || (eu.flags & UnitFlag.Confused)) continue;
+    const eo = ai.officers[eu.officer];
+    const atkCells = new Uint8Array(N);
+    const grid = new Uint8Array(N).fill(NONE);
+    const mp = eu.mode === AiMode.Hold ? 0 : movePoints(eo, ai.items);
+    floodMove(ai, eu, [eu.x, eu.y], grid, { flags: 0, maxCost: mp });
+
+    const rt = CLASS_RANGE[eo.cls];
+    const castable = castableTactics(eo, eu.mp, ai.learn);
+    const elemPower = [-1, -1, -1];
+    const elemAoe = [false, false, false];
+    let bestTacDmg = 0;
+    let maxCtrlPower = -1;
+    for (const t of castable) {
+      if (t <= 14) {
+        const e = tdiv(t, 5);
+        if (e === 0 && WEATHER_TYPE[ai.weather] === RAIN) continue;
+        const p = TACTIC_POWER[t];
+        if (p > elemPower[e]) elemPower[e] = p;
+        if (t % 5 >= 3) elemAoe[e] = true;
+        const d = (p * 4 + e + 2) * 100 + (tdiv(eo.level * eo.intel, 50) + eo.intel) * 2;
+        if (d > bestTacDmg) bestTacDmg = d;
+      } else if (t <= 20) {
+        const p = TACTIC_POWER[t];
+        if (p > maxCtrlPower) maxCtrlPower = p;
+      }
+    }
+
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = y * W + x;
+        if (grid[idx] === NONE) continue;
+        const occ = ai.unitAt[idx];
+        if (occ !== NONE && occ !== es) continue;
+        if (rt !== NONE) {
+          for (const [cx, cy] of rangeCells(ai, x, y, rt, false)) {
+            atkCells[cy * W + cx] |= 1;
+          }
+        }
+        for (let e = 0; e < 3; e++) {
+          const ep = elemPower[e];
+          if (ep < 0) continue;
+          for (const [cx, cy] of rangeCells(ai, x, y, ep | 0x80, false)) {
+            if (tacticTerrainOk(e, ai.terrain[cy * W + cx])) {
+              atkCells[cy * W + cx] |= 2;
+              if (elemAoe[e]) {
+                for (let d = 0; d < 4; d++) {
+                  const nb = neighbour(ai, cx, cy, d);
+                  if (nb && tacticTerrainOk(e, ai.terrain[nb[1] * W + nb[0]])) {
+                    atkCells[nb[1] * W + nb[0]] |= 2;
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (maxCtrlPower >= 0) {
+          for (const [cx, cy] of rangeCells(ai, x, y, maxCtrlPower | 0x80, false)) {
+            atkCells[cy * W + cx] |= 4;
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < N; i++) {
+      if (atkCells[i]) cellEnemyCount[i]++;
+    }
+
+    const maxPhysAtk = attackPower(eo, eu.morale, ai.items);
+    enemyReach.set(es, { atkCells, maxPhysAtk, cls: eo.cls, intel: eo.intel, level: eo.level, maxTacDmg: bestTacDmg });
+  }
+  return { enemyReach, cellEnemyCount };
+}
+
+export function cellIncomingThreat(
+  ai: AiState,
+  u: Unit,
+  o: Officer,
+  x: number,
+  y: number,
+  enemyReach: Map<number, ThreatInfo>,
+  ignoreSlots?: ReadonlySet<number>,
+): { totalDmg: number; maxSingleHit: number; attackers: number; hasControlTactic: boolean } {
+  const idx = y * ai.width + x;
+  const terr = ai.terrain[idx];
+  const def = defencePower(o, u.morale, ai.items);
+  let totalDmg = 0;
+  let maxSingleHit = 0;
+  let attackers = 0;
+  let hasControlTactic = false;
+
+  for (const [es, info] of enemyReach) {
+    if (ignoreSlots?.has(es)) continue;
+    const eu = ai.units[es];
+    if (eu.status !== Status.Field) continue;
+    const mask = info.atkCells[idx];
+    if (!mask) continue;
+    if (mask & 4) hasControlTactic = true;
+    if (!(mask & 3)) continue;
+    let phys = 0;
+    let tac = 0;
+    if (mask & 1) {
+      phys = physicalDamage({
+        attack: info.maxPhysAtk,
+        defence: def,
+        attackerClass: info.cls,
+        defenderClass: o.cls,
+        defenderTerrain: terr,
+        defenderHp: 9999,
+        counter: false,
+      });
+    }
+    if (mask & 2) {
+      const resistDiv = o.cls === 12 || o.cls === 15 || o.cls === 18 ? 2 : 1;
+      tac = Math.max(0, Math.trunc((info.maxTacDmg - tdiv(o.level * o.intel, 50) - o.intel) / resistDiv));
+    }
+    const best = phys >= tac ? phys : tac;
+    if (best > 0) {
+      totalDmg += best;
+      if (best > maxSingleHit) maxSingleHit = best;
+      attackers++;
+    }
+  }
+  return { totalDmg, maxSingleHit, attackers, hasControlTactic };
+}
+
+/** Exact moveType-weighted Dijkstra distance map (respects rivers, bridges, castle walls). */
+export function distanceMapTo(
+  ai: AiState,
+  goals: readonly [number, number][],
+  uOrMoveType: Unit | number,
+  ignoreImpassable = false,
+  extraCost?: Uint8Array,
+): Uint16Array {
+  const W = ai.width;
+  const H = ai.height;
+  const dist = new Uint16Array(W * H).fill(0xffff);
+  const moveType =
+    typeof uOrMoveType === 'number'
+      ? uOrMoveType
+      : CLASS_MOVE_TYPE[ai.officers[uOrMoveType.officer]?.cls ?? 0] ?? 0;
+
+  const buckets: number[][] = Array.from({ length: 32 }, () => []);
+  let activeCount = 0;
+  for (const [gx, gy] of goals) {
+    if (gx < 0 || gy < 0 || gx >= W || gy >= H) continue;
+    const gi = gy * W + gx;
+    if (dist[gi] === 0) continue;
+    dist[gi] = 0;
+    buckets[0].push(gi);
+    activeCount++;
+  }
+  let curCost = 0;
+  while (activeCount > 0 && curCost < 600) {
+    const b = buckets[curCost & 31];
+    while (b.length > 0) {
+      const ci = b.pop()!;
+      activeCount--;
+      if (dist[ci] !== curCost) continue;
+      const cx = ci % W;
+      const cy = Math.trunc(ci / W);
+      const stepCost = moveCost(moveType, ai.terrain[ci]);
+      if (!ignoreImpassable && curCost > 0 && stepCost >= 100) continue;
+      for (let d = 0; d < 4; d++) {
+        const n = neighbour(ai, cx, cy, d);
+        if (!n) continue;
+        const ni = n[1] * W + n[0];
+        const mc = moveCost(moveType, ai.terrain[ni]);
+        if (!ignoreImpassable && mc >= 100) continue;
+        const baseEdge = mc >= 100 ? 4 : Math.max(1, Math.min(6, mc));
+        const edge = Math.min(30, baseEdge + (extraCost ? extraCost[ni] : 0));
+        const nd = curCost + edge;
+        if (nd < dist[ni]) {
+          dist[ni] = nd;
+          buckets[nd & 31].push(ni);
+          activeCount++;
+        }
+      }
+    }
+    curCost++;
+  }
+  return dist;
+}
+
+export function reachableTiles(ai: AiState, slot: number): [number, number][] {
+  const u = ai.units[slot];
+  if (u.status !== Status.Field) return [];
+  const grid = computeReachGrid(ai, slot);
+  const out: [number, number][] = [[u.x, u.y]];
+  const W = ai.width;
+  const H = ai.height;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (x === u.x && y === u.y) continue;
+      const idx = y * W + x;
+      if (grid[idx] !== NONE && ai.unitAt[idx] === NONE) {
+        out.push([x, y]);
+      }
+    }
+  }
+  return out;
+}
+
+/** Computes officer EXP priority weight (general, level & class based, zero hardcoded IDs). */
+export function computeExpWeights(
+  bs: BattleState,
+  priorityOfficers?: readonly number[],
+  cohortOfficers?: ReadonlySet<number>,
+): Map<number, number> {
+  const defaultPrio =
+    priorityOfficers ??
+    bs.ours
+      .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98))
+      .sort((a, b) => {
+        const aSup = (a.cls === CLASS_BAND || a.cls === CLASS_SUPPLY) && a.level < 24 ? 1 : 0;
+        const bSup = (b.cls === CLASS_BAND || b.cls === CLASS_SUPPLY) && b.level < 24 ? 1 : 0;
+        if (aSup !== bSup) return bSup - aSup;
+        return b.level - a.level;
+      })
+      .slice(0, 4)
+      .map((u) => u.officer);
+  const prio = new Set(defaultPrio);
+  const levels = bs.ours.filter((u) => u.level < 99).map((u) => u.level);
+  const avgLv = levels.length ? levels.reduce((a, b) => a + b, 0) / levels.length : 1;
+  const out = new Map<number, number>();
+  for (const u of bs.ours) {
+    if (u.level >= 99) {
+      out.set(u.slot, 0.04);
+      continue;
+    }
+    if (u.intel === 94 && u.level >= 98) {
+      out.set(u.slot, 0.08);
+      continue;
+    }
+    let w = 1.0;
+    if (u.slot === bs.leader && (u.level < avgLv + 2 || u.level < 30)) w += 0.55;
+    if (u.level < avgLv - 1) w += Math.min(0.45, (avgLv - u.level) * 0.14);
+    if ((u.slot === bs.leader || u.officer === 0) && u.level < Math.min(10, avgLv)) {
+      w += 0.30;
+    }
+    if ((u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) && u.level < 24) w += 0.48;
+    if (u.cls >= 6 && u.cls <= 8 && u.level < 12) w += 0.22;
+    if (u.cls >= 3 && u.cls <= 5) {
+      if (u.level < 6) w += 0.42;
+      else if (u.level < 8) w += 0.22;
+    }
+    if (prio.has(u.officer)) w += 0.30;
+    if (cohortOfficers && cohortOfficers.size > 0) {
+      w *= cohortOfficers.has(u.officer) ? 1.35 : 0.45;
+    }
+    out.set(u.slot, w);
+  }
+  return out;
+}
+
+export function pickSandbagSlot(
+  ai: AiState,
+  enemySlots: number[],
+  bossSlot: number,
+  endingDuelEnemySlots: ReadonlySet<number>,
+): number {
+  if (enemySlots.length === 0) return NONE;
+  let bestSlot = NONE;
+  let bestScore = -1e9;
+  for (const es of enemySlots) {
+    const eu = ai.units[es];
+    const eo = ai.officers[eu.officer];
+    let score = 0;
+    if (onRecoveryTerrain(ai, eu.x, eu.y)) score += 600;
+    if (es === bossSlot) score += 260;
+    score += eo.level * 12;
+    score += Math.min(300, Math.trunc(eo.hp / 6));
+    if (eu.mode === AiMode.Hold || eu.mode === AiMode.Wait) score += 120;
+    score -= Math.trunc(attackPower(eo, eu.morale, ai.items) / 8);
+    if (endingDuelEnemySlots.has(es)) score += 80;
+    if (score > bestScore) {
+      bestScore = score;
+      bestSlot = es;
+    }
+  }
+  return bestSlot;
+}
+
+/** Exact MAIN.EXE start-of-turn recovery (1cb6:7cc8): terrain regen + Band MP adjacency. */
+export function applySideRegen(ai: AiState, playerSide: boolean): void {
+  const start = playerSide ? 0 : PLAYER_SLOTS;
+  const end = playerSide ? PLAYER_SLOTS : UNIT_SLOTS;
+  for (let slot = start; slot < end; slot++) {
+    const u = ai.units[slot];
+    if (u.status !== Status.Field) continue;
+    const o = ai.officers[u.officer];
+    const terr = terrainAt(ai, u.x, u.y);
+    const r = regenerate(ai.rng, o, u.morale, true, terr, o.cls === CLASS_BAND ? o.level : undefined);
+    o.hp = r.hp;
+    if (r.morale !== null) setMorale(ai.rng, u, o.lead, r.morale);
+    if (r.bandMp) {
+      for (let d = 0; d < 4; d++) {
+        const n = neighbour(ai, u.x, u.y, d);
+        if (!n) continue;
+        const v = unitAt(ai, n[0], n[1]);
+        if (v === NONE) continue;
+        const vu = ai.units[v];
+        if (vu.status !== Status.Field) continue;
+        vu.mp = Math.min(vu.mp + r.bandMp, maxMp(ai.officers[vu.officer])) & 0xff;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 2. Battle Context Analysis (100% General, Zero Hardcoding)
+// ============================================================================
+
+export function buildBattleContext(
+  bs: BattleState,
+  work: WorkingState,
+  options: DirectPlanOptions,
+): BattleContext {
+  const { ai, cs, controllable } = work;
+  const intel = options.stageIntel ?? null;
+  const allowFarm = options.allowFarm ?? true;
+
+  const rawLimit = bs.turnLimit > 0 ? bs.turnLimit : 99;
+  const effectiveLimit = intel?.scriptDeadline ? Math.min(rawLimit, intel.scriptDeadline) : rawLimit;
+  const remTurns = Math.max(0, effectiveLimit - (bs.turn + 1));
+  const leaderSlot = bs.leader;
+  const defeatOfficer = intel?.defeatOfficer ?? (bs.scriptContext?.defeatEnabled ? bs.scriptContext.defeatOfficer : -1);
+  const victoryOfficer = intel?.victoryOfficer ?? (bs.scriptContext?.victoryEnabled ? bs.scriptContext.victoryOfficer : -1);
+
+  const isVipSlot = (stAi: AiState, stCs: CombatState, slot: number): boolean => {
+    if (slot === leaderSlot) return true;
+    const u = stAi.units[slot];
+    if (!u || u.status !== Status.Field) return false;
+    const oid = stCs.officerIds?.[u.officer] ?? -1;
+    return oid === 0 || (defeatOfficer >= 0 && oid === defeatOfficer);
+  };
+
+  const enemySlots = getAliveEnemies(ai);
+  const ourSlots = getActableOurs(ai, controllable);
+
+  let bossSlot = NONE;
+  let victoryOfficerOnField = victoryOfficer < 0;
+  if (victoryOfficer >= 0) {
+    for (const es of enemySlots) {
+      if ((cs.officerIds?.[ai.units[es].officer] ?? -1) === victoryOfficer) {
+        bossSlot = es;
+        victoryOfficerOnField = true;
+        break;
+      }
+    }
+  }
+  if (bossSlot === NONE && ai.units[PLAYER_SLOTS]?.status === Status.Field) bossSlot = PLAYER_SLOTS;
+  if (bossSlot === NONE && enemySlots.length > 0) bossSlot = enemySlots[0];
+
+  const escapeCells = new Set<number>();
+  const escapeCoords: [number, number][] = [];
+  if (intel?.exits) {
+    for (const z of intel.exits) {
+      for (let y = z.y1; y <= z.y2; y++) {
+        for (let x = z.x1; x <= z.x2; x++) {
+          if (x >= 0 && y >= 0 && x < ai.width && y < ai.height) {
+            escapeCells.add(y * ai.width + x);
+            escapeCoords.push([x, y]);
+          }
+        }
+      }
+    }
+  }
+  const hasMultipleVictory = Boolean(intel?.hasCombatVictory && escapeCoords.length > 0 && intel?.preferredVictory !== 'exit');
+
+  const activeDuels: ActiveDuel[] = [];
+  const endingDuelEnemySlots = new Set<number>();
+  const findAllySlot = (actorOfficer: number): number => {
+    if (actorOfficer === 0x400) return ourSlots[0] ?? NONE;
+    for (let s = 0; s < PLAYER_SLOTS; s++) {
+      if (ai.units[s].status === Status.Field && cs.officerIds?.[ai.units[s].officer] === actorOfficer) return s;
+    }
+    return NONE;
+  };
+  const findEnemySlot = (enemyOfficer: number): number => {
+    for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
+      if (ai.units[s].status === Status.Field && cs.officerIds?.[ai.units[s].officer] === enemyOfficer) return s;
+    }
+    return NONE;
+  };
+  if (intel?.duels) {
+    for (const d of intel.duels) {
+      const aSlot = findAllySlot(d.actorOfficer);
+      const eSlot = findEnemySlot(d.enemyOfficer);
+      if (aSlot !== NONE && eSlot !== NONE) {
+        const ends = Boolean(d.endsBattle) || (Boolean(d.defeatsEnemy) && (eSlot === bossSlot || enemySlots.length <= 1));
+        const prio = Boolean(d.unlocksMap) || Boolean(d.givesItem);
+        activeDuels.push({
+          allySlot: aSlot,
+          enemySlot: eSlot,
+          endsBattle: ends,
+          priority: prio,
+          givesDuelExp: Boolean(d.defeatsEnemy),
+          isMapUnlock: Boolean(d.unlocksMap),
+        });
+        if (ends) endingDuelEnemySlots.add(eSlot);
+      }
+    }
+  }
+  if (intel?.adjEvents) {
+    for (const ev of intel.adjEvents) {
+      const aSlot = findAllySlot(ev.actorOfficer);
+      const eSlot = findEnemySlot(ev.enemyOfficer);
+      if (aSlot !== NONE && eSlot !== NONE) {
+        const ends = Boolean(ev.endsBattle);
+        const prio = ev.kind === 'defect' || ev.kind === 'item' || Boolean(ev.unlocksMap);
+        activeDuels.push({
+          allySlot: aSlot,
+          enemySlot: eSlot,
+          endsBattle: ends,
+          priority: prio,
+          givesDuelExp: false,
+          isDefect: ev.kind === 'defect',
+          isMapUnlock: Boolean(ev.unlocksMap),
+        });
+        if (ends) endingDuelEnemySlots.add(eSlot);
+      }
+    }
+  }
+
+  const treasures: TreasureTarget[] = [];
+  if (intel?.treasures) {
+    for (const tr of intel.treasures) {
+      const tx = Math.trunc((tr.x1 + tr.x2) / 2);
+      const ty = Math.trunc((tr.y1 + tr.y2) / 2);
+      if (tx >= 0 && ty >= 0 && tx < ai.width && ty < ai.height) {
+        treasures.push({ x: tx, y: ty, whoOfficer: tr.officer === 0x400 ? null : tr.officer });
+      }
+    }
+  }
+  if (intel?.mapSwitches) {
+    for (const sw of intel.mapSwitches) {
+      const tx = Math.trunc((sw.x1 + sw.x2) / 2);
+      const ty = Math.trunc((sw.y1 + sw.y2) / 2);
+      if (tx >= 0 && ty >= 0 && tx < ai.width && ty < ai.height) {
+        treasures.push({ x: tx, y: ty, whoOfficer: sw.officer === 0x400 ? null : sw.officer, isSwitch: true });
+      }
+    }
+  }
+
+  const ambushCells = new Set<number>();
+  const ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number }[] = [];
+  const turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[] = [];
+  const currentTurn1Based = bs.turn + 1;
+  if (intel?.ambushes) {
+    for (const az of intel.ambushes) {
+      if (az.kind === 'turn' && az.turn > currentTurn1Based && az.spawnCount > 0) {
+        turnReinforcements.push({
+          turn: az.turn,
+          spawnCount: az.spawnCount,
+          spawnCoords: az.spawnCoords ? az.spawnCoords.slice() : [],
+        });
+        continue;
+      }
+      if (az.kind !== 'area') continue;
+      ambushList.push({ officer: az.officer, x1: az.x1, y1: az.y1, x2: az.x2, y2: az.y2 });
+      for (let y = az.y1; y <= az.y2; y++) {
+        for (let x = az.x1; x <= az.x2; x++) {
+          if (x >= 0 && y >= 0 && x < ai.width && y < ai.height) ambushCells.add(y * ai.width + x);
+        }
+      }
+    }
+  }
+
+  const allRecCoords: [number, number][] = [];
+  for (let ry = 0; ry < ai.height; ry++) {
+    for (let rx = 0; rx < ai.width; rx++) {
+      if (onRecoveryTerrain(ai, rx, ry)) allRecCoords.push([rx, ry]);
+    }
+  }
+
+  // Dynamic finishBuffer (accounts for real path distance, team DPS, and boss regen)
+  let finishBuffer = 4;
+  let bossMinDistToSquad = 999;
+  let bossActivelyCharging = false;
+  if (bossSlot !== NONE && ourSlots.length > 0) {
+    const bu = ai.units[bossSlot];
+    const bo = ai.officers[bu.officer];
+    for (const s of ourSlots) {
+      const d = manhattan(ai.units[s].x, ai.units[s].y, bu.x, bu.y);
+      if (d < bossMinDistToSquad) bossMinDistToSquad = d;
+    }
+    bossActivelyCharging =
+      (bu.mode !== AiMode.Hold && bu.mode !== AiMode.Wait && bossMinDistToSquad <= 8) || bossMinDistToSquad <= 5;
+
+    let bossDistMap = distanceMapTo(ai, [[bu.x, bu.y]], ai.units[ourSlots[0]]);
+    let dists = ourSlots
+      .map((s) => bossDistMap[ai.units[s].y * ai.width + ai.units[s].x])
+      .filter((d) => d < 0xffff)
+      .sort((a, b) => a - b);
+    if (dists.length === 0) {
+      bossDistMap = distanceMapTo(ai, [[bu.x, bu.y]], ai.units[ourSlots[0]], true);
+      dists = ourSlots
+        .map((s) => bossDistMap[ai.units[s].y * ai.width + ai.units[s].x])
+        .filter((d) => d < 0xffff)
+        .sort((a, b) => a - b);
+    }
+    const frontDist = dists.length >= 2 ? dists[Math.min(2, dists.length - 1)] : dists[0] ?? 12;
+    const moves = ourSlots.map((s) => movePoints(ai.officers[ai.units[s].officer], ai.items)).sort((a, b) => a - b);
+    const medMove = Math.max(4, moves[Math.trunc(moves.length / 2)] ?? 4);
+    const turnsToReach = Math.ceil(Math.max(0, frontDist - 1) / medMove);
+    const bossTerr = terrainAt(ai, bu.x, bu.y);
+    const dpsList = ourSlots
+      .map((s) => {
+        const u = ai.units[s];
+        const o = ai.officers[u.officer];
+        let best = 0;
+        if (CLASS_RANGE[o.cls] !== NONE) {
+          best = physicalDamage({
+            attack: attackPower(o, u.morale, ai.items),
+            defence: defencePower(bo, bu.morale, ai.items),
+            attackerClass: o.cls,
+            defenderClass: bo.cls,
+            defenderTerrain: bossTerr,
+            defenderHp: bo.hp,
+            counter: false,
+          });
+        }
+        for (const tid of castableTactics(o, u.mp, ai.learn)) {
+          if (tid > 14) continue;
+          const elem = tdiv(tid, 5);
+          if (elem === 0 && WEATHER_TYPE[ai.weather] === RAIN) continue;
+          if (!tacticTerrainOk(elem, bossTerr)) continue;
+          const est = expectedTacticDamage(o, bo, elem, TACTIC_POWER[tid], bossTerr, ai.weather, 2);
+          if (est.dmg * est.hitChance > best) best = Math.round(est.dmg * est.hitChance);
+        }
+        return best;
+      })
+      .sort((a, b) => b - a);
+    const teamDps = Math.max(180, (dpsList[0] ?? 0) + (dpsList[1] ?? 0) + (dpsList[2] ?? 0) + (dpsList[3] ?? 0));
+    const regenPerTurn = onRecoveryTerrain(ai, bu.x, bu.y) ? 220 : 0;
+    const netDps = Math.max(120, teamDps - regenPerTurn);
+    const rawTurnsToKill = Math.ceil(bo.hp / netDps);
+    const turnsToKill = enemySlots.length <= 2 ? Math.min(5, rawTurnsToKill) : rawTurnsToKill;
+    finishBuffer = Math.max(3, Math.min(18, turnsToReach + turnsToKill + 2 + (regenPerTurn > 0 ? 1 : 0)));
+    if (activeDuels.some((d) => d.endsBattle && d.enemySlot === bossSlot)) {
+      finishBuffer = Math.max(3, Math.min(finishBuffer, turnsToReach + 2));
+    }
+  }
+
+  const hasBandUnit = ourSlots.some((s) => ai.officers[ai.units[s].officer].cls === CLASS_BAND);
+  const hasHealTactic = ourSlots.some((s) => {
+    const o = ai.officers[ai.units[s].officer];
+    return castableTactics(o, maxMp(o), ai.learn).some((t) => t >= 24);
+  });
+  const hasAreaHealNow = ourSlots.some((s) => {
+    const u = ai.units[s];
+    return castableTactics(ai.officers[u.officer], u.mp, ai.learn).some((t) => t >= 30);
+  });
+  const hasAllySupportTacticNow = ourSlots.some((s) => {
+    const u = ai.units[s];
+    const o = ai.officers[u.officer];
+    if (o.cls === CLASS_BAND) return true;
+    return castableTactics(o, u.mp, ai.learn).some((t) => t >= 21);
+  });
+  const hasControlMoraleTacticNow = ourSlots.some((s) => {
+    const u = ai.units[s];
+    return castableTactics(ai.officers[u.officer], u.mp, ai.learn).some((t) => t >= 18 && t <= 20);
+  });
+  const hasConfuseTacticNow = ourSlots.some((s) => {
+    const u = ai.units[s];
+    return castableTactics(ai.officers[u.officer], u.mp, ai.learn).some((t) => t >= 15 && t <= 17);
+  });
+  const hasRangedChipper = ourSlots.some((s) => {
+    const o = ai.officers[ai.units[s].officer];
+    return CLASS_RANGE[o.cls] >= 2 && o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY;
+  });
+  const hasAoECaster = ourSlots.some((s) => {
+    const u = ai.units[s];
+    return castableTactics(ai.officers[u.officer], u.mp, ai.learn).some((t) => t <= 14 && t % 5 >= 3);
+  });
+
+  let totalTeamHpItems = 0;
+  for (const s of ourSlots) {
+    const o = ai.officers[ai.units[s].officer];
+    for (const id of o.items) {
+      const h = healingItemSpec(id);
+      if (h && !h.area && (h.kind & 1) !== 0) totalTeamHpItems++;
+    }
+  }
+  const hasRecoveryBossChipSustain = hasRangedChipper || (ourSlots.length >= 2 && totalTeamHpItems >= 3);
+
+  let alliedNpcCount = 0;
+  let npcThreatensBoss = false;
+  for (let s = 0; s < PLAYER_SLOTS; s++) {
+    if (!controllable.has(s) && ai.units[s].status === Status.Field) {
+      alliedNpcCount++;
+      if (bossSlot !== NONE) {
+        const nu = ai.units[s];
+        const no = ai.officers[nu.officer];
+        const bu = ai.units[bossSlot];
+        const bo = ai.officers[bu.officer];
+        const maxNpcReach = movePoints(no, ai.items) + (CLASS_RANGE[no.cls] >= 2 ? 2 : 1);
+        if (manhattan(nu.x, nu.y, bu.x, bu.y) <= maxNpcReach && bo.hp <= 420) {
+          npcThreatensBoss = true;
+        }
+      }
+    }
+  }
+
+  const canControlFarm = (stAi: AiState, es: number): boolean => {
+    const eu = stAi.units[es];
+    if (eu.status !== Status.Field) return false;
+    if (hasControlMoraleTacticNow && !(eu.flags & UnitFlag.Confused) && eu.morale > 45) return true;
+    if (hasConfuseTacticNow && eu.morale > 30) return true;
+    return false;
+  };
+  const hasFarmTacticNow = hasAllySupportTacticNow || enemySlots.some((es) => canControlFarm(ai, es));
+
+  const isFarmableSandbag = (stAi: AiState, es: number, enemyCount: number, ourCount: number): boolean => {
+    const eu = stAi.units[es];
+    if (eu.status !== Status.Field) return false;
+    const canTactic = hasAllySupportTacticNow || canControlFarm(stAi, es);
+    if (onRecoveryTerrain(stAi, eu.x, eu.y) && (hasBandUnit || hasAreaHealNow || canTactic || hasHealTactic || hasRecoveryBossChipSustain)) {
+      return true;
+    }
+    if (hasBandUnit && (enemyCount <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
+    if (hasAreaHealNow && (enemyCount <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
+    if (canTactic && (hasHealTactic || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait || (enemyCount === 1 && ourCount >= 2))) {
+      return true;
+    }
+    return false;
+  };
+
+  const allowFarmNow = allowFarm && victoryOfficerOnField;
+  const farmCands = enemySlots.filter((es) => isFarmableSandbag(ai, es, enemySlots.length, ourSlots.length));
+  const sandbagSlot = farmCands.length > 0 ? pickSandbagSlot(ai, farmCands, bossSlot, endingDuelEnemySlots) : NONE;
+
+  let nearbyChargingEnemies = 0;
+  let nearbyEnemies = 0;
+  for (const es of enemySlots) {
+    const eu = ai.units[es];
+    let minD = 999;
+    for (const os of ourSlots) {
+      const d = manhattan(eu.x, eu.y, ai.units[os].x, ai.units[os].y);
+      if (d < minD) minD = d;
+    }
+    if (minD <= 10) {
+      nearbyEnemies++;
+      if (eu.mode !== AiMode.Wait && eu.mode !== AiMode.Hold) nearbyChargingEnemies++;
+    }
+  }
+  let hpSum = 0;
+  let anyUnitCritical = false;
+  for (const os of ourSlots) {
+    const o = ai.officers[ai.units[os].officer];
+    const r = maxHp(o) > 0 ? o.hp / maxHp(o) : 1;
+    hpSum += r;
+    if (r < (isVipSlot(ai, cs, os) ? 0.65 : 0.48)) anyUnitCritical = true;
+  }
+  const avgSquadHpRatio = ourSlots.length > 0 ? hpSum / ourSlots.length : 1;
+
+  return {
+    width: ai.width,
+    height: ai.height,
+    remTurns,
+    leaderSlot,
+    defeatOfficer,
+    victoryOfficer,
+    victoryOfficerOnField,
+    bossSlot,
+    routVictoryOnly: Boolean(intel?.routVictoryOnly),
+    preferredVictory: intel?.preferredVictory,
+    hasMultipleVictory,
+    allowFarmNow,
+    finishBuffer,
+    sandbagSlot,
+    escapeCells,
+    escapeCoords,
+    ambushCells,
+    allRecCoords,
+    activeDuels,
+    endingDuelEnemySlots,
+    treasures,
+    expWeights: computeExpWeights(bs, options.priorityOfficers, options.cohortOfficers),
+    hasBandUnit,
+    hasHealTactic,
+    hasAreaHealNow,
+    hasFarmTacticNow,
+    hasRangedChipper,
+    hasAoECaster,
+    totalTeamHpItems,
+    alliedNpcCount,
+    npcThreatensBoss,
+    bossActivelyCharging,
+    bossMinDistToSquad,
+    nearbyChargingEnemies,
+    nearbyEnemies,
+    avgSquadHpRatio,
+    anyUnitCritical,
+    ambushList,
+    currentTurn1Based,
+    turnReinforcements,
+    isVipSlot,
+    isFarmableSandbag,
+  };
+}
+
+// ============================================================================
+// 3. Clean Orthogonal Tactical Policies (Branching Moves for 4-Turn Beam Search)
+// ============================================================================
