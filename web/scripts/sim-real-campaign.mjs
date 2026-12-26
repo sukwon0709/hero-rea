@@ -301,27 +301,27 @@ try {
       }
       return false;
     };
-    // 2) Convert up to 4 군악대 using owned 고취구 (0x02) — powers multi-cross infinite MP factory (+12 EXP/turn)!
-    while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 4) {
+    // 2) Convert up to 5 군악대 using legally owned 고취구 (0x02) — prefer highest-level <90 non-titan so #30..#32 unlock immediately!
+    while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 5) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 82 && o.dyn.level < 90)
-        .sort((a, b) => a.strength - b.strength)[0];
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
+        .sort((a, b) => b.dyn.level - a.dyn.level || a.strength - b.strength)[0];
       if (!candidate || !consumeOwnedItem(0x02)) break;
       candidate.dyn.cls = m.CLASS_BAND;
     }
-    // 2b) Convert up to 3 수송대 using owned 청랑서 (0x01) (+12 EXP/turn heal factory & #33@24)!
-    while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < 3) {
+    // 2b) Convert up to 4 수송대 using legally owned 청랑서 (0x01) (+12 EXP/turn & #33@24)!
+    while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < 4) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 82 && o.dyn.level < 90)
-        .sort((a, b) => a.strength - b.strength)[0];
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
+        .sort((a, b) => b.dyn.level - a.dyn.level || a.strength - b.strength)[0];
       if (!candidate || !consumeOwnedItem(0x01)) break;
       candidate.dyn.cls = m.CLASS_SUPPLY;
     }
-    // 2c) Convert high-intel non-caster into 요술사 (cls 15) using owned 둔갑천서 (0x00) for AoE & #30@18/#33@20!
-    while (roster.filter((o) => o.dyn.cls === 15).length < 4) {
+    // 2c) Convert high-level/high-intel non-caster into 요술사 (cls 15) using legally owned 둔갑천서 (0x00) for AoE & #30@18/#33@20!
+    while (roster.filter((o) => o.dyn.cls === 15).length < 5) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intel >= 72 && o.dyn.level < 90)
-        .sort((a, b) => b.intel - a.intel)[0];
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intel >= 65 && o.strength < 90 && o.dyn.level < 90)
+        .sort((a, b) => b.dyn.level - a.dyn.level || b.intel - a.intel)[0];
       if (!candidate || !consumeOwnedItem(0x00)) break;
       candidate.dyn.cls = 15;
     }
@@ -412,31 +412,22 @@ try {
     }
   }
 
-  /** Dynamic 16-officer Lv.99 cohort selector: pushes highest <Lv.99 officers over the finish line and rotates Lv.99 out! */
+  /** Dynamic Lv.99 cohort selector: concentrates EXP on the closest <Lv.99 officers to push them over Lv.99 and rotate out! */
   function selectLv99Cohort(state) {
     const roster = m.rosterOfficers(state);
     const eligible = roster
       .filter((o) => o.dyn.level < 99 && !(o.intel === 94 && o.dyn.level >= 98))
       .sort((a, b) => {
-        const aSup = a.dyn.cls === m.CLASS_BAND || a.dyn.cls === m.CLASS_SUPPLY ? 28 : 0;
-        const bSup = b.dyn.cls === m.CLASS_BAND || b.dyn.cls === m.CLASS_SUPPLY ? 28 : 0;
-        const aSorc = a.dyn.cls === 15 ? 16 : 0;
-        const bSorc = b.dyn.cls === 15 ? 16 : 0;
-        const sa =
-          a.dyn.level * 2.0 +
-          aSup +
-          aSorc +
-          (a.dyn.level >= 35 ? (a.dyn.level - 34) * 1.8 : 0) +
-          (a.dyn.level >= 55 ? (a.dyn.level - 54) * 3.0 : 0);
-        const sb =
-          b.dyn.level * 2.0 +
-          bSup +
-          bSorc +
-          (b.dyn.level >= 35 ? (b.dyn.level - 34) * 1.8 : 0) +
-          (b.dyn.level >= 55 ? (b.dyn.level - 54) * 3.0 : 0);
-        return sb - sa || b.strength + b.intel - (a.strength + a.intel) || a.index - b.index;
+        const score = (o) =>
+          o.dyn.level * 2.5 +
+          (o.dyn.cls === m.CLASS_BAND || o.dyn.cls === m.CLASS_SUPPLY ? 34 : 0) +
+          (o.dyn.cls === 15 ? 22 : 0) +
+          (o.dyn.level >= 35 ? (o.dyn.level - 34) * 2.5 : 0) +
+          (o.dyn.level >= 55 ? (o.dyn.level - 54) * 5.0 : 0) +
+          (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
+        return score(b) - score(a) || b.strength + b.intel - (a.strength + a.intel) || a.index - b.index;
       });
-    return new Set(eligible.slice(0, 16).map((o) => o.index));
+    return new Set(eligible.slice(0, 12).map((o) => o.index));
   }
 
   // Optional smart Lv.99 pre-battle formation & promotion/bean prep
@@ -446,8 +437,8 @@ try {
     const origFormation = host.formation.bind(host);
     host.formation = async () => {
       runSmartPrep(g.state);
-      // Concentrated 18-20 Lv.99 deployment: up to 3 군악대 on large stages (multi-cross infinite MP factory!)
-      // + 1-2 수송대 + highest-level <Lv.99 cohort officers, immediately rotating Lv.99 officers out!
+      // Concentrated 15-20+ Lv.99 deployment: 2 군악대 + 1-2 수송대 + closest-to-Lv.99 cohort officers,
+      // immediately rotating Lv.99 officers out!
       const units = g.script.units;
       const fixedOfficers = [];
       let totalSlots = 0;
@@ -464,17 +455,18 @@ try {
         const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_BAND).length;
         const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_SUPPLY).length;
         const maxBands = totalSlots >= 8 ? 2 : 1;
-        const maxSupplies = 1;
+        const maxSupplies = totalSlots >= 10 ? 2 : 1;
         const pool = allRoster.filter((o) => !fixedSet.has(o.index));
         const byLv99 = (a, b) => {
           const aCap = a.dyn.level >= 99 || (a.intel === 94 && a.dyn.level >= 98) ? 1 : 0;
           const bCap = b.dyn.level >= 99 || (b.intel === 94 && b.dyn.level >= 98) ? 1 : 0;
           if (aCap !== bCap) return aCap - bCap;
           const scoreOf = (o) =>
-            o.dyn.level * 2.0 +
-            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 18 : 0) +
-            (o.dyn.level >= 35 ? (o.dyn.level - 34) * 1.8 : 0) +
-            (o.dyn.level >= 55 ? (o.dyn.level - 54) * 3.0 : 0);
+            o.dyn.level * 2.5 +
+            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 26 : 0) +
+            (o.dyn.level >= 35 ? (o.dyn.level - 34) * 2.5 : 0) +
+            (o.dyn.level >= 55 ? (o.dyn.level - 54) * 5.0 : 0) +
+            (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
           const diff = scoreOf(b) - scoreOf(a);
           if (diff !== 0) return diff;
           return (b.strength + b.intel) - (a.strength + a.intel) || a.index - b.index;

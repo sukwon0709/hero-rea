@@ -256,6 +256,7 @@ function cloneWorkingState(src: { field: Field; ai: AiState; cs: CombatState }, 
 function computeEnemyThreatMaps(
   ai: AiState,
   enemySlots: number[],
+  actedSlots?: ReadonlySet<number>,
 ): {
   /** Per enemy: Set of cells it can physically attack or cast an offensive tactic onto. */
   enemyReach: Map<number, { atkCells: Uint8Array; maxPhysAtk: number; cls: number; intel: number; level: number; maxTacDmg: number }>;
@@ -282,20 +283,20 @@ function computeEnemyThreatMaps(
 
     const rt = CLASS_RANGE[eo.cls];
     const castable = castableTactics(eo, eu.mp, ai.learn);
-    let maxTacPower = -1;
-    let maxTacElem = 0;
-    let hasAoeTac = false;
+    // Track ALL THREE offensive tactic elements (0=Fire, 1=Water, 2=Earth) so sorcerers on castles/rivers/mountains are never blind!
+    const elemPower = [-1, -1, -1];
+    const elemAoe = [false, false, false];
+    let bestTacDmg = 0;
     let maxCtrlPower = -1;
     for (const t of castable) {
       if (t <= 14) {
         const e = tdiv(t, 5);
         if (e === 0 && WEATHER_TYPE[ai.weather] === RAIN) continue;
         const p = TACTIC_POWER[t];
-        if (t % 5 >= 3) hasAoeTac = true;
-        if (p > maxTacPower) {
-          maxTacPower = p;
-          maxTacElem = e;
-        }
+        if (p > elemPower[e]) elemPower[e] = p;
+        if (t % 5 >= 3) elemAoe[e] = true;
+        const d = (p * 4 + e + 2) * 100 + (tdiv(eo.level * eo.intel, 50) + eo.intel) * 2;
+        if (d > bestTacDmg) bestTacDmg = d;
       } else if (t <= 20) {
         const p = TACTIC_POWER[t];
         if (p > maxCtrlPower) maxCtrlPower = p;
@@ -314,14 +315,16 @@ function computeEnemyThreatMaps(
             atkCells[cy * W + cx] |= 1;
           }
         }
-        if (maxTacPower >= 0) {
-          for (const [cx, cy] of rangeCells(ai, x, y, maxTacPower | 0x80, false)) {
-            if (tacticTerrainOk(maxTacElem, ai.terrain[cy * W + cx])) {
+        for (let e = 0; e < 3; e++) {
+          const ep = elemPower[e];
+          if (ep < 0) continue;
+          for (const [cx, cy] of rangeCells(ai, x, y, ep | 0x80, false)) {
+            if (tacticTerrainOk(e, ai.terrain[cy * W + cx])) {
               atkCells[cy * W + cx] |= 2;
-              if (hasAoeTac) {
+              if (elemAoe[e]) {
                 for (let d = 0; d < 4; d++) {
                   const nb = neighbour(ai, cx, cy, d);
-                  if (nb && tacticTerrainOk(maxTacElem, ai.terrain[nb[1] * W + nb[0]])) {
+                  if (nb && tacticTerrainOk(e, ai.terrain[nb[1] * W + nb[0]])) {
                     atkCells[nb[1] * W + nb[0]] |= 2;
                   }
                 }
@@ -342,16 +345,12 @@ function computeEnemyThreatMaps(
     }
 
     const maxPhysAtk = attackPower(eo, eu.morale, ai.items);
-    const maxTacDmg =
-      maxTacPower >= 0
-        ? (maxTacPower * 4 + maxTacElem + 2) * 100 + (tdiv(eo.level * eo.intel, 50) + eo.intel) * 2
-        : 0;
-    enemyReach.set(es, { atkCells, maxPhysAtk, cls: eo.cls, intel: eo.intel, level: eo.level, maxTacDmg });
+    enemyReach.set(es, { atkCells, maxPhysAtk, cls: eo.cls, intel: eo.intel, level: eo.level, maxTacDmg: bestTacDmg });
   }
   return { enemyReach, cellEnemyCount };
 }
 
-/** Worst-case single-turn damage an ally `u` could take standing at `(x, y)`. */
+/** Worst-case single-turn incoming damage for ally `u` at `(x, y)` from all threatening enemies. */
 function cellIncomingThreat(
   ai: AiState,
   u: Unit,
@@ -360,6 +359,8 @@ function cellIncomingThreat(
   y: number,
   enemyReach: Map<number, { atkCells: Uint8Array; maxPhysAtk: number; cls: number; intel: number; level: number; maxTacDmg: number }>,
   ignoreSlots?: ReadonlySet<number>,
+  _actedSlots?: ReadonlySet<number>,
+  _conservative = true,
 ): { totalDmg: number; maxSingleHit: number; attackers: number; hasControlTactic: boolean } {
   const idx = y * ai.width + x;
   const terr = ai.terrain[idx];
@@ -377,10 +378,10 @@ function cellIncomingThreat(
     if (!mask) continue;
     if (mask & 4) hasControlTactic = true;
     if (!(mask & 3)) continue;
-    attackers++;
-    let best = 0;
+    let phys = 0;
+    let tac = 0;
     if (mask & 1) {
-      best = physicalDamage({
+      phys = physicalDamage({
         attack: info.maxPhysAtk,
         defence: def,
         attackerClass: info.cls,
@@ -392,14 +393,17 @@ function cellIncomingThreat(
     }
     if (mask & 2) {
       const resistDiv = o.cls === 12 || o.cls === 15 || o.cls === 18 ? 2 : 1;
-      const td = Math.max(
+      tac = Math.max(
         0,
         Math.trunc((info.maxTacDmg - tdiv(o.level * o.intel, 50) - o.intel) / resistDiv),
       );
-      if (td > best) best = td;
     }
-    if (best > maxSingleHit) maxSingleHit = best;
-    totalDmg += best;
+    const best = phys >= tac ? phys : tac;
+    if (best > 0) {
+      totalDmg += best;
+      if (best > maxSingleHit) maxSingleHit = best;
+      attackers++;
+    }
   }
   return { totalDmg, maxSingleHit, attackers, hasControlTactic };
 }
@@ -625,11 +629,13 @@ export function planDirectTurn(
 
   // Identify victory target / enemy commander slot
   let bossSlot = NONE;
+  let victoryOfficerOnField = victoryOfficer < 0;
   if (victoryOfficer >= 0) {
     for (const es of enemySlots) {
       const oid = cs.officerIds?.[ai.units[es].officer] ?? -1;
       if (oid === victoryOfficer) {
         bossSlot = es;
+        victoryOfficerOnField = true;
         break;
       }
     }
@@ -685,7 +691,9 @@ export function planDirectTurn(
       const aSlot = findAllySlot(d.actorOfficer);
       const eSlot = findEnemySlot(d.enemyOfficer);
       if (aSlot !== NONE && eSlot !== NONE) {
-        const ends = Boolean(d.endsBattle) || eSlot === bossSlot || (Boolean(d.defeatsEnemy) && enemySlots.length <= 1);
+        const ends =
+          Boolean(d.endsBattle) ||
+          (Boolean(d.defeatsEnemy) && (eSlot === bossSlot || enemySlots.length <= 1));
         const prio = Boolean(d.unlocksMap) || Boolean(d.givesItem);
         const givesDuelExp = Boolean(d.defeatsEnemy);
         activeDuels.push({ allySlot: aSlot, enemySlot: eSlot, endsBattle: ends, priority: prio, givesDuelExp });
@@ -766,29 +774,42 @@ export function planDirectTurn(
     const moves = ourSlots.map((s) => movePoints(ai.officers[ai.units[s].officer], ai.items)).sort((a, b) => a - b);
     const medMove = Math.max(4, moves[Math.trunc(moves.length / 2)] ?? 4);
     const turnsToReach = Math.ceil(Math.max(0, frontDist - 1) / medMove);
-    // Estimate top-3 combat allies DPS vs boss
+    // Estimate top-4 allies' best DPS (physical OR offensive tactic!) vs boss so castle sandbags don't inflate finishBuffer to 16 turns!
+    const bossTerr = terrainAt(ai, bu.x, bu.y);
     const dpsList = ourSlots
       .map((s) => {
         const u = ai.units[s];
         const o = ai.officers[u.officer];
-        if (CLASS_RANGE[o.cls] === NONE) return 0;
-        return physicalDamage({
-          attack: attackPower(o, u.morale, ai.items),
-          defence: defencePower(bo, bu.morale, ai.items),
-          attackerClass: o.cls,
-          defenderClass: bo.cls,
-          defenderTerrain: terrainAt(ai, bu.x, bu.y),
-          defenderHp: bo.hp,
-          counter: false,
-        });
+        let best = 0;
+        if (CLASS_RANGE[o.cls] !== NONE) {
+          best = physicalDamage({
+            attack: attackPower(o, u.morale, ai.items),
+            defence: defencePower(bo, bu.morale, ai.items),
+            attackerClass: o.cls,
+            defenderClass: bo.cls,
+            defenderTerrain: bossTerr,
+            defenderHp: bo.hp,
+            counter: false,
+          });
+        }
+        for (const tid of castableTactics(o, u.mp, ai.learn)) {
+          if (tid > 14) continue;
+          const elem = tdiv(tid, 5);
+          if (elem === 0 && WEATHER_TYPE[ai.weather] === RAIN) continue;
+          if (!tacticTerrainOk(elem, bossTerr)) continue;
+          const est = expectedTacticDamage(o, bo, elem, TACTIC_POWER[tid], bossTerr, ai.weather, 2);
+          if (est.dmg * est.hitChance > best) best = Math.round(est.dmg * est.hitChance);
+        }
+        return best;
       })
       .sort((a, b) => b - a);
-    const teamDps = Math.max(140, (dpsList[0] ?? 0) + (dpsList[1] ?? 0) + (dpsList[2] ?? 0));
+    const teamDps = Math.max(180, (dpsList[0] ?? 0) + (dpsList[1] ?? 0) + (dpsList[2] ?? 0) + (dpsList[3] ?? 0));
     // Account for recovery-tile boss regen (~220 HP/turn)
-    const regenPerTurn = onRecoveryTerrain(ai, bu.x, bu.y) ? 230 : 0;
-    const netDps = Math.max(80, teamDps - regenPerTurn);
-    const turnsToKill = Math.ceil(bo.hp / netDps);
-    const recExtra = regenPerTurn > 0 ? 2 : 0;
+    const regenPerTurn = onRecoveryTerrain(ai, bu.x, bu.y) ? 220 : 0;
+    const netDps = Math.max(120, teamDps - regenPerTurn);
+    const rawTurnsToKill = Math.ceil(bo.hp / netDps);
+    const turnsToKill = enemySlots.length <= 2 ? Math.min(5, rawTurnsToKill) : rawTurnsToKill;
+    const recExtra = regenPerTurn > 0 ? 1 : 0;
     finishBuffer = Math.max(3, Math.min(18, turnsToReach + turnsToKill + 2 + recExtra));
     // If an ending duel exists and ally is close, boss can be finished faster via duel, but keep safe margin
     if (activeDuels.some((d) => d.endsBattle && d.enemySlot === bossSlot)) {
@@ -849,7 +870,7 @@ export function planDirectTurn(
     }
   }
 
-  // A recovery-tile enemy (heals 150-250 HP/turn) OR a lone/hold enemy while we have Band/0-damage EXP tactics is a real farm!
+  // A recovery-tile enemy is only farmable if we actually have farm tactics, Band, or healers to sustain EXP farming!
   const isRealRecoverySandbag = (es: number): boolean => {
     const eu = ai.units[es];
     if (eu.status !== Status.Field) return false;
@@ -858,7 +879,9 @@ export function planDirectTurn(
   const isFarmableSandbag = (es: number): boolean => {
     const eu = ai.units[es];
     if (eu.status !== Status.Field) return false;
-    if (isRealRecoverySandbag(es)) return true;
+    if (isRealRecoverySandbag(es) && (hasBandUnit || hasAreaHealNow || hasFarmTacticNow || hasHealTactic)) {
+      return true;
+    }
     if (hasBandUnit && (enemySlots.length <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
     if (hasAreaHealNow && (enemySlots.length <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
     if (hasFarmTacticNow && (hasHealTactic || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait || (enemySlots.length === 1 && ourSlots.length >= 2))) {
@@ -869,17 +892,22 @@ export function planDirectTurn(
 
   const vastlyOutnumberedEscape =
     escapeCoords.length > 0 &&
-    Boolean(intel?.routVictoryOnly) &&
     leaderDistToEscape < 999 &&
-    ((ourSlots.length <= 5 && enemySlots.length >= 10) ||
-      (ourSlots.length <= 6 && enemySlots.length >= 15));
+    ((alliedNpcCount === 0 && ourSlots.length <= 6 && enemySlots.length >= 20) ||
+      (Boolean(intel?.routVictoryOnly) &&
+        ((ourSlots.length <= 4 && enemySlots.length >= 8) ||
+          (ourSlots.length <= 5 && enemySlots.length >= 10) ||
+          (ourSlots.length <= 6 && enemySlots.length >= 15))));
 
   const bossUnreachableEscape =
     escapeCoords.length > 0 &&
     bossSlot !== NONE &&
+    !(enemySlots.length <= 2 && ourSlots.length >= 3) &&
     remTurns <= finishBuffer &&
     leaderDistToEscape <= remTurns * 4 &&
     (ourSlots.length <= 3 || finishBuffer >= remTurns + 3);
+
+  const allowFarmNow = allowFarm && victoryOfficerOnField;
 
   if (enemySlots.length === 0 && escapeCoords.length > 0) {
     phase = 'ESCAPE';
@@ -890,28 +918,48 @@ export function planDirectTurn(
     phase = 'ESCAPE';
   } else if (remTurns <= finishBuffer || (npcThreatensBoss && enemySlots.length <= 2)) {
     phase = 'FINISH';
-  } else if (allowFarm && enemySlots.length > 0) {
-    const nonBossCount = enemySlots.filter((s) => s !== bossSlot).length;
+  } else if (allowFarmNow && enemySlots.length > 0) {
     const farmCandidates = enemySlots.filter(isFarmableSandbag);
     const allPassiveOrFar = enemySlots.every((es) => {
       const eu = ai.units[es];
       if (eu.mode === AiMode.Hold || eu.mode === AiMode.Wait) return true;
       return ourSlots.every((os) => manhattan(ai.units[os].x, ai.units[os].y, eu.x, eu.y) >= 6);
     });
-    // Enter FARM when down to 1-2 enemies with a sandbag, OR <=3 passive/distant enemies with a Band MP factory!
+    // Enter FARM on the last enemy with a sandbag, OR <=2-3 enemies once a Band MP factory is online!
     if (
       farmCandidates.length > 0 &&
-      (enemySlots.length <= 2 || nonBossCount <= 1 || (hasBandUnit && enemySlots.length <= 3 && allPassiveOrFar && remTurns > finishBuffer + 3))
+      (enemySlots.length <= 1 ||
+        (hasBandUnit &&
+          (enemySlots.length <= 2 ||
+            (enemySlots.length <= 3 && allPassiveOrFar && remTurns > finishBuffer + 3))))
     ) {
       phase = 'FARM';
       sandbagSlot = pickSandbagSlot(ai, farmCandidates, bossSlot, endingDuelEnemySlots);
     }
   }
 
+  // Never protect boss if VIP is right next to boss (<=3) or boss is chasing VIP with no nearby teammate!
+  let vipIsolatedNearBoss = false;
+  if (bossSlot !== NONE && leaderSlot !== NONE && ai.units[leaderSlot]?.status === Status.Field) {
+    const lu = ai.units[leaderSlot];
+    const bu = ai.units[bossSlot];
+    const dVipBoss = manhattan(lu.x, lu.y, bu.x, bu.y);
+    const bossActive = bu.mode !== AiMode.Hold && bu.mode !== AiMode.Wait;
+    if (dVipBoss <= 2 && bossActive) {
+      vipIsolatedNearBoss = true;
+    } else if (dVipBoss <= 3) {
+      const hasNearbyAlly = ourSlots.some(
+        (s) => s !== leaderSlot && manhattan(ai.units[s].x, ai.units[s].y, lu.x, lu.y) <= 5,
+      );
+      if (!hasNearbyAlly) vipIsolatedNearBoss = true;
+    }
+  }
+
   // Protect boss while non-boss enemies remain (clear whole map for full EXP!) OR while boss is a real farmable sandbag.
   // Never protect a non-farmable last boss by HP threshold (causes stall deadlock when boss HP is in 1-hit range!).
   const protectBoss =
-    allowFarm &&
+    allowFarmNow &&
+    !vipIsolatedNearBoss &&
     phase !== 'FINISH' &&
     phase !== 'ESCAPE' &&
     bossSlot !== NONE &&
@@ -931,6 +979,12 @@ export function planDirectTurn(
     primaryGoals.push(...escapeCoords);
   } else if (phase === 'FINISH' && bossSlot !== NONE) {
     primaryGoals.push([ai.units[bossSlot].x, ai.units[bossSlot].y]);
+  } else if (enemySlots.length === 0 && intel?.ambushes && intel.ambushes.length > 0) {
+    // All current-wave enemies defeated while victory target hasn't spawned -> step into ambush trigger!
+    for (const az of intel.ambushes) {
+      if (az.kind !== 'area') continue;
+      primaryGoals.push([Math.trunc((az.x1 + az.x2) / 2), Math.trunc((az.y1 + az.y2) / 2)]);
+    }
   } else {
     // Non-protected enemies first; if none, sandbag/boss
     const nonProtected = enemySlots.filter((s) => s !== sandbagSlot && !(protectBoss && s === bossSlot));
@@ -971,8 +1025,19 @@ export function planDirectTurn(
     return unb;
   };
 
+  // Precompute all recovery terrain coordinates (villages/forts/castles/barracks) for zero-bean wounded healing retreats
+  const allRecCoords: [number, number][] = [];
+  for (let ry = 0; ry < ai.height; ry++) {
+    for (let rx = 0; rx < ai.width; rx++) {
+      if (onRecoveryTerrain(ai, rx, ry)) allRecCoords.push([rx, ry]);
+    }
+  }
+
   // Compute local escort centroid for a VIP using ONLY its closest 2-3 healthy COMBAT fighters (never defenseless Band/Supply!)
-  const getLocalVipEscort = (vipUnit: Unit, vipGoalDist: Uint16Array | null): { cx: number; cy: number; frontDist: number } => {
+  const getLocalVipEscort = (
+    vipUnit: Unit,
+    vipGoalDist: Uint16Array | null,
+  ): { cx: number; cy: number; frontDist: number; allWounded: boolean } => {
     const allNonVip = ourSlots.filter((s) => !isVipSlot(s) && ai.units[s].status === Status.Field);
     const combatNonVip = allNonVip.filter((s) => {
       const c = ai.officers[ai.units[s].officer].cls;
@@ -983,13 +1048,14 @@ export function planDirectTurn(
       .map((s) => {
         const au = ai.units[s];
         const ao = ai.officers[au.officer];
-        const healthy = ao.hp >= maxHp(ao) * 0.4;
+        const healthy = ao.hp >= maxHp(ao) * 0.45;
         return { s, au, healthy, d: manhattan(vipUnit.x, vipUnit.y, au.x, au.y) };
       })
       .sort((a, b) => (a.healthy !== b.healthy ? (a.healthy ? -1 : 1) : a.d - b.d));
     const nearby = nonVip.filter((x) => x.d <= 8).slice(0, 3);
     const group = nearby.length > 0 ? nearby : nonVip.slice(0, 2);
-    if (group.length === 0) return { cx: vipUnit.x, cy: vipUnit.y, frontDist: 999 };
+    if (group.length === 0) return { cx: vipUnit.x, cy: vipUnit.y, frontDist: 999, allWounded: true };
+    const allWounded = group.every((g) => !g.healthy);
     let sx = 0;
     let sy = 0;
     let frontDist = 999;
@@ -1001,7 +1067,7 @@ export function planDirectTurn(
         if (gd < frontDist) frontDist = gd;
       }
     }
-    return { cx: Math.round(sx / group.length), cy: Math.round(sy / group.length), frontDist };
+    return { cx: Math.round(sx / group.length), cy: Math.round(sy / group.length), frontDist, allWounded };
   };
 
   // Dedicated durable tank in FARM phase: takes 1 safe hit/turn if everyone is at 100% HP/morale so #21/#24 stay castable!
@@ -1030,9 +1096,16 @@ export function planDirectTurn(
       .filter((s) => {
         if (isVipSlot(s)) return false;
         const o = ai.officers[ai.units[s].officer];
-        return o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY && o.hp >= 480;
+        return o.cls !== CLASS_BAND && o.hp >= 480;
       })
-      .sort((a, b) => ai.officers[ai.units[b].officer].hp - ai.officers[ai.units[a].officer].hp);
+      .sort((a, b) => {
+        const oa = ai.officers[ai.units[a].officer];
+        const ob = ai.officers[ai.units[b].officer];
+        const aNoCounter = CLASS_ATTACK_TYPE[oa.cls] !== 0 ? 1 : 0;
+        const bNoCounter = CLASS_ATTACK_TYPE[ob.cls] !== 0 ? 1 : 0;
+        if (aNoCounter !== bNoCounter) return bNoCounter - aNoCounter;
+        return ob.hp - oa.hp;
+      });
     farmTankSlot = tankCands[0] ?? NONE;
   }
 
@@ -1090,7 +1163,13 @@ export function planDirectTurn(
       // Defer battle-ending duels while other enemies remain, or during FARM, or while boss still has >280 HP to chip!
       const stillFarming = phase === 'FARM' && remTurns > finishBuffer + 1;
       const moreEnemies = aliveNow.length > 1;
-      const bossHasChip = d.enemySlot === bossSlot && eo.hp > 280 && remTurns > finishBuffer + 1 && !npcThreatensBoss;
+      const canChipLastBoss = hasBandUnit || hasHealTactic || hasFarmTacticNow || ourSlots.length >= 5;
+      const bossHasChip =
+        d.enemySlot === bossSlot &&
+        canChipLastBoss &&
+        eo.hp > 280 &&
+        remTurns > finishBuffer + 1 &&
+        !npcThreatensBoss;
       const shouldDefer = d.endsBattle && phase !== 'FINISH' && (moreEnemies || stillFarming || bossHasChip);
       if (!shouldDefer) continue;
       const aOid = cs.officerIds?.[ai.units[d.allySlot].officer] ?? -1;
@@ -1260,8 +1339,14 @@ export function planDirectTurn(
       const eo = ai.officers[eu.officer];
       if (d.priority) return true; // gate/bridge, item reward, or recruit/defect!
       if (d.endsBattle) {
-        if (phase === 'FINISH') return true;
-        if (aliveEnemies.length <= 1 && (eo.hp <= 280 || remTurns <= finishBuffer + 1) && phase !== 'FARM') return true;
+        if (phase === 'FINISH') return !vip || eo.hp <= 280;
+        const canFinishBossDuel =
+          aliveEnemies.length <= 1 &&
+          phase !== 'FARM' &&
+          (eo.hp <= 280 || remTurns <= finishBuffer + 1 || (!isFarmableSandbag(d.enemySlot) && !hasBandUnit && !hasHealTactic && ourSlots.length < 5));
+        if (canFinishBossDuel) {
+          return !vip || eo.hp <= 280;
+        }
         return false;
       }
       // Non-ending winning duel: awards +100 EXP! Trigger once enemy is chipped or immediately if close!
@@ -1294,6 +1379,41 @@ export function planDirectTurn(
     const myDistSandbag = sandbagDistMap ? sandbagDistMap[u.y * ai.width + u.x] : 0xffff;
     const hasControlFarmTactic = phase === 'FARM' && castable.some((t) => t >= 15 && t <= 20);
 
+    // Zero-bean recovery-tile healing: hold nearby villages/forts for +20% HP/turn & +20-30% def,
+    // and shuttle to nearby safe recovery tiles between waves (NEVER abandon VIP or flee onto flat plains!)
+    const unitHpRatio = maxHp(o) > 0 ? o.hp / maxHp(o) : 1;
+    const hasOwnHpItem = o.items.some((id) => {
+      const h = healingItemSpec(id);
+      return Boolean(h && !h.area && (h.kind & 1) !== 0);
+    });
+    const onRecNow = onRecoveryTerrain(ai, u.x, u.y);
+    const vipFacingLastEnemy =
+      aliveEnemies.length <= 1 &&
+      leaderSlot !== NONE &&
+      ai.units[leaderSlot].status === Status.Field &&
+      manhattan(ai.units[leaderSlot].x, ai.units[leaderSlot].y, ai.units[aliveEnemies[0]].x, ai.units[aliveEnemies[0]].y) <= 7;
+    const needsRecTileHeal =
+      phase === 'COMBAT' &&
+      !hasOwnHpItem &&
+      !hasHealTactic &&
+      allRecCoords.length > 0 &&
+      !vipFacingLastEnemy &&
+      (unitHpRatio < (vip ? 0.65 : 0.55) || (onRecNow && unitHpRatio < 0.85));
+    let recDistMap: Uint16Array | null = null;
+    let myRecDist = 0xffff;
+    if (needsRecTileHeal) {
+      const safeRec = allRecCoords.filter(([rx, ry]) => {
+        const idx = ry * ai.width + rx;
+        if (threatState.cellEnemyCount[idx] > 0) return false;
+        const occ = unitAt(ai, rx, ry);
+        return occ === NONE || occ === slot;
+      });
+      if (safeRec.length > 0) {
+        recDistMap = distanceMapTo(ai, safeRec, u, false);
+        myRecDist = recDistMap[u.y * ai.width + u.x];
+      }
+    }
+
     for (const [tx, ty] of tiles) {
       if (triggersEarlyEscape(slot, tx, ty)) continue;
       if (triggersDeferredEndingDuel(slot, tx, ty)) continue;
@@ -1301,7 +1421,7 @@ export function planDirectTurn(
       const tidx = ty * ai.width + tx;
       const tDef = terrainDefence(ai.terrain[tidx]);
       const isRecTile = onRecoveryTerrain(ai, tx, ty);
-      const thr = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach);
+      const thr = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach, undefined, actedSlots, vip);
 
       // Positional base score (safety + terrain + formation + objectives)
       let posScore = 0;
@@ -1346,11 +1466,16 @@ export function planDirectTurn(
         }
         if (thr.totalDmg > 0) {
           // Smooth damage penalty: decisive on 8+ enemy maps so frontliners clear threats quickly!
+          const noSustain = !hasOwnHpItem && !hasHealTactic && phase === 'COMBAT';
           const bigMap = phase === 'COMBAT' && aliveEnemies.length >= 8;
-          const dmgCost = vip ? 0.60 : phase === 'FINISH' ? 0.05 : isBand || isSupply ? 0.38 : bigMap ? 0.14 : 0.12;
+          const baseDmgCost = vip ? 0.60 : phase === 'FINISH' ? 0.05 : isBand || isSupply ? 0.38 : bigMap ? 0.14 : 0.12;
+          const dmgCost = noSustain && !vip ? baseDmgCost * 1.45 : baseDmgCost;
           posScore -= thr.totalDmg * dmgCost;
           if (effThreat >= o.hp * 0.65 && phase !== 'FINISH') posScore -= vip ? 720 : 240;
           if (!vip && phase === 'COMBAT' && hpRatio < 0.40) posScore -= 240; // badly wounded frontliners rotate back!
+          if (noSustain && !vip && thr.attackers >= 2 && safeAfterHit < maxHp(o) * 0.45) {
+            posScore -= 460; // Without beans or healers, never solo-dive into 2+ enemies on open ground!
+          }
           if (moraleRoutRisk) posScore -= (vip ? 55 : 22) * (46 - u.morale);
           // Divide-and-conquer crowd penalty: avoid diving solo into 3+ enemies!
           if (thr.attackers >= 3 && phase !== 'FINISH') posScore -= (thr.attackers - 2) * (bigMap ? 820 : 650);
@@ -1374,8 +1499,9 @@ export function planDirectTurn(
         }
       }
 
-      // Terrain defense & recovery tile bonus
-      posScore += tDef * (thr.attackers > 0 ? 2.0 : 0.45);
+      // Terrain defense & recovery tile bonus (extra high when unit has zero beans & no healer!)
+      const noSustainDefMul = !hasOwnHpItem && !hasHealTactic && phase === 'COMBAT' ? 1.6 : 1.0;
+      posScore += tDef * (thr.attackers > 0 ? 2.0 * noSustainDefMul : 0.45);
       if (isRecTile && (hpRatio < 0.88 || u.morale < 75)) posScore += hpRatio < 0.55 || moraleRoutRisk ? 260 : 120;
       if (ambushCells.has(tidx) && aliveEnemies.length >= 2 && phase !== 'FINISH') {
         posScore -= vip ? 2400 : 220;
@@ -1396,24 +1522,66 @@ export function planDirectTurn(
       posScore += bandBonusAt(tx, ty);
 
       // FARM pursuit: route farmTankSlot directly to sandbag for controlled scratch, park Band at dist 2..3, and bring #18..#20 into range!
-      if (phase === 'FARM' && sandbagDistMap && myDistSandbag < 0xffff && sandbagDistMap[tidx] < 0xffff) {
-        const sbProgress = myDistSandbag - sandbagDistMap[tidx];
-        if (slot === farmTankSlot && squadNeedsFarmScratch && safeAfterHit >= maxHp(o) * 0.42) {
-          posScore += sbProgress * 125;
-        } else if (isBand && myDistSandbag > 3 && thr.totalDmg === 0) {
-          posScore += sbProgress * 32;
-        } else if (hasControlFarmTactic && !isBand && !isSupply && myDistSandbag > 1 && safeAfterHit >= maxHp(o) * 0.45) {
-          posScore += sbProgress * 55;
+      if (phase === 'FARM' && sandbagSlot !== NONE && ai.units[sandbagSlot].status === Status.Field) {
+        const su = ai.units[sandbagSlot];
+        const so = ai.officers[su.officer];
+        // Never park a melee counterattacking unit adjacent to a fragile sandbag where counterattack would kill it!
+        if (CLASS_ATTACK_TYPE[o.cls] === 0 && manhattan(tx, ty, su.x, su.y) === 1 && !onRecoveryTerrain(ai, su.x, su.y)) {
+          const ourCounter = physicalDamage({
+            attack: atk,
+            defence: defencePower(so, su.morale, ai.items),
+            attackerClass: o.cls,
+            defenderClass: so.cls,
+            defenderTerrain: terrainAt(ai, su.x, su.y),
+            defenderHp: so.hp,
+            counter: true,
+          });
+          if (ourCounter >= so.hp * 0.55) {
+            posScore -= 1800;
+          }
+        }
+        if (sandbagDistMap && myDistSandbag < 0xffff && sandbagDistMap[tidx] < 0xffff) {
+          const sbProgress = myDistSandbag - sandbagDistMap[tidx];
+          const dSb = manhattan(tx, ty, su.x, su.y);
+          if (slot === farmTankSlot && squadNeedsFarmScratch && safeAfterHit >= maxHp(o) * 0.42) {
+            posScore += sbProgress * 125;
+          } else if (isBand && thr.totalDmg === 0) {
+            if (myDistSandbag > 3) posScore += sbProgress * 52;
+            if (dSb >= 2 && dSb <= 3) posScore += 75;
+          } else if (hasControlFarmTactic && !isBand && !isSupply && myDistSandbag > 1 && safeAfterHit >= maxHp(o) * 0.45) {
+            posScore += sbProgress * 55;
+          }
         }
       }
 
-      // VIP Rear-Guard: on larger multi-unit battles (4+ allies, 3+ enemies), VIP stays safely behind its local combat escort!
-      const vipRearGuard = vip && phase !== 'ESCAPE' && ourSlots.length >= 4 && aliveEnemies.length >= 3;
+      // Zero-bean recovery-tile healing: hold villages/forts (+20% HP/turn & +20-30% def) instead of fleeing onto plains,
+      // and calmly shuttle to a nearby safe village between waves when unthreatened!
+      if (needsRecTileHeal) {
+        if (isRecTile && !isLethalTile && safeAfterHit >= maxHp(o) * 0.25) {
+          if (thr.totalDmg === 0) {
+            posScore += unitHpRatio < (vip ? 0.85 : 0.82) ? 420 : 120;
+          } else if (!vip && thr.attackers === 1 && unitHpRatio < 0.82) {
+            posScore += 360; // Hold the village/fort & auto-regen while counter-tanking 1 pursuer!
+          }
+        } else if (
+          recDistMap &&
+          thr.totalDmg === 0 &&
+          myRecDist <= 7 &&
+          recDistMap[tidx] < 0xffff &&
+          unitHpRatio < (vip ? 0.65 : 0.55)
+        ) {
+          posScore += (myRecDist - recDistMap[tidx]) * 55;
+        }
+      }
+
+      // VIP Rear-Guard: VIP stays safely behind its local combat escort (even in 2-3 unit early battles like 호로관!)
+      const vipRearGuard = vip && phase !== 'ESCAPE' && ourSlots.length >= 2 && aliveEnemies.length >= 2;
       if (vipRearGuard && vipEscort) {
         const dCentPrev = manhattan(u.x, u.y, vipEscort.cx, vipEscort.cy);
         const dCentNow = manhattan(tx, ty, vipEscort.cx, vipEscort.cy);
-        posScore += (dCentPrev - dCentNow) * 32;
-        if (unitGoalDist && unitGoalDist[tidx] < vipEscort.frontDist && vipEscort.frontDist < 999) {
+        posScore += (dCentPrev - dCentNow) * (dCentPrev >= 6 ? 62 : 32);
+        const overtakeUnsafe = ourSlots.length >= 4 || thr.totalDmg > 0 || vipEscort.allWounded;
+        if (overtakeUnsafe && unitGoalDist && unitGoalDist[tidx] < vipEscort.frontDist && vipEscort.frontDist < 999) {
           posScore -= 620; // never overtake the local frontline!
         }
       } else if (unitGoalDist && unitGoalDist[tidx] < 0xffff && myDistGoal < 0xffff) {
@@ -1430,7 +1598,7 @@ export function planDirectTurn(
                 ? 16
                 : 4
               : phase === 'FINISH'
-                ? 145
+                ? 165
                 : phase === 'FARM'
                   ? 10
                   : alliedNpcCount > 0
@@ -1471,6 +1639,8 @@ export function planDirectTurn(
                 ty,
                 threatState.enemyReach,
                 new Set([desiredDuel.enemySlot]),
+                actedSlots,
+                false,
               );
               const effWithoutDuel = thrWithoutDuel.attackers >= 2 ? thrWithoutDuel.totalDmg * 1.08 : thrWithoutDuel.totalDmg;
               if (desiredDuel.endsBattle || effWithoutDuel < o.hp * lethalRatio) {
@@ -1529,7 +1699,7 @@ export function planDirectTurn(
             !isFarmableSandbag(bossSlot) &&
             eo.hp <= 240;
           const dynamicBossFarm =
-            allowFarm &&
+            allowFarmNow &&
             phase !== 'FINISH' &&
             phase !== 'ESCAPE' &&
             remTurns > finishBuffer + 1 &&
@@ -1611,6 +1781,8 @@ export function planDirectTurn(
               ty,
               threatState.enemyReach,
               new Set([es]),
+              actedSlots,
+              vip,
             );
             const effWithout = thrWithout.attackers >= 2 ? thrWithout.totalDmg * (vip ? 1.14 : 1.08) : thrWithout.totalDmg;
             if (lethalPen > 0 && (winsBattleNow || effWithout < o.hp * lethalRatio)) {
@@ -1722,15 +1894,15 @@ export function planDirectTurn(
             }
             if (violatesProtect || sumExp < 1) continue;
 
-            let sc = posScore + sumExp * 23 * wExp - TACTIC_MP[tid] * 1.4;
+            let sc = posScore + sumExp * 23 * wExp + sumDmg * 0.28 - TACTIC_MP[tid] * 1.4;
             // Big bonus for multi-target AoE clusters (3-5 enemies hit in one cast!)
-            if (hitList.length >= 2) sc += (hitList.length - 1) * 140;
+            if (hitList.length >= 2) sc += (hitList.length - 1) * 260;
             if (killsAny) {
               const killSet = new Set(killedSlots);
               const winsBattleNow =
                 killedSlots.length >= aliveEnemies.length ||
                 (killSet.has(bossSlot) && !intel?.routVictoryOnly);
-              const thrWithout = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach, killSet);
+              const thrWithout = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach, killSet, actedSlots, vip);
               const effWithout = thrWithout.attackers >= 2 ? thrWithout.totalDmg * 1.08 : thrWithout.totalDmg;
               if (lethalPen > 0 && (winsBattleNow || effWithout < o.hp * lethalRatio)) {
                 sc += lethalPen;
@@ -1770,17 +1942,18 @@ export function planDirectTurn(
             const isProt =
               (protectBoss && es === bossSlot) ||
               (phase === 'FARM' && (es === sandbagSlot || aliveEnemies.length <= 1));
-            // Guard: NEVER drop a confused protected sandbag to 0 morale (that routs it!)
-            if (isProt && (eu.flags & UnitFlag.Confused) && tid >= 18) continue;
-            if (isProt && tid <= 17 && eu.morale <= 25) continue;
-            // In FARM before area heals (#30..#35) are unlocked, don't confuse sandbag so it keeps scratching farmTankSlot for #21/#24!
-            if (phase === 'FARM' && es === sandbagSlot && tid <= 17 && !hasAreaHealNow && (hasHealTactic || hasBandUnit)) continue;
+            // Guard: NEVER drop a protected sandbag's morale near 0 (setMorale <30 can auto-confuse + 0 morale = instant rout!)
+            if (isProt && tid >= 18 && ((eu.flags & UnitFlag.Confused) || eu.morale <= 45)) continue;
+            if (isProt && tid <= 17 && eu.morale <= 30) continue;
+            // In FARM before area heals (#30..#35) are unlocked, don't confuse an unconfused sandbag on the exact turn we need a scratch!
+            if (phase === 'FARM' && es === sandbagSlot && tid <= 17 && !hasAreaHealNow && squadNeedsFarmScratch && !(eu.flags & UnitFlag.Confused)) continue;
             // Skip redundant confusion on already-confused enemy unless farming EXP
             if (tid <= 17 && (eu.flags & UnitFlag.Confused) && phase !== 'FARM') continue;
             const rawExp = 8;
             let sc = posScore + rawExp * 22 * wExp - TACTIC_MP[tid] * 1.6;
-            // Extra tactical value for confusing/dropping morale of dangerous threats in COMBAT
+            // Extra tactical value for confusing dangerous threats in COMBAT; penalize 0-damage morale drops in heavy COMBAT
             if (phase === 'COMBAT' && tid <= 17 && !(eu.flags & UnitFlag.Confused)) sc += 120;
+            if (phase === 'COMBAT' && tid >= 18 && aliveEnemies.length >= 6) sc -= 160;
             if (phase === 'FARM') sc += 260; // high-priority zero-damage +8 EXP farming!
             candidates.push({
               action: {
@@ -2104,7 +2277,7 @@ export function planDirectTurn(
       if (leftSlot >= PLAYER_SLOTS) enemyDied = true;
     });
     if (enemyDied) {
-      threatState = computeEnemyThreatMaps(ai, getAliveEnemies());
+      threatState = computeEnemyThreatMaps(ai, getAliveEnemies(), actedSlots);
     }
   }
 
@@ -2126,6 +2299,7 @@ export function planDirectTurn(
         return cand.deadAllies.length < baseEval.deadAllies.length;
       }
       if (cand.vipCrit !== baseEval.vipCrit) return !cand.vipCrit;
+      if (phase === 'FARM' && cand.earlyWin !== baseEval.earlyWin) return !cand.earlyWin;
       return cand.vipMinHpRatio > baseEval.vipMinHpRatio + 0.06;
     };
 
@@ -2182,7 +2356,22 @@ export function planDirectTurn(
         const mhp = maxHp(vo);
         const ratio = mhp > 0 ? vo.hp / mhp : 1;
         if (ratio < vipMinHpRatio) vipMinHpRatio = ratio;
-        if ((vu.flags & UnitFlag.Confused) || ratio < 0.28) {
+        const vipHasHpItem = vo.items.some((id) => {
+          const h = healingItemSpec(id);
+          return Boolean(h && !h.area && (h.kind & 1) !== 0);
+        });
+        let inEnemyZoc = false;
+        for (let d = 0; d < 4; d++) {
+          const nb = neighbour(simCombined, vu.x, vu.y, d);
+          if (!nb) continue;
+          const occ = unitAt(simCombined, nb[0], nb[1]);
+          if (occ >= PLAYER_SLOTS && occ !== NONE && !(simCombined.units[occ].flags & UnitFlag.Confused)) {
+            inEnemyZoc = true;
+            break;
+          }
+        }
+        const critThresh = !vipHasHpItem ? (inEnemyZoc ? 0.68 : 0.52) : inEnemyZoc ? 0.48 : 0.28;
+        if ((vu.flags & UnitFlag.Confused) || ratio < critThresh || vu.morale < 30) {
           vipCrit = true;
         }
       }
@@ -2328,46 +2517,52 @@ export function planDirectTurn(
             });
           }
           for (const repAct of candActs) {
-            const trial = repaired.slice();
-            trial.splice(idx, 1);
-            trial.unshift(repAct);
-            // If another ally had planned to end on (t.x, t.y), shift it to a free reachable tile to prevent collision!
-            if (t.blockerSlot !== NONE) {
-              const bIdx = trial.findIndex((a) => a.slot === t.blockerSlot);
-              if (bIdx >= 0) {
-                const bu = base.ai.units[t.blockerSlot];
-                const bo = base.ai.officers[bu.officer];
-                const taken = new Set(trial.map((a) => a.destY * base.ai.width + a.destX));
-                const bTiles = reachableTiles(base.ai, t.blockerSlot);
-                let alt: [number, number] | null = null;
-                let altSc = -1e9;
-                for (const [bx, by] of bTiles) {
-                  const bKey = by * base.ai.width + bx;
-                  if (taken.has(bKey)) continue;
-                  const bThr = cellIncomingThreat(base.ai, bu, bo, bx, by, baseThreat.enemyReach);
-                  const bSc = -bThr.totalDmg * 2 + terrainDefence(base.ai.terrain[bKey]) * 2;
-                  if (bSc > altSc) {
-                    altSc = bSc;
-                    alt = [bx, by];
+            // Try BOTH end-of-turn (lets teammates vacate safe tiles & clear ZOC first!) and start-of-turn!
+            for (const putAtEnd of [true, false]) {
+              const trial = repaired.slice();
+              trial.splice(idx, 1);
+              if (putAtEnd) trial.push(repAct);
+              else trial.unshift(repAct);
+              // If another ally had planned to end on (t.x, t.y), shift it to a free reachable tile to prevent collision!
+              if (t.blockerSlot !== NONE) {
+                const bIdx = trial.findIndex((a) => a.slot === t.blockerSlot);
+                if (bIdx >= 0) {
+                  const bu = base.ai.units[t.blockerSlot];
+                  const bo = base.ai.officers[bu.officer];
+                  const taken = new Set(trial.map((a) => a.destY * base.ai.width + a.destX));
+                  const bTiles = reachableTiles(base.ai, t.blockerSlot);
+                  let alt: [number, number] | null = null;
+                  let altSc = -1e9;
+                  for (const [bx, by] of bTiles) {
+                    const bKey = by * base.ai.width + bx;
+                    if (taken.has(bKey)) continue;
+                    const bThr = cellIncomingThreat(base.ai, bu, bo, bx, by, baseThreat.enemyReach);
+                    const bSc = -bThr.totalDmg * 2 + terrainDefence(base.ai.terrain[bKey]) * 2;
+                    if (bSc > altSc) {
+                      altSc = bSc;
+                      alt = [bx, by];
+                    }
                   }
+                  if (!alt) continue;
+                  trial[bIdx] = {
+                    slot: t.blockerSlot,
+                    destX: alt[0],
+                    destY: alt[1],
+                    kind: DirectKind.Wait,
+                    id: 0,
+                    target: NONE,
+                    text: `양보 이동 (${alt[0]},${alt[1]})`,
+                  };
                 }
-                if (!alt) continue;
-                trial[bIdx] = {
-                  slot: t.blockerSlot,
-                  destX: alt[0],
-                  destY: alt[1],
-                  kind: DirectKind.Wait,
-                  id: 0,
-                  target: NONE,
-                  text: `양보 이동 (${alt[0]},${alt[1]})`,
-                };
               }
+              const ev = evalPlan(trial);
+              if (isPlanBetter(ev, bestEval)) {
+                bestEval = ev;
+                bestTrial = trial;
+              }
+              if (!bestEval.vipKilled && bestEval.deadAllies.length === 0 && !bestEval.vipCrit) break;
             }
-            const ev = evalPlan(trial);
-            if (isPlanBetter(ev, bestEval)) {
-              bestEval = ev;
-              bestTrial = trial;
-            }
+            if (!bestEval.vipKilled && bestEval.deadAllies.length === 0 && !bestEval.vipCrit) break;
           }
           if (!bestEval.vipKilled && bestEval.deadAllies.length === 0 && !bestEval.vipCrit) break;
         }
@@ -2393,7 +2588,7 @@ export function planDirectTurn(
           const dHpLow = doff.hp < maxHp(doff) * 0.72;
           const dx = dIdx >= 0 ? repaired[dIdx].destX : du.x;
           const dy = dIdx >= 0 ? repaired[dIdx].destY : du.y;
-          const needCure = (du.flags & UnitFlag.Confused) !== 0;
+          const needCure = (du.flags & UnitFlag.Confused) !== 0 || du.morale < 45;
           const res = reservedDest();
           for (let i = 0; i < repaired.length; i++) {
             const helperSlot = repaired[i].slot;
@@ -2404,7 +2599,13 @@ export function planDirectTurn(
             let rescueId = 0;
             let rescueShape = 0x80;
             for (const tid of castableTactics(ho, hu.mp, base.ai.learn)) {
-              if (tid >= 24 && tid <= 29) {
+              if (tid >= 24 && tid <= 29 && doff.hp < maxHp(doff)) {
+                rescueKind = DirectKind.Tactic;
+                rescueId = tid;
+                rescueShape = TACTIC_POWER[tid] | 0x80;
+                break;
+              }
+              if (tid >= 21 && tid <= 23 && needCure) {
                 rescueKind = DirectKind.Tactic;
                 rescueId = tid;
                 rescueShape = TACTIC_POWER[tid] | 0x80;
@@ -2533,6 +2734,84 @@ export function planDirectTurn(
                 }
               }
               if (rescued) break;
+            }
+          }
+        }
+      }
+
+      // Repair Step 2c: ZOC Bodyguard Wall — if VIP STILL dies or crits, move a durable non-VIP teammate
+      // orthogonally between VIP and the threatening enemy to physically block ZOC approach!
+      if (checkRep.vipKilled || checkRep.vipCrit) {
+        const vipSlotFix = repaired.find((a) => isVipSlot(a.slot))?.slot ?? NONE;
+        if (vipSlotFix !== NONE) {
+          const vIdx = repaired.findIndex((a) => a.slot === vipSlotFix);
+          const vx = repaired[vIdx].destX;
+          const vy = repaired[vIdx].destY;
+          const vKey = vy * base.ai.width + vx;
+          const threatEnemies: number[] = [];
+          for (const [es, reach] of baseThreat.enemyReach) {
+            if (reach.atkCells[vKey]) threatEnemies.push(es);
+          }
+          if (threatEnemies.length > 0) {
+            // Candidate ZOC intercept cells: orthogonal neighbors of VIP + orthogonal neighbors of nearest threatening enemy
+            const interceptCells: [number, number][] = [];
+            const seenInt = new Set<number>();
+            const pushCell = (cx: number, cy: number) => {
+              const k = cy * base.ai.width + cx;
+              if (!seenInt.has(k)) {
+                seenInt.add(k);
+                interceptCells.push([cx, cy]);
+              }
+            };
+            for (let d = 0; d < 4; d++) {
+              const nb = neighbour(base.ai, vx, vy, d);
+              if (nb) pushCell(nb[0], nb[1]);
+            }
+            const primaryThreat = threatEnemies
+              .slice()
+              .sort((a, b) => manhattan(base.ai.units[a].x, base.ai.units[a].y, vx, vy) - manhattan(base.ai.units[b].x, base.ai.units[b].y, vx, vy))[0];
+            if (primaryThreat !== undefined) {
+              const teu = base.ai.units[primaryThreat];
+              for (let d = 0; d < 4; d++) {
+                const nb = neighbour(base.ai, teu.x, teu.y, d);
+                if (nb) pushCell(nb[0], nb[1]);
+              }
+            }
+            const res = reservedDest();
+            let blocked = false;
+            for (let i = 0; i < repaired.length && !blocked; i++) {
+              const helperSlot = repaired[i].slot;
+              if (isVipSlot(helperSlot)) continue;
+              const hu = base.ai.units[helperSlot];
+              const ho = base.ai.officers[hu.officer];
+              if (ho.hp < maxHp(ho) * 0.42) continue;
+              const hTiles = reachableTiles(base.ai, helperSlot);
+              const hSet = new Set(hTiles.map(([x, y]) => y * base.ai.width + x));
+              for (const [ix, iy] of interceptCells) {
+                const k = iy * base.ai.width + ix;
+                if (!hSet.has(k)) continue;
+                if (res.has(k) && !(ix === hu.x && iy === hu.y)) continue;
+                const guardAct: DirectAction = {
+                  slot: helperSlot,
+                  destX: ix,
+                  destY: iy,
+                  kind: DirectKind.Wait,
+                  id: 0,
+                  target: NONE,
+                  text: `유비 호위 차단 (${ix},${iy})`,
+                };
+                const trial = repaired.slice();
+                trial[i] = guardAct;
+                const trialCheck = evalPlan(trial);
+                if (isPlanBetter(trialCheck, checkRep)) {
+                  repaired = trial;
+                  checkRep = trialCheck;
+                  if (!checkRep.vipKilled && !checkRep.vipCrit) {
+                    blocked = true;
+                    break;
+                  }
+                }
+              }
             }
           }
         }
