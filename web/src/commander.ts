@@ -89,6 +89,8 @@ export interface BattleState {
   itemTable?: { value: number; type: number; name?: string }[];
   /** DS:0xd4dc live scenario script context (chapter, stage, block, group, flags, victory/defeat targets). */
   scriptContext?: ScriptContextInfo;
+  /** Live battle terrain copied from [DS:0x677a]:0x0f00 (reflects MAP_CHIP bridges/gates opened mid-battle). */
+  liveTerrain?: Uint8Array;
 }
 
 /** Live scenario script state read from DS:0xd4dc (docs/SCRIPT.md). */
@@ -113,12 +115,16 @@ export interface Order {
   text: string;
 }
 
-/** Size of AISTATE.BIN: the sequence byte and DGROUP:0000..fff0. */
+/** Base size of AISTATE.BIN: the sequence byte and DGROUP:0000..fff0. */
 export const STATE_SIZE = 1 + 0xfff0;
+/** Size of the live map terrain appended by aiblob.asm from [DS:0x677a]:0x0f00 (0x12c0 - 0x0f00). */
+export const TERRAIN_DUMP_SIZE = 0x03c0;
+/** Full size of AISTATE.BIN including live map terrain. */
+export const STATE_SIZE_WITH_TERRAIN = STATE_SIZE + TERRAIN_DUMP_SIZE;
 
 export function parseState(file: Uint8Array): BattleState | null {
-  if (file.length !== STATE_SIZE) return null;
-  const ds = file.subarray(1);
+  if (file.length !== STATE_SIZE && file.length !== STATE_SIZE_WITH_TERRAIN) return null;
+  const ds = file.subarray(1, STATE_SIZE);
   const u16 = (o: number) => ds[o] | (ds[o + 1] << 8);
   const mask = u16(MASK);
   const ours: BattleUnit[] = [];
@@ -197,13 +203,20 @@ export function parseState(file: Uint8Array): BattleState | null {
         defeatOfficer,
       }
     : undefined;
+  const width = ds[0xe194];
+  const height = ds[0xe195];
+  const cellCount = width * height;
+  const liveTerrain =
+    file.length === STATE_SIZE_WITH_TERRAIN && cellCount > 0 && cellCount <= TERRAIN_DUMP_SIZE
+      ? file.slice(STATE_SIZE, STATE_SIZE + cellCount)
+      : undefined;
   return {
     seq: file[0],
     map: ds[BATTLE],
     turn: ds[BATTLE + 2],
     turnLimit: ds[BATTLE + 3],
-    width: ds[0xe194],
-    height: ds[0xe195],
+    width,
+    height,
     ours,
     enemies,
     bySlot,
@@ -214,6 +227,7 @@ export function parseState(file: Uint8Array): BattleState | null {
     closeup: (ds[0x7a84] & 0xf0) === 0,
     itemTable: hasItems ? itemTable : undefined,
     scriptContext,
+    liveTerrain,
   };
 }
 

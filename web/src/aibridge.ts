@@ -10,6 +10,7 @@ import {
   parseState,
   STATE_FILE,
   STATE_SIZE,
+  STATE_SIZE_WITH_TERRAIN,
   type BattleState,
 } from './commander';
 import { directOrderFile } from './direct';
@@ -352,11 +353,18 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     busy = true;
     try {
       const data = await read(ci);
-      if (!data || data.length !== STATE_SIZE || data[0] === lastSeq || !on) return;
+      if (
+        !data ||
+        (data.length !== STATE_SIZE && data.length !== STATE_SIZE_WITH_TERRAIN) ||
+        data[0] === lastSeq ||
+        !on
+      ) {
+        return;
+      }
       const s = parseState(data);
       if (!s) return;
 
-      const mapTerrain = terrain(s.map);
+      const mapTerrain = s.liveTerrain ?? terrain(s.map);
       const stageIntel = getStageIntel(s);
       const items = s.itemTable ?? getFallbackItems();
       const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();

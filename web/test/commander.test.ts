@@ -9,6 +9,8 @@ import {
   orderFile,
   parseState,
   STATE_SIZE,
+  STATE_SIZE_WITH_TERRAIN,
+  TERRAIN_DUMP_SIZE,
 } from '../src/commander';
 import { maxHp } from '../src/engine/battle/rules';
 
@@ -66,7 +68,28 @@ describe('Classic DOS AISTATE.BIN parser & protocol', () => {
     expect(s.ours.map((u) => u.slot)).toEqual([0]);
     expect(s.ours[0].name).toBe('유비');
     expect(s.enemies.map((u) => u.slot)).toEqual([15]);
+    expect(s.liveTerrain).toBeUndefined();
     expect(parseState(new Uint8Array(10))).toBeNull();
+  });
+
+  it('parses live MAP_CHIP terrain suffix from extended STATE_SIZE_WITH_TERRAIN AISTATE.BIN', () => {
+    const base = dump(
+      [
+        { slot: 0, officer: 1, x: 12, y: 12, troops: full },
+        { slot: 15, officer: 3, x: 12, y: 5, troops: full },
+      ],
+      0b1,
+    );
+    const ext = new Uint8Array(STATE_SIZE_WITH_TERRAIN);
+    ext.set(base, 0);
+    // Simulate MAP_CHIP lowering a drawbridge at (12, 11) from water (17) to bridge (18)
+    const bridgeIdx = 11 * 20 + 12;
+    ext[STATE_SIZE + bridgeIdx] = 18;
+    const s = parseState(ext)!;
+    expect(s.liveTerrain).toBeInstanceOf(Uint8Array);
+    expect(TERRAIN_DUMP_SIZE).toBe(0x03c0);
+    expect(s.liveTerrain!.length).toBe(20 * 20);
+    expect(s.liveTerrain![bridgeIdx]).toBe(18);
   });
 
   it('encodes legacy orderFile packets cleanly', () => {
