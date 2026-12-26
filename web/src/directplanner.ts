@@ -414,6 +414,7 @@ function distanceMapTo(
   goals: readonly [number, number][],
   uOrMoveType: Unit | number,
   ignoreImpassable = false,
+  extraCost?: Uint8Array,
 ): Uint16Array {
   const W = ai.width;
   const H = ai.height;
@@ -423,8 +424,8 @@ function distanceMapTo(
       ? uOrMoveType
       : CLASS_MOVE_TYPE[ai.officers[uOrMoveType.officer]?.cls ?? 0] ?? 0;
 
-  // Dial / bucket queue for small integer edge weights (moveCost 1..6) — O(W*H) and exact!
-  const buckets: number[][] = Array.from({ length: 8 }, () => []);
+  // Dial / bucket queue for small integer edge weights (moveCost 1..6 + optional soft penalty up to 24)
+  const buckets: number[][] = Array.from({ length: 32 }, () => []);
   let activeCount = 0;
   for (const [gx, gy] of goals) {
     if (gx < 0 || gy < 0 || gx >= W || gy >= H) continue;
@@ -435,8 +436,8 @@ function distanceMapTo(
     activeCount++;
   }
   let curCost = 0;
-  while (activeCount > 0 && curCost < 400) {
-    const b = buckets[curCost & 7];
+  while (activeCount > 0 && curCost < 600) {
+    const b = buckets[curCost & 31];
     while (b.length > 0) {
       const ci = b.pop()!;
       activeCount--;
@@ -451,11 +452,12 @@ function distanceMapTo(
         const ni = n[1] * W + n[0];
         const mc = moveCost(moveType, ai.terrain[ni]);
         if (!ignoreImpassable && mc >= 100) continue; // truly impassable (river/wall/cliff) for this moveType!
-        const edge = mc >= 100 ? 4 : Math.max(1, Math.min(6, mc));
+        const baseEdge = mc >= 100 ? 4 : Math.max(1, Math.min(6, mc));
+        const edge = Math.min(30, baseEdge + (extraCost ? extraCost[ni] : 0));
         const nd = curCost + edge;
         if (nd < dist[ni]) {
           dist[ni] = nd;
-          buckets[nd & 7].push(ni);
+          buckets[nd & 31].push(ni);
           activeCount++;
         }
       }
@@ -934,10 +936,15 @@ export function planDirectTurn(
     return false;
   };
 
+  const depletedZeroSustainEscape =
+    (ourSlots.length <= 1 && enemySlots.length >= 3) ||
+    (!hasHealTactic && totalTeamHpItems === 0 && ourSlots.length <= 2 && enemySlots.length >= 4);
+
   const vastlyOutnumberedEscape =
     escapeCoords.length > 0 &&
     leaderDistToEscape < 999 &&
-    ((alliedNpcCount === 0 && ourSlots.length <= 6 && enemySlots.length >= 20) ||
+    (depletedZeroSustainEscape ||
+      (alliedNpcCount === 0 && ourSlots.length <= 6 && enemySlots.length >= 20) ||
       (Boolean(intel?.routVictoryOnly) &&
         ((ourSlots.length <= 4 && enemySlots.length >= 8) ||
           (ourSlots.length <= 5 && enemySlots.length >= 10) ||
@@ -986,14 +993,16 @@ export function planDirectTurn(
     }
   }
 
-  // Never protect boss if VIP is right next to boss (<=3) or boss is chasing VIP with no nearby teammate!
+  // Never protect boss if boss is actively charging VIP (<=5), squad is crippled (<=2), or depleted with zero sustain!
   let vipIsolatedNearBoss = false;
   if (bossSlot !== NONE && leaderSlot !== NONE && ai.units[leaderSlot]?.status === Status.Field) {
     const lu = ai.units[leaderSlot];
     const bu = ai.units[bossSlot];
     const dVipBoss = manhattan(lu.x, lu.y, bu.x, bu.y);
     const bossActive = bu.mode !== AiMode.Hold && bu.mode !== AiMode.Wait;
-    if (dVipBoss <= 2 && bossActive) {
+    if (ourSlots.length <= 2 || (bossActive && dVipBoss <= 4)) {
+      vipIsolatedNearBoss = true;
+    } else if (!hasHealTactic && totalTeamHpItems === 0 && ourSlots.length <= 3 && dVipBoss <= 5) {
       vipIsolatedNearBoss = true;
     } else if (dVipBoss <= 3) {
       const hasNearbyAlly = ourSlots.some(
@@ -1042,6 +1051,32 @@ export function planDirectTurn(
   const allEnemyGoals: [number, number][] = enemySlots.map((es) => [ai.units[es].x, ai.units[es].y]);
 
   const leaderRef = ourSlots.length > 0 ? ai.units[ourSlots[0]] : ai.units[0];
+  let escapeExtraCost: Uint8Array | undefined;
+  if (phase === 'ESCAPE') {
+    escapeExtraCost = new Uint8Array(ai.width * ai.height);
+    for (const idx of ambushCells) escapeExtraCost[idx] = Math.min(24, escapeExtraCost[idx] + 14);
+    for (const es of enemySlots) {
+      const eu = ai.units[es];
+      if (eu.status !== Status.Field) continue;
+      const eo = ai.officers[eu.officer];
+      const rad = Math.min(5, Math.max(2, movePoints(eo, ai.items) - 1));
+      for (let dy = -rad; dy <= rad; dy++) {
+        const ey = eu.y + dy;
+        if (ey < 0 || ey >= ai.height) continue;
+        for (let dx = -rad; dx <= rad; dx++) {
+          const ex = eu.x + dx;
+          if (ex < 0 || ex >= ai.width) continue;
+          const md = Math.abs(dx) + Math.abs(dy);
+          if (md > rad) continue;
+          const idx = ey * ai.width + ex;
+          const pen = md <= 1 ? 14 : md <= 2 ? 9 : 5;
+          escapeExtraCost[idx] = Math.min(24, escapeExtraCost[idx] + pen);
+        }
+      }
+    }
+    // Never penalize the actual exit cells themselves
+    for (const ec of escapeCells) escapeExtraCost[ec] = 0;
+  }
   const goalDistCache = new Map<number, Uint16Array>();
   const anyEnemyDistCache = new Map<number, Uint16Array>();
   const unblockedDistCache = new Map<number, Uint16Array>();
@@ -1051,7 +1086,7 @@ export function planDirectTurn(
     const uIdx = unit.y * ai.width + unit.x;
     let map = goalDistCache.get(mt);
     if (!map) {
-      map = distanceMapTo(ai, primaryGoals, mt, false);
+      map = distanceMapTo(ai, primaryGoals, mt, false, escapeExtraCost);
       goalDistCache.set(mt, map);
     }
     if (map[uIdx] < 0xffff) return map;
@@ -1199,6 +1234,28 @@ export function planDirectTurn(
   // Track projected enemy HP reduction / kills as we sequence actions
   const remainingUnacted = () => ourSlots.filter((s) => !actedSlots.has(s) && ai.units[s].status === Status.Field);
 
+  /** Helper: is an ending boss duel an emergency lifeline (VIP threatened, crippled squad, or zero-sustain duelist/team battered)? */
+  const isEmergencyBossDuel = (d: (typeof activeDuels)[number]): boolean => {
+    if (!d.endsBattle) return false;
+    const eu = ai.units[d.enemySlot];
+    const au = ai.units[d.allySlot];
+    if (eu.status !== Status.Field || au.status !== Status.Field) return false;
+    if (vipIsolatedNearBoss) return true;
+    const ao = ai.officers[au.officer];
+    const bossActive = eu.mode !== AiMode.Hold && eu.mode !== AiMode.Wait;
+    const zeroSustain = !hasHealTactic && totalTeamHpItems === 0;
+    if (zeroSustain && manhattan(au.x, au.y, eu.x, eu.y) <= 5) {
+      const allyLow = ao.hp * 100 < maxHp(ao) * 52;
+      const teamWoundedCount = ourSlots.filter((s) => {
+        const so = ai.officers[ai.units[s].officer];
+        return so.hp * 100 < maxHp(so) * 58;
+      }).length;
+      if (bossActive && (allyLow || teamWoundedCount >= Math.max(2, ourSlots.length - 1))) return true;
+      if (ourSlots.length <= 3 && (allyLow || teamWoundedCount >= 2)) return true;
+    }
+    return false;
+  };
+
   /** Helper: does stepping `slot` onto `(x,y)` trigger a deferred ending duel (while enemies/farm/boss chip remain)? */
   const triggersDeferredEndingDuel = (slot: number, x: number, y: number): boolean => {
     const oid = cs.officerIds?.[ai.units[slot].officer] ?? -1;
@@ -1206,6 +1263,7 @@ export function planDirectTurn(
     for (const d of activeDuels) {
       const eu = ai.units[d.enemySlot];
       if (eu.status !== Status.Field) continue;
+      if (d.endsBattle && isEmergencyBossDuel(d)) continue;
       const eo = ai.officers[eu.officer];
       // Never defer non-ending gate/item/recruit duels; DO defer battle-ending recruit/duel events during active FARM!
       const stillFarming = phase === 'FARM' && remTurns > finishBuffer + 1;
@@ -1417,6 +1475,7 @@ export function planDirectTurn(
       if (d.priority) return !(d.endsBattle && phase === 'FARM' && remTurns > finishBuffer + 1); // gate/bridge, item reward, or recruit/defect!
       if (d.endsBattle) {
         if (phase === 'FINISH') return !vip || eo.hp <= 280;
+        if (isEmergencyBossDuel(d)) return true;
         const canFinishBossDuel =
           aliveEnemies.length <= 1 &&
           phase !== 'FARM' &&
@@ -1426,8 +1485,13 @@ export function planDirectTurn(
         }
         return false;
       }
-      // Non-ending winning duel: awards +100 EXP! Trigger once enemy is chipped or immediately if close!
-      return d.givesDuelExp && (eo.hp <= 420 || aliveEnemies.length <= 2);
+      // Non-ending winning duel: awards +100 EXP and removes a dangerous enemy general cleanly without ending the battle!
+      // Trigger immediately when zero-sustain or outnumbered — as long as the duel target is active or nearby (<=6)!
+      const zeroSustain = !hasHealTactic && totalTeamHpItems === 0;
+      const outnumberedWave = ourSlots.length <= 5 && aliveEnemies.length >= 6;
+      const duelCloseOrActive =
+        manhattan(u.x, u.y, eu.x, eu.y) <= 6 || (eu.mode !== AiMode.Hold && eu.mode !== AiMode.Wait);
+      return d.givesDuelExp && (eo.hp <= 420 || aliveEnemies.length <= 2 || ((zeroSustain || outnumberedWave) && duelCloseOrActive));
     });
 
     // Check if an alive teammate has a +100 EXP duel on enemy `es` (so others should chip, NOT steal the kill!)
@@ -1610,7 +1674,10 @@ export function planDirectTurn(
       posScore += tDef * (thr.attackers > 0 ? 2.0 * noSustainDefMul : 0.45);
       if (isRecTile && (hpRatio < 0.88 || u.morale < 75)) posScore += hpRatio < 0.55 || moraleRoutRisk ? 260 : 120;
       if (ambushCells.has(tidx) && aliveEnemies.length >= 2 && phase !== 'FINISH') {
-        posScore -= vip ? 2400 : 220;
+        posScore -= phase === 'ESCAPE' ? (vip ? 60 : 2400) : vip ? 2400 : 220;
+      }
+      if (phase === 'ESCAPE' && !vip && escapeCells.has(tidx)) {
+        posScore -= 6000; // Never let a non-VIP ally occupy/block the VIP's escape exit tile!
       }
 
       // Team cohesion: stay near controllable allies in COMBAT so units don't get picked off solo
@@ -1673,9 +1740,9 @@ export function planDirectTurn(
       if (needsRecTileHeal) {
         if (isRecTile && !isLethalTile && safeAfterHit >= maxHp(o) * 0.25) {
           if (thr.totalDmg === 0) {
-            posScore += unitHpRatio < (vip ? 0.85 : 0.82) ? 420 : 120;
+            posScore += unitHpRatio < 0.65 ? 540 : unitHpRatio < (vip ? 0.85 : 0.82) ? 420 : 120;
           } else if (!vip && thr.attackers === 1 && unitHpRatio < 0.82) {
-            posScore += 360; // Hold the village/fort & auto-regen while counter-tanking 1 pursuer!
+            posScore += unitHpRatio < 0.65 ? 460 : 360; // Hold the village/fort & auto-regen while counter-tanking 1 pursuer!
           }
         } else if (
           recDistMap &&
@@ -1688,16 +1755,26 @@ export function planDirectTurn(
         }
       }
 
-      // VIP Rear-Guard: VIP stays safely behind its local combat escort (even in 2-3 unit early battles like 호로관!)
+      // VIP Rear-Guard: VIP stays safely behind its local combat escort (never drift >6 tiles away when unthreatened!)
       const vipRearGuard = vip && phase !== 'ESCAPE' && ourSlots.length >= 2 && aliveEnemies.length >= 2;
       if (vipRearGuard && vipEscort) {
         const dCentPrev = manhattan(u.x, u.y, vipEscort.cx, vipEscort.cy);
         const dCentNow = manhattan(tx, ty, vipEscort.cx, vipEscort.cy);
         posScore += (dCentPrev - dCentNow) * (dCentPrev >= 6 ? 62 : 32);
+        if (ourSlots.length >= 3 && dCentNow > 6 && dCentNow > dCentPrev && threatState.cellEnemyCount[u.y * ai.width + u.x] === 0) {
+          posScore -= (dCentNow - 6) * 85;
+        }
         const overtakeUnsafe = ourSlots.length >= 4 || thr.totalDmg > 0 || vipEscort.allWounded;
         if (overtakeUnsafe && unitGoalDist && unitGoalDist[tidx] < vipEscort.frontDist && vipEscort.frontDist < 999) {
           posScore -= 620; // never overtake the local frontline!
         }
+      } else if (phase === 'ESCAPE' && !vip && leaderSlot !== NONE && ai.units[leaderSlot].status === Status.Field) {
+        // Non-VIP allies in ESCAPE screen & escort the VIP instead of racing ahead to block the exit or trigger ambushes!
+        const lu = ai.units[leaderSlot];
+        const dVipPrev = manhattan(u.x, u.y, lu.x, lu.y);
+        const dVipNow = manhattan(tx, ty, lu.x, lu.y);
+        if (dVipNow >= 2 && dVipNow <= 4) posScore += 140;
+        else posScore += (dVipPrev - dVipNow) * 45;
       } else if (unitGoalDist && unitGoalDist[tidx] < 0xffff && myDistGoal < 0xffff) {
         // Progress toward goal / wave using exact moveCost Dijkstra (with locked-gate fallback!)
         const progress = myDistGoal - unitGoalDist[tidx];
@@ -1826,11 +1903,13 @@ export function planDirectTurn(
 
           // HARD GUARD: Never kill protected boss or last sandbag while farming!
           if (kills && isProtected) continue;
-          // VIP guard on larger battles: never walk into multi-enemy / heavy-hit / sorcerer melee without a kill!
+          // In ESCAPE phase, VIP must never waste HP on non-lethal counterattacking fights!
+          if (phase === 'ESCAPE' && vip && !kills) continue;
+          // VIP guard on larger battles or zero-sustain squads: never walk into multi-enemy / heavy-hit / sorcerer melee without a kill!
           if (
             vip &&
             !kills &&
-            ourSlots.length >= 4 &&
+            (ourSlots.length >= 4 || (!hasOwnHpItem && !hasHealTactic && aliveEnemies.length >= 4)) &&
             phase !== 'FINISH' &&
             (thr.attackers >= 2 || effThreat >= o.hp * 0.48 || thr.hasControlTactic)
           ) {
@@ -1865,6 +1944,11 @@ export function planDirectTurn(
             });
             counterDmg = rawC * cProb;
             if (rawC >= o.hp * (vip ? 0.62 : phase === 'FINISH' ? 1.05 : 0.96)) continue;
+            // Combined counterattack + enemy-turn follow-up lethality check!
+            if (vip && phase !== 'FINISH' && rawC + effThreat >= o.hp * 0.86) continue;
+            if (!vip && phase === 'COMBAT' && !hasOwnHpItem && !hasHealTactic && rawC + effThreat >= o.hp * 0.92) {
+              continue;
+            }
           }
 
           const rawExp = combatExp(true, o.level, eo.level, kills, es);
@@ -2428,6 +2512,12 @@ export function planDirectTurn(
 
     const evalPlanOneSeed = (acts: DirectAction[], simSeed: number): PlanEval => {
       const sim = cloneWorkingState(buildWorkingState(bs, terrain, items, simSeed), simSeed);
+      const origHpBySlot = new Int32Array(PLAYER_SLOTS);
+      for (const s of ourSlots) {
+        if (sim.ai.units[s].status === Status.Field) {
+          origHpBySlot[s] = sim.ai.officers[sim.ai.units[s].officer].hp;
+        }
+      }
       const deadAllies: number[] = [];
       let vipKilled = false;
       const onLeave = (s: number) => {
@@ -2439,10 +2529,37 @@ export function planDirectTurn(
       };
       for (const a of acts) {
         executeDirectUnit(sim.ai, sim.cs, a, onLeave);
+        // Check immediate escape win
+        if (phase === 'ESCAPE' && isVipSlot(a.slot)) {
+          const vu = sim.ai.units[a.slot];
+          if (vu.status === Status.Field && escapeCells.has(vu.y * sim.ai.width + vu.x)) {
+            return { vipKilled, deadAllies, vipCrit: false, vipMinHpRatio: vipKilled ? 0 : 1, earlyWin: false };
+          }
+        }
+        // Check immediate duel triggers (winning duels remove enemy opponent; ending duels win battle immediately!)
+        for (const d of activeDuels) {
+          const au = sim.ai.units[d.allySlot];
+          const eu = sim.ai.units[d.enemySlot];
+          if (au.status !== Status.Field || eu.status !== Status.Field) continue;
+          if (manhattan(au.x, au.y, eu.x, eu.y) !== 1) continue;
+          if (d.givesDuelExp) unitLeaves(sim.ai, d.enemySlot);
+          if (d.endsBattle && phase !== 'FARM') {
+            return { vipKilled, deadAllies, vipCrit: false, vipMinHpRatio: vipKilled ? 0 : 1, earlyWin: false };
+          }
+        }
       }
       const enemiesAfterOurs: number[] = [];
       for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
         if (sim.ai.units[s].status === Status.Field) enemiesAfterOurs.push(s);
+      }
+      // If battle is already won on player turn (boss defeated or all enemies routed with no exit requirement), no enemy turn occurs!
+      const bossDeadBeforeEnemy =
+        bossSlot !== NONE &&
+        !intel?.routVictoryOnly &&
+        victoryOfficerOnField &&
+        sim.ai.units[bossSlot].status !== Status.Field;
+      if (phase !== 'FARM' && (bossDeadBeforeEnemy || (enemiesAfterOurs.length === 0 && escapeCoords.length === 0))) {
+        return { vipKilled, deadAllies, vipCrit: false, vipMinHpRatio: vipKilled ? 0 : 1, earlyWin: false };
       }
 
       const simCombined = { ...sim.ai, closeup: sim.cs.closeup, officerIds: sim.cs.officerIds };
@@ -2470,6 +2587,21 @@ export function planDirectTurn(
       }
       const bossDeadAfter = bossSlot !== NONE && simCombined.units[bossSlot].status !== Status.Field;
       const earlyWin = phase === 'FARM' && (enemiesAfterAll === 0 || (protectBoss && bossDeadAfter));
+
+      // Zero-sustain non-VIP crit-margin guard: with 0 beans and no healer in COMBAT, dropping below 22% HP after
+      // taking damage leaves the ally 1 crit from death with no way to heal — flag it for verifySafety retreat!
+      if (phase === 'COMBAT' && !hasHealTactic && totalTeamHpItems === 0) {
+        for (const s of ourSlots) {
+          if (isVipSlot(s) || deadAllies.includes(s)) continue;
+          const au = simCombined.units[s];
+          if (au.status !== Status.Field) continue;
+          const ao = simCombined.officers[au.officer];
+          const origHp = origHpBySlot[s];
+          if (ao.hp < origHp && ao.hp * 100 < maxHp(ao) * 22) {
+            deadAllies.push(s);
+          }
+        }
+      }
 
       // Track VIP confusion/critical low HP separately from VIP death!
       let vipCrit = false;
@@ -2625,7 +2757,9 @@ export function planDirectTurn(
         const u = base.ai.units[deadSlot];
         const o = base.ai.officers[u.officer];
         const vipTarget = isVipSlot(deadSlot);
-        const escortRef = vipTarget ? getLocalVipEscort(u, null) : null;
+        const escortRef = vipTarget && phase !== 'ESCAPE' ? getLocalVipEscort(u, null) : null;
+        const vipEscDist = vipTarget && phase === 'ESCAPE' ? getGoalDistForUnit(u) : null;
+        const vipEscCur = vipEscDist ? vipEscDist[u.y * base.ai.width + u.x] : 0xffff;
         const res = reservedDest();
         const curKey = repaired[idx].destY * base.ai.width + repaired[idx].destX;
         res.delete(curKey);
@@ -2647,13 +2781,21 @@ export function planDirectTurn(
           const onEdge = tx === 0 || ty === 0 || tx === base.ai.width - 1 || ty === base.ai.height - 1;
           const onCorner = (tx === 0 || tx === base.ai.width - 1) && (ty === 0 || ty === base.ai.height - 1);
           const escortBonus = escortRef ? -manhattan(tx, ty, escortRef.cx, escortRef.cy) * 35 : 0;
+          const escProgBonus =
+            vipEscDist && vipEscCur < 0xffff && vipEscDist[key] < 0xffff
+              ? (vipEscCur - vipEscDist[key]) * 55 + (escapeCells.has(key) ? 8000 : 0)
+              : 0;
+          const ambPen =
+            phase === 'COMBAT' && ambushCells.has(key) && enemySlots.length >= 2 ? (vipTarget ? 900 : 350) : 0;
           const sc =
             -thr.totalDmg * 5 -
             (vipTarget && thr.maxSingleHit * 1.85 >= o.hp ? 4500 : 0) -
             (vipTarget && thr.hasControlTactic ? 700 : 0) +
             terrainDefence(base.ai.terrain[key]) * 3 +
             (onRecoveryTerrain(base.ai, tx, ty) ? 140 : 0) +
-            escortBonus -
+            escortBonus +
+            escProgBonus -
+            ambPen -
             (onCorner ? 320 : onEdge ? 120 : 0) -
             (blockerSlot !== NONE ? 40 : 0);
           rankedTiles.push({ x: tx, y: ty, sc, thr: thr.totalDmg, blockerSlot });
@@ -2724,7 +2866,11 @@ export function planDirectTurn(
                     const bKey = by * base.ai.width + bx;
                     if (taken.has(bKey)) continue;
                     const bThr = cellIncomingThreat(base.ai, bu, bo, bx, by, baseThreat.enemyReach);
-                    const bSc = -bThr.totalDmg * 2 + terrainDefence(base.ai.terrain[bKey]) * 2;
+                    const bSc =
+                      -bThr.totalDmg * 2 +
+                      terrainDefence(base.ai.terrain[bKey]) * 2 +
+                      (onRecoveryTerrain(base.ai, bx, by) ? 160 : 0) -
+                      manhattan(bx, by, t.x, t.y) * 18;
                     if (bSc > altSc) {
                       altSc = bSc;
                       alt = [bx, by];
