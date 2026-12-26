@@ -490,11 +490,14 @@ function computeExpWeights(
     // Lower-level deployed units gain more EXP per action & catch up to cohort milestones
     if (u.level < avgLv - 1) w += Math.min(0.45, (avgLv - u.level) * 0.14);
     // Support classes below Lv.24 urgently unlock high-tier area tactics (#30/#33)
-    if ((u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) && u.level < 24) w += 0.42;
+    if ((u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) && u.level < 24) w += 0.48;
     // Cavalry below Lv.12 unlock #18 견제 (Lv.8) & #21 격려 (Lv.12) — turns frontliners into +8/turn farmers!
     if (u.cls >= 6 && u.cls <= 8 && u.level < 12) w += 0.22;
-    // Archers below Lv.8 unlock #5 와류 (Lv.6) & scale ranged DPS
-    if (u.cls >= 3 && u.cls <= 5 && u.level < 8) w += 0.22;
+    // Archers below Lv.6 urgently unlock #5 와류 / #1 초열 tactic farming & ranged scaling!
+    if (u.cls >= 3 && u.cls <= 5) {
+      if (u.level < 6) w += 0.42;
+      else if (u.level < 8) w += 0.22;
+    }
     if (prio.has(u.officer)) w += 0.30;
     if (cohortOfficers && cohortOfficers.size > 0) {
       w *= cohortOfficers.has(u.officer) ? 1.35 : 0.45;
@@ -841,12 +844,30 @@ export function planDirectTurn(
     const o = ai.officers[u.officer];
     return castableTactics(o, u.mp, ai.learn).some((t) => t >= 30);
   });
-  const hasFarmTacticNow = ourSlots.some((s) => {
+  const hasAllySupportTacticNow = ourSlots.some((s) => {
     const u = ai.units[s];
     const o = ai.officers[u.officer];
     if (o.cls === CLASS_BAND) return true;
-    return castableTactics(o, u.mp, ai.learn).some((t) => t >= 15);
+    return castableTactics(o, u.mp, ai.learn).some((t) => t >= 21);
   });
+  const hasControlMoraleTacticNow = ourSlots.some((s) => {
+    const u = ai.units[s];
+    const o = ai.officers[u.officer];
+    return castableTactics(o, u.mp, ai.learn).some((t) => t >= 18 && t <= 20);
+  });
+  const hasConfuseTacticNow = ourSlots.some((s) => {
+    const u = ai.units[s];
+    const o = ai.officers[u.officer];
+    return castableTactics(o, u.mp, ai.learn).some((t) => t >= 15 && t <= 17);
+  });
+  const canControlFarmSandbag = (es: number): boolean => {
+    const eu = ai.units[es];
+    if (eu.status !== Status.Field) return false;
+    if (hasControlMoraleTacticNow && !(eu.flags & UnitFlag.Confused) && eu.morale > 45) return true;
+    if (hasConfuseTacticNow && eu.morale > 30) return true;
+    return false;
+  };
+  const hasFarmTacticNow = hasAllySupportTacticNow || enemySlots.some(canControlFarmSandbag);
   let alliedNpcCount = 0;
   for (let s = 0; s < PLAYER_SLOTS; s++) {
     if (!controllable.has(s) && ai.units[s].status === Status.Field) alliedNpcCount++;
@@ -870,7 +891,26 @@ export function planDirectTurn(
     }
   }
 
-  // A recovery-tile enemy is only farmable if we actually have farm tactics, Band, or healers to sustain EXP farming!
+  const hasRangedChipper = ourSlots.some((s) => {
+    const o = ai.officers[ai.units[s].officer];
+    return CLASS_RANGE[o.cls] >= 2 && o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY;
+  });
+  let totalTeamHpItems = 0;
+  for (const s of ourSlots) {
+    const o = ai.officers[ai.units[s].officer];
+    for (const id of o.items) {
+      const h = healingItemSpec(id);
+      if (h && !h.area && (h.kind & 1) !== 0) totalTeamHpItems++;
+    }
+  }
+  const hasRecoveryBossChipSustain = hasRangedChipper || (ourSlots.length >= 2 && totalTeamHpItems >= 3);
+  const hasAoECaster = ourSlots.some((s) => {
+    const u = ai.units[s];
+    const o = ai.officers[u.officer];
+    return castableTactics(o, u.mp, ai.learn).some((t) => t <= 14 && t % 5 >= 3);
+  });
+
+  // A recovery-tile enemy is farmable via tactics/Band/healers OR safe ranged/sustained physical chipping!
   const isRealRecoverySandbag = (es: number): boolean => {
     const eu = ai.units[es];
     if (eu.status !== Status.Field) return false;
@@ -879,12 +919,16 @@ export function planDirectTurn(
   const isFarmableSandbag = (es: number): boolean => {
     const eu = ai.units[es];
     if (eu.status !== Status.Field) return false;
-    if (isRealRecoverySandbag(es) && (hasBandUnit || hasAreaHealNow || hasFarmTacticNow || hasHealTactic)) {
+    const canTacticFarmEs = hasAllySupportTacticNow || canControlFarmSandbag(es);
+    if (
+      isRealRecoverySandbag(es) &&
+      (hasBandUnit || hasAreaHealNow || canTacticFarmEs || hasHealTactic || hasRecoveryBossChipSustain)
+    ) {
       return true;
     }
     if (hasBandUnit && (enemySlots.length <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
     if (hasAreaHealNow && (enemySlots.length <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
-    if (hasFarmTacticNow && (hasHealTactic || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait || (enemySlots.length === 1 && ourSlots.length >= 2))) {
+    if (canTacticFarmEs && (hasHealTactic || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait || (enemySlots.length === 1 && ourSlots.length >= 2))) {
       return true;
     }
     return false;
@@ -925,10 +969,14 @@ export function planDirectTurn(
       if (eu.mode === AiMode.Hold || eu.mode === AiMode.Wait) return true;
       return ourSlots.every((os) => manhattan(ai.units[os].x, ai.units[os].y, eu.x, eu.y) >= 6);
     });
-    // Enter FARM on the last enemy with a sandbag, OR <=2-3 enemies once a Band MP factory is online!
+    // Enter FARM on the last enemy with a sandbag, OR <=2 enemies when passive/far with tactic/ranged farmers, OR <=2-3 with Band!
     if (
       farmCandidates.length > 0 &&
       (enemySlots.length <= 1 ||
+        (enemySlots.length <= 2 &&
+          allPassiveOrFar &&
+          remTurns > finishBuffer + 2 &&
+          (hasFarmTacticNow || hasRangedChipper)) ||
         (hasBandUnit &&
           (enemySlots.length <= 2 ||
             (enemySlots.length <= 3 && allPassiveOrFar && remTurns > finishBuffer + 3))))
@@ -1156,14 +1204,15 @@ export function planDirectTurn(
     const oid = cs.officerIds?.[ai.units[slot].officer] ?? -1;
     const aliveNow = getAliveEnemies();
     for (const d of activeDuels) {
-      if (d.priority) continue; // never defer gate/item/recruit duels!
       const eu = ai.units[d.enemySlot];
       if (eu.status !== Status.Field) continue;
       const eo = ai.officers[eu.officer];
-      // Defer battle-ending duels while other enemies remain, or during FARM, or while boss still has >280 HP to chip!
+      // Never defer non-ending gate/item/recruit duels; DO defer battle-ending recruit/duel events during active FARM!
       const stillFarming = phase === 'FARM' && remTurns > finishBuffer + 1;
+      if (d.priority && !(d.endsBattle && stillFarming)) continue;
       const moreEnemies = aliveNow.length > 1;
-      const canChipLastBoss = hasBandUnit || hasHealTactic || hasFarmTacticNow || ourSlots.length >= 5;
+      const canChipLastBoss =
+        isFarmableSandbag(d.enemySlot) || hasBandUnit || hasHealTactic || hasFarmTacticNow || ourSlots.length >= 5;
       const bossHasChip =
         d.enemySlot === bossSlot &&
         canChipLastBoss &&
@@ -1187,13 +1236,24 @@ export function planDirectTurn(
     return escapeCells.has(y * ai.width + x);
   };
 
+  // Per-step cache of reachable tiles for exact Engine A Last-Hit Auction checks
+  let stepReachCache = new Map<number, [number, number][]>();
+  const getStepReachable = (s: number): [number, number][] => {
+    let r = stepReachCache.get(s);
+    if (!r) {
+      r = reachableTiles(ai, s);
+      stepReachCache.set(s, r);
+    }
+    return r;
+  };
+
   /** Evaluates ALL legal direct actions for one unacted `slot` on current working state. */
   const evaluateUnitCandidates = (slot: number): ScoredCandidate[] => {
     const u = ai.units[slot];
     const o = ai.officers[u.officer];
     const wExp = expWeights.get(slot) ?? 1.0;
     const vip = isVipSlot(slot);
-    const tiles = reachableTiles(ai, slot);
+    const tiles = getStepReachable(slot);
     const castable = castableTactics(o, u.mp, ai.learn);
     const atkRange = CLASS_RANGE[o.cls];
     const atk = attackPower(o, u.morale, ai.items);
@@ -1201,23 +1261,40 @@ export function planDirectTurn(
     const isBand = o.cls === CLASS_BAND;
     const isSupply = o.cls === CLASS_SUPPLY;
     const isCounterClass = CLASS_ATTACK_TYPE[o.cls] === 0;
+    const unitHasAoE = castable.some((t) => t <= 14 && t % 5 >= 3);
     const unactedAllies = remainingUnacted();
 
-    // Check if any lower-level / higher-priority unacted ally can reach & kill enemy `es` for MORE EXP
-    const betterFinisherExists = (es: number): boolean => {
+    // Engine A — Exact Last-Hit Auction: verify whether a higher-priority unacted ally can reach `es`
+    // and actually finish it (accounting for damage & safe reach without self-blocking false negatives)!
+    const betterFinisherExists = (es: number, targetHp?: number): boolean => {
       const eu = ai.units[es];
       const eo = ai.officers[eu.officer];
+      const needHp = targetHp ?? eo.hp;
       const myKillExp = combatExp(true, o.level, eo.level, true, es) * wExp;
+      const eTerr = terrainAt(ai, eu.x, eu.y);
+      const eDef = defencePower(eo, eu.morale, ai.items);
       for (const other of unactedAllies) {
         if (other === slot) continue;
         const ou = ai.units[other];
         const oo = ai.officers[ou.officer];
+        const oRange = CLASS_RANGE[oo.cls];
+        if (oRange === NONE || oo.cls === CLASS_BAND || oo.cls === CLASS_SUPPLY) continue;
         const oW = expWeights.get(other) ?? 1.0;
         const oKillExp = combatExp(true, oo.level, eo.level, true, es) * oW;
         if (oKillExp <= myKillExp + 6) continue;
-        // Quick reachability check (Manhattan <= move + range)
-        const maxReach = movePoints(oo, ai.items) + (CLASS_RANGE[oo.cls] >= 2 ? 2 : 1);
-        if (manhattan(ou.x, ou.y, eu.x, eu.y) <= maxReach) return true;
+        const maxReach = movePoints(oo, ai.items) + (oRange >= 2 ? 2 : 1);
+        if (manhattan(ou.x, ou.y, eu.x, eu.y) > maxReach) continue;
+        // Exact damage check: can `other` finish `es` at needHp (with 15% buffer for variance/chip)?
+        const oDmg = physicalDamage({
+          attack: attackPower(oo, ou.morale, ai.items),
+          defence: eDef,
+          attackerClass: oo.cls,
+          defenderClass: eo.cls,
+          defenderTerrain: eTerr,
+          defenderHp: needHp,
+          counter: false,
+        });
+        if (oDmg >= needHp * 0.85) return true;
       }
       return false;
     };
@@ -1337,7 +1414,7 @@ export function planDirectTurn(
       const eu = ai.units[d.enemySlot];
       if (eu.status !== Status.Field) return false;
       const eo = ai.officers[eu.officer];
-      if (d.priority) return true; // gate/bridge, item reward, or recruit/defect!
+      if (d.priority) return !(d.endsBattle && phase === 'FARM' && remTurns > finishBuffer + 1); // gate/bridge, item reward, or recruit/defect!
       if (d.endsBattle) {
         if (phase === 'FINISH') return !vip || eo.hp <= 280;
         const canFinishBossDuel =
@@ -1486,15 +1563,44 @@ export function planDirectTurn(
           } else if (phase === 'FARM' && !hasHealTactic && !hasBandUnit) {
             posScore -= 90;
           }
-          // Counterattack farming bonus (CLASS_ATTACK_TYPE === 0 on high-defense terrain!)
-          if (isCounterClass && !moraleRoutRisk && safeAfterHit >= maxHp(o) * 0.45 && thr.attackers >= 1 && thr.attackers <= 2) {
-            posScore += 45 + tDef * 1.4;
+          // Engine C — Counter-tank & 5-enemy `+` cluster luring on high-defense terrain!
+          if (isCounterClass && !moraleRoutRisk && safeAfterHit >= maxHp(o) * 0.45 && thr.attackers >= 1 && thr.attackers <= 3) {
+            if (thr.attackers <= 2) {
+              posScore += 45 + tDef * 1.6;
+            }
+            if (!vip && hasAoECaster && phase === 'COMBAT' && aliveEnemies.length >= 4 && (tDef >= 15 || isRecTile)) {
+              let lureCount = 0;
+              for (const es of aliveEnemies) {
+                const eu = ai.units[es];
+                if (eu.mode === AiMode.Hold || eu.mode === AiMode.Wait || (eu.flags & UnitFlag.Confused)) continue;
+                const eo = ai.officers[eu.officer];
+                if (manhattan(tx, ty, eu.x, eu.y) <= movePoints(eo, ai.items) + 1) lureCount++;
+              }
+              if (lureCount >= 2) {
+                posScore += 90 + Math.min(4, lureCount) * 35;
+              }
+            }
           }
         } else {
           // Safe zero-threat bonus for VIP on crowded mid/late maps + wounded rotation
           if (vip && aliveEnemies.length >= 3 && phase !== 'ESCAPE') posScore += 380;
           if (phase !== 'FINISH' && (hpRatio < (vip ? 0.68 : 0.44) || moraleRoutRisk)) {
             posScore += vip ? 340 : 220;
+          }
+          // Engine C — AoE caster parks safely 2..4 tiles behind a forward counter-tank to blast clustered enemies!
+          if (unitHasAoE && phase === 'COMBAT' && aliveEnemies.length >= 4) {
+            for (const os of ourSlots) {
+              if (os === slot || isVipSlot(os)) continue;
+              const ou = ai.units[os];
+              const oo = ai.officers[ou.officer];
+              if (ou.status === Status.Field && CLASS_ATTACK_TYPE[oo.cls] === 0) {
+                const dTank = manhattan(tx, ty, ou.x, ou.y);
+                if (dTank >= 2 && dTank <= 4) {
+                  posScore += 55;
+                  break;
+                }
+              }
+            }
           }
         }
       }
@@ -1521,12 +1627,13 @@ export function planDirectTurn(
       // Band `+` cross MP adjacency & convergence bonus
       posScore += bandBonusAt(tx, ty);
 
-      // FARM pursuit: route farmTankSlot directly to sandbag for controlled scratch, park Band at dist 2..3, and bring #18..#20 into range!
+      // Engine B — FARM pursuit: route farmTankSlot, Band, #18..#20 farmers, AND early ranged/recovery-tile chippers into position!
       if (phase === 'FARM' && sandbagSlot !== NONE && ai.units[sandbagSlot].status === Status.Field) {
         const su = ai.units[sandbagSlot];
         const so = ai.officers[su.officer];
+        const sbOnRec = onRecoveryTerrain(ai, su.x, su.y);
         // Never park a melee counterattacking unit adjacent to a fragile sandbag where counterattack would kill it!
-        if (CLASS_ATTACK_TYPE[o.cls] === 0 && manhattan(tx, ty, su.x, su.y) === 1 && !onRecoveryTerrain(ai, su.x, su.y)) {
+        if (CLASS_ATTACK_TYPE[o.cls] === 0 && manhattan(tx, ty, su.x, su.y) === 1) {
           const ourCounter = physicalDamage({
             attack: atk,
             defence: defencePower(so, su.morale, ai.items),
@@ -1536,7 +1643,7 @@ export function planDirectTurn(
             defenderHp: so.hp,
             counter: true,
           });
-          if (ourCounter >= so.hp * 0.55) {
+          if (Math.ceil(ourCounter * 1.5) >= so.hp * (sbOnRec ? 0.85 : 0.55)) {
             posScore -= 1800;
           }
         }
@@ -1550,6 +1657,13 @@ export function planDirectTurn(
             if (dSb >= 2 && dSb <= 3) posScore += 75;
           } else if (hasControlFarmTactic && !isBand && !isSupply && myDistSandbag > 1 && safeAfterHit >= maxHp(o) * 0.45) {
             posScore += sbProgress * 55;
+          } else if (sbOnRec && !isBand && !isSupply && atkRange >= 2 && dSb >= 2) {
+            // Ranged zero-counter chipper moves into range 2 of recovery-tile boss!
+            if (myDistSandbag > 2) posScore += sbProgress * 65;
+            if (dSb === 2 && thr.totalDmg === 0) posScore += 110;
+          } else if (sbOnRec && !vip && !isBand && !isSupply && !hasBandUnit && !hasHealTactic && safeAfterHit >= maxHp(o) * 0.50) {
+            // Early-game melee chipper closes in on recovery-tile boss!
+            if (myDistSandbag > 1) posScore += sbProgress * 42;
           }
         }
       }
@@ -1724,14 +1838,17 @@ export function planDirectTurn(
           }
           // Don't kill an enemy reserved for a teammate's +100 EXP duel (chip it instead!)
           if (kills && reservedForDuel(es)) continue;
-          // Keep sandbag/protected boss safely alive (higher buffer if allied NPCs could steal the boss kill!)
+          // Engine B — Crit-safe (1.55x) & counter-safe HP floor on protected sandbags / bosses so FARM NEVER ends early!
+          const sbIsRec = isRealRecoverySandbag(es);
           const minKeepHp =
             es === bossSlot && alliedNpcCount > 0 && protectBoss
-              ? Math.max(360, Math.trunc(maxHp(eo) * 0.45))
-              : isFarmableSandbag(es)
-                ? 140
-                : 80;
-          if (isProtected && eo.hp - dmg < minKeepHp) continue;
+              ? Math.max(380, Math.trunc(maxHp(eo) * 0.45))
+              : sbIsRec
+                ? Math.max(240, Math.trunc(maxHp(eo) * 0.32))
+                : isFarmableSandbag(es)
+                  ? Math.max(380, Math.trunc(maxHp(eo) * 0.55))
+                  : 120;
+          if (isProtected && eo.hp - Math.ceil(dmg * 1.55) < minKeepHp) continue;
 
           // Estimate counterattack risk if enemy is counter class (attackType 0) and survives
           let counterDmg = 0;
@@ -1791,8 +1908,8 @@ export function planDirectTurn(
             if (winsBattleNow && !isProtected) {
               sc += 5500;
             }
-            // Last-Hit Auction: penalize overleveled unit stealing kill if a better unacted finisher can reach it!
-            if (phase !== 'FINISH' && betterFinisherExists(es)) {
+            // Engine A — Last-Hit Auction: defer kill when a reachable higher-EXP ally can finish it!
+            if (phase !== 'FINISH' && !winsBattleNow && betterFinisherExists(es)) {
               sc -= 380;
             } else {
               sc += 280 + (es === bossSlot && phase === 'FINISH' ? 2800 : 0);
@@ -1800,24 +1917,25 @@ export function planDirectTurn(
             // Breakthrough bonus in FINISH: kill enemies blocking the pass to bossSlot!
             if (phase === 'FINISH' && es !== bossSlot) sc += 380;
           } else {
-            // Non-lethal hit: reward chipping an enemy down so a low-level ally can finish it!
+            // Non-lethal hit: reward overleveled/high-tier units chipping an enemy down so a lower-level ally can finish it!
             const hpAfter = eo.hp - dmg;
             const isChipSetup =
               !isProtected &&
               hpAfter > 0 &&
               hpAfter <= 380 &&
               o.level >= eo.level &&
-              betterFinisherExists(es);
-            if (isChipSetup) sc += 200;
+              betterFinisherExists(es, hpAfter);
+            if (isChipSetup) sc += 220;
             // Reward focusing boss OR enemies blocking the way in FINISH!
             if (phase === 'FINISH' && es === bossSlot) sc += 820 + dmg * 0.65;
             else if (phase === 'FINISH') sc += 340 + dmg * 0.4;
             else if (es !== bossSlot && activeWaveEnemies.has(es)) sc += 95 + dmg * 0.14;
-            // Reward safe non-lethal boss chip when boss is the last enemy (milks +12..+18 EXP/hit before finish!)
+            // Engine B — Safe FARM chipping on recovery-tile bosses (free ranged +8..16 EXP/turn & rotational melee!)
+            // Conversely, avoid physically grinding down a non-recovery sandbag when zero-damage tactic farming is active!
             if (es === bossSlot && aliveEnemies.length <= 1 && effThreat < o.hp * lethalRatio) {
-              sc += onRecoveryTerrain(ai, eu.x, eu.y) ? 340 : 240;
+              sc += sbIsRec ? (atkRange >= 2 ? 420 : 320) : hasBandUnit || hasAreaHealNow || hasFarmTacticNow ? -240 : 220;
             } else if (phase === 'FARM' && es === sandbagSlot && effThreat < o.hp * lethalRatio) {
-              sc += onRecoveryTerrain(ai, eu.x, eu.y) ? 320 : 160;
+              sc += sbIsRec ? (atkRange >= 2 ? 420 : 280) : hasBandUnit || hasAreaHealNow || hasFarmTacticNow ? -280 : 120;
             }
           }
 
@@ -1880,7 +1998,10 @@ export function planDirectTurn(
               const isProt =
                 (protectBoss && hs === bossSlot) ||
                 (phase === 'FARM' && (hs === sandbagSlot || aliveEnemies.length <= 1));
-              if ((isProt && (kills || ho.hp - est.dmg < 180)) || (kills && reservedForDuel(hs))) {
+              const protFloor = isRealRecoverySandbag(hs)
+                ? Math.max(240, Math.trunc(maxHp(ho) * 0.32))
+                : Math.max(380, Math.trunc(maxHp(ho) * 0.55));
+              if ((isProt && (kills || ho.hp - Math.ceil(est.dmg * 1.35) < protFloor)) || (kills && reservedForDuel(hs))) {
                 violatesProtect = true;
                 break;
               }
@@ -2229,6 +2350,7 @@ export function planDirectTurn(
   // Iteratively select the highest-leverage next unit & action (dynamic AI-chosen execution order!)
   const maxSteps = ourSlots.length;
   for (let step = 0; step < maxSteps; step++) {
+    stepReachCache = new Map();
     const unacted = remainingUnacted();
     if (unacted.length === 0) break;
 
@@ -2247,14 +2369,15 @@ export function planDirectTurn(
       //  1. Emergency heals/saves act FIRST (before wounded allies move/fight)
       //  2. In FARM, small single-stat heals (#21/#24, +12 EXP for Band/Supply) act BEFORE full/area heals!
       //  3. Weak non-lethal chippers act BEFORE heavy hitters/finishers (maximizes hits & EXP per enemy!)
-      //  4. Finishers & AoE casters act next
+      //  4. Highest-EXP-weight finishers act BEFORE lower-weight finishers (Engine A Last-Hit Auction!)
       //  5. Positional moves / support farmers act last
       let orderPrio = best.score;
+      const wSlot = expWeights.get(slot) ?? 1.0;
       if (best.action.kind === DirectKind.Item && best.score >= 1200) orderPrio += 5000;
       else if (best.action.kind === DirectKind.Tactic && best.action.id >= 21 && best.score >= 1400) orderPrio += 4800;
       else if (phase === 'FARM' && best.action.kind === DirectKind.Tactic && (best.action.id === 21 || best.action.id === 24)) orderPrio += 1500;
       else if (best.isChipSetup && phase !== 'FINISH') orderPrio += 1200;
-      else if (best.killsTarget) orderPrio += 650;
+      else if (best.killsTarget) orderPrio += 650 + Math.round(wSlot * 260);
       else if (best.action.kind === DirectKind.Wait) orderPrio -= 400;
 
       if (orderPrio > chosenPriority) {
@@ -2321,8 +2444,6 @@ export function planDirectTurn(
       for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
         if (sim.ai.units[s].status === Status.Field) enemiesAfterOurs.push(s);
       }
-      const bossDead = bossSlot !== NONE && sim.ai.units[bossSlot].status !== Status.Field;
-      const earlyWin = phase === 'FARM' && (enemiesAfterOurs.length === 0 || (protectBoss && bossDead));
 
       const simCombined = { ...sim.ai, closeup: sim.cs.closeup, officerIds: sim.cs.officerIds };
       // Match MAIN.EXE pass 1: tryCure + clear Moved/Acted + actionOrder(false)
@@ -2341,6 +2462,14 @@ export function planDirectTurn(
         if (turnRes.hit) for (const l of turnRes.hit.left) onLeave(l);
         if (turnRes.cast) for (const l of turnRes.cast.left) onLeave(l);
       }
+
+      // Check earlyWin AFTER enemy turn too (catches accidental counterattack kills on sandbag during FARM!)
+      let enemiesAfterAll = 0;
+      for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
+        if (simCombined.units[s].status === Status.Field) enemiesAfterAll++;
+      }
+      const bossDeadAfter = bossSlot !== NONE && simCombined.units[bossSlot].status !== Status.Field;
+      const earlyWin = phase === 'FARM' && (enemiesAfterAll === 0 || (protectBoss && bossDeadAfter));
 
       // Track VIP confusion/critical low HP separately from VIP death!
       let vipCrit = false;
@@ -2406,12 +2535,70 @@ export function planDirectTurn(
     const needRepair =
       phase === 'FINISH'
         ? check.vipKilled || check.vipCrit
-        : check.vipKilled || check.deadAllies.length > 0 || check.vipCrit;
+        : check.vipKilled || check.deadAllies.length > 0 || check.vipCrit || (phase === 'FARM' && check.earlyWin);
     if (needRepair) {
       const base = buildWorkingState(bs, terrain, items, 12345 + bs.turn * 97);
       const baseThreat = computeEnemyThreatMaps(base.ai, enemySlots);
       let repaired = plannedActions.map((a) => ({ ...a }));
       let checkRep = check;
+
+      // Repair Step 0 (Engine B): If FARM plan accidentally kills the sandbag (via crit or counterattack!),
+      // cancel attacks targeting the sandbag from last to first until earlyWin clears!
+      if (phase === 'FARM' && checkRep.earlyWin) {
+        for (let i = repaired.length - 1; i >= 0 && checkRep.earlyWin; i--) {
+          const a = repaired[i];
+          const hitsSandbag =
+            a.kind === DirectKind.Attack ||
+            (a.kind === DirectKind.Tactic && a.id <= 14);
+          if (!hitsSandbag) continue;
+          const trial = repaired.slice();
+          trial[i] = {
+            slot: a.slot,
+            destX: a.destX,
+            destY: a.destY,
+            kind: DirectKind.Wait,
+            id: 0,
+            target: NONE,
+            text: `샌드백 보호 대기 (${a.destX},${a.destY})`,
+          };
+          const ev = evalPlan(trial);
+          if (isPlanBetter(ev, checkRep)) {
+            repaired = trial;
+            checkRep = ev;
+          }
+        }
+        // If sandbag STILL dies via enemy-turn counterattack, step adjacent melee ally 1 tile back!
+        if (checkRep.earlyWin && sandbagSlot !== NONE && base.ai.units[sandbagSlot].status === Status.Field) {
+          const su = base.ai.units[sandbagSlot];
+          const res0 = new Set(repaired.map((a) => a.destY * base.ai.width + a.destX));
+          for (let i = repaired.length - 1; i >= 0 && checkRep.earlyWin; i--) {
+            const a = repaired[i];
+            if (manhattan(a.destX, a.destY, su.x, su.y) !== 1) continue;
+            const tiles0 = reachableTiles(base.ai, a.slot);
+            const safeStep = tiles0.find(
+              ([tx, ty]) =>
+                manhattan(tx, ty, su.x, su.y) >= 2 &&
+                (!res0.has(ty * base.ai.width + tx) || (tx === base.ai.units[a.slot].x && ty === base.ai.units[a.slot].y)),
+            );
+            if (!safeStep) continue;
+            const trial = repaired.slice();
+            trial[i] = {
+              slot: a.slot,
+              destX: safeStep[0],
+              destY: safeStep[1],
+              kind: DirectKind.Wait,
+              id: 0,
+              target: NONE,
+              text: `반격 회피 (${safeStep[0]},${safeStep[1]})`,
+            };
+            const ev = evalPlan(trial);
+            if (isPlanBetter(ev, checkRep)) {
+              repaired = trial;
+              checkRep = ev;
+            }
+          }
+        }
+      }
 
       // Priority list of slots to protect: VIP first if killed or crit, then other dying allies (skip non-VIP in FINISH!)
       const targetsToFix: number[] = [];
