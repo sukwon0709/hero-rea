@@ -936,13 +936,19 @@ export function planDirectTurn(
     return false;
   };
 
+  const leaderMove =
+    leaderSlot !== NONE && ai.units[leaderSlot]?.status === Status.Field
+      ? movePoints(ai.officers[ai.units[leaderSlot].officer], ai.items)
+      : 4;
+  const escapeReachable = leaderDistToEscape <= remTurns * Math.max(2, leaderMove);
+
   const depletedZeroSustainEscape =
     (ourSlots.length <= 1 && enemySlots.length >= 3) ||
     (!hasHealTactic && totalTeamHpItems === 0 && ourSlots.length <= 2 && enemySlots.length >= 4);
 
   const vastlyOutnumberedEscape =
     escapeCoords.length > 0 &&
-    leaderDistToEscape < 999 &&
+    escapeReachable &&
     (depletedZeroSustainEscape ||
       (alliedNpcCount === 0 && ourSlots.length <= 6 && enemySlots.length >= 20) ||
       (Boolean(intel?.routVictoryOnly) &&
@@ -950,12 +956,18 @@ export function planDirectTurn(
           (ourSlots.length <= 5 && enemySlots.length >= 10) ||
           (ourSlots.length <= 6 && enemySlots.length >= 15))));
 
+  const bossNearSquad =
+    bossSlot !== NONE &&
+    ourSlots.length >= 2 &&
+    ourSlots.some((s) => manhattan(ai.units[s].x, ai.units[s].y, ai.units[bossSlot].x, ai.units[bossSlot].y) <= 5);
+
   const bossUnreachableEscape =
     escapeCoords.length > 0 &&
     bossSlot !== NONE &&
+    !bossNearSquad &&
     !(enemySlots.length <= 2 && ourSlots.length >= 3) &&
     remTurns <= finishBuffer &&
-    leaderDistToEscape <= remTurns * 4 &&
+    leaderDistToEscape <= remTurns * Math.max(2, leaderMove - 1) &&
     (ourSlots.length <= 3 || finishBuffer >= remTurns + 3);
 
   const allowFarmNow = allowFarm && victoryOfficerOnField;
@@ -3152,6 +3164,155 @@ export function planDirectTurn(
 
       if (isPlanBetter(checkRep, check)) {
         plannedActions.splice(0, plannedActions.length, ...repaired);
+      }
+    } else if (phase === 'COMBAT' && plannedActions.every((a) => a.kind === DirectKind.Wait)) {
+      // Simulation-Backed Stalemate Breaker:
+      // Static worst-case threat maps assume ALL waiting enemies focus 1 unit simultaneously, causing
+      // healthy squads to freeze doing all-Wait outside clustered waiting enemies. When net progress
+      // toward primaryGoals is <= 0, test safe 1-unit edge-lure (or 2-unit split-aggro push) via exact evalPlan!
+      const base = buildWorkingState(bs, terrain, items, 12345 + bs.turn * 97);
+      let netProgress = 0;
+      for (const a of plannedActions) {
+        const u0 = base.ai.units[a.slot];
+        const gd = getGoalDistForUnit(u0);
+        if (!gd) continue;
+        const d0 = gd[u0.y * base.ai.width + u0.x];
+        const d1 = gd[a.destY * base.ai.width + a.destX];
+        if (d0 < 0xffff && d1 < 0xffff) netProgress += d0 - d1;
+      }
+      if (netProgress <= 0) {
+        const baseThreat = computeEnemyThreatMaps(base.ai, enemySlots);
+        const healthyFighters = plannedActions
+          .map((a, idx) => ({ a, idx, u: base.ai.units[a.slot], o: base.ai.officers[base.ai.units[a.slot].officer] }))
+          .filter(({ a, u, o }) => {
+            if (isVipSlot(a.slot)) return false;
+            if (o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY) return false;
+            if (o.hp * 100 < maxHp(o) * 65) return false;
+            if (onRecoveryTerrain(base.ai, u.x, u.y) && o.hp * 100 < maxHp(o) * 85) return false;
+            return true;
+          });
+        // Only trigger on a TRUE freeze where every healthy frontliner stood completely still (never during kiting!)
+        const trueFreeze =
+          healthyFighters.length > 0 && healthyFighters.every(({ a, u }) => a.destX === u.x && a.destY === u.y);
+        const breakers = trueFreeze
+          ? healthyFighters
+              .slice()
+              .sort((x, y) => {
+                const xDuel = activeDuels.some((d) => d.allySlot === x.a.slot && !d.endsBattle && d.givesDuelExp) ? 1 : 0;
+                const yDuel = activeDuels.some((d) => d.allySlot === y.a.slot && !d.endsBattle && d.givesDuelExp) ? 1 : 0;
+                if (xDuel !== yDuel) return yDuel - xDuel;
+                return y.o.hp - x.o.hp;
+              })
+              .slice(0, 3)
+          : [];
+
+        const squadCx = Math.round(
+          plannedActions.reduce((s, a) => s + a.destX, 0) / Math.max(1, plannedActions.length),
+        );
+        const squadCy = Math.round(
+          plannedActions.reduce((s, a) => s + a.destY, 0) / Math.max(1, plannedActions.length),
+        );
+        const isCleanSafe = (ev: PlanEval) => !ev.vipKilled && ev.deadAllies.length === 0 && !ev.vipCrit;
+        const resDest = new Set(plannedActions.map((a) => a.destY * base.ai.width + a.destX));
+
+        const topAdvanceActsFor = (b: (typeof breakers)[number]): { act: DirectAction; gain: number }[] => {
+          const gd = getGoalDistForUnit(b.u);
+          if (!gd) return [];
+          const curD = gd[b.u.y * base.ai.width + b.u.x];
+          if (curD >= 0xffff) return [];
+          const curKey = b.a.destY * base.ai.width + b.a.destX;
+          const tiles = reachableTiles(base.ai, b.a.slot);
+          const ranked: { tx: number; ty: number; prog: number; rankSc: number }[] = [];
+          for (const [tx, ty] of tiles) {
+            const k = ty * base.ai.width + tx;
+            if (k !== curKey && resDest.has(k)) continue;
+            if (ambushCells.has(k) && enemySlots.length >= 2) continue;
+            if (triggersDeferredEndingDuel(b.a.slot, tx, ty)) continue;
+            if (manhattan(tx, ty, b.u.x, b.u.y) > 3 || manhattan(tx, ty, squadCx, squadCy) > 5) continue;
+            const nd = gd[k];
+            if (nd >= curD) continue;
+            const prog = curD - nd;
+            const thr = cellIncomingThreat(base.ai, b.u, b.o, tx, ty, baseThreat.enemyReach);
+            // Prefer edge-lure tiles (fewest attackers, lowest damage, best terrain) that make real forward progress!
+            const rankSc = -thr.attackers * 600 - thr.totalDmg * 1.5 + terrainDefence(base.ai.terrain[k]) * 6 + prog * 120;
+            ranked.push({ tx, ty, prog, rankSc });
+          }
+          ranked.sort((x, y) => y.rankSc - x.rankSc);
+          const out: { act: DirectAction; gain: number }[] = [];
+          const atkRange = CLASS_RANGE[b.o.cls];
+          for (const r of ranked.slice(0, 5)) {
+            // Check if a non-protected attack is available from this advancing tile
+            if (atkRange !== NONE) {
+              const targs = unitsInRange(base.ai, b.u, atkRange, r.tx, r.ty, false).filter(
+                (es) => !(protectBoss && es === bossSlot),
+              );
+              if (targs.length > 0) {
+                const es = targs[0];
+                out.push({
+                  act: {
+                    slot: b.a.slot,
+                    destX: r.tx,
+                    destY: r.ty,
+                    kind: DirectKind.Attack,
+                    id: 0,
+                    target: es,
+                    text: `선봉 돌파 → ${nameOf(es)}`,
+                  },
+                  gain: r.prog * 100 + 250,
+                });
+              }
+            }
+            out.push({
+              act: {
+                slot: b.a.slot,
+                destX: r.tx,
+                destY: r.ty,
+                kind: DirectKind.Wait,
+                id: 0,
+                target: NONE,
+                text: `선봉 유인 (${r.tx},${r.ty})`,
+              },
+              gain: r.prog * 100,
+            });
+          }
+          return out;
+        };
+
+        let bestBreak: DirectAction[] | null = null;
+        let bestGain = 0;
+        const perBreaker = breakers.map((b) => ({ b, cands: topAdvanceActsFor(b) }));
+        for (const { b, cands } of perBreaker) {
+          for (const c of cands) {
+            if (c.gain <= bestGain) continue;
+            const trial = plannedActions.map((a) => ({ ...a }));
+            trial[b.idx] = c.act;
+            if (isCleanSafe(evalPlan(trial))) {
+              bestBreak = trial;
+              bestGain = c.gain;
+            }
+          }
+        }
+        // Fallback: if 1 lone frontliner gets focus-killed, try 2 healthy frontliners advancing together to split aggro!
+        if (!bestBreak && perBreaker.length >= 2) {
+          const b0 = perBreaker[0];
+          const b1 = perBreaker[1];
+          for (const c0 of b0.cands.slice(0, 2)) {
+            for (const c1 of b1.cands.slice(0, 2)) {
+              if (c0.act.destX === c1.act.destX && c0.act.destY === c1.act.destY) continue;
+              const trial = plannedActions.map((a) => ({ ...a }));
+              trial[b0.b.idx] = c0.act;
+              trial[b1.b.idx] = c1.act;
+              if (isCleanSafe(evalPlan(trial))) {
+                bestBreak = trial;
+                break;
+              }
+            }
+            if (bestBreak) break;
+          }
+        }
+        if (bestBreak) {
+          plannedActions.splice(0, plannedActions.length, ...bestBreak);
+        }
       }
     }
   }
