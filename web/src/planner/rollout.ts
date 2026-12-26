@@ -299,7 +299,7 @@ function rolloutStepOrders(
           });
           continue;
         }
-        // Keep 유비 & VIP safe when hurt, and steer frail supports to heal wounded allies / trail squad rather than melee-charging the boss!
+        // Keep 유비 & VIP safe when hurt instead of marching them into boss counterattacks
         if ((u.slot === bs.leader || u.slot === vipSlot) && ratio(u) < finLeaderMinHp) continue;
         const isSupport = u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY;
         if (isSupport) {
@@ -771,42 +771,74 @@ function rolloutStepOrders(
         }
       }
       // Safe recovery-tile sandbag & pre-duel static boss chip-farming (exact physicalDamage overkill guard):
-      // let 1..2 healthy non-duel fighters safely chip for +8..+16 combatExp without killing the target early!
-      if (foe && chipInfoRoll && chipInfoRoll.target.slot === foe.slot) {
-        const chipEligible = selectSafeChippers(
-          bs,
-          terrain,
-          foe,
-          vipSlot,
-          intel,
-          victorySlot,
-          (x, avail) => inDebuffRangeRoll(x.x, x.y, avail),
+      // let 1..3 healthy non-duel fighters safely chip for +8..+16 combatExp without killing the target early!
+      const chipEligibleRoll =
+        foe && chipInfoRoll && chipInfoRoll.target.slot === foe.slot
+          ? selectSafeChippers(
+              bs,
+              terrain,
+              foe,
+              vipSlot,
+              intel,
+              victorySlot,
+              (x, avail) => inDebuffRangeRoll(x.x, x.y, avail),
+            )
+          : [];
+      if (foe && chipEligibleRoll.some((c) => c.slot === u.slot)) {
+        const canHoldStrike =
+          inPhysicalAttackRange(u, foe) &&
+          !bs.enemies.some((e) => e.slot !== foe.slot && inPhysicalAttackRange(u, e));
+        bySlot.set(
+          u.slot,
+          canHoldStrike
+            ? {
+                slot: u.slot,
+                mode: MODE_HOLD,
+                target: NONE,
+                tx: u.x,
+                ty: u.y,
+                text: `${u.name}: ${chipInfoRoll!.isPreDuelBoss ? '일기토 전 보스 제자리 견제' : '요새 제자리 안전 짤짤이'} → ${foe.name}`,
+              }
+            : {
+                slot: u.slot,
+                mode: MODE_MOVE,
+                target: foe.slot,
+                tx: foe.x,
+                ty: foe.y,
+                text: `${u.name}: ${chipInfoRoll!.isPreDuelBoss ? '일기토 전 보스 견제 파밍' : '요새 안전 짤짤이 파밍'} → ${foe.name}`,
+              },
         );
-        if (chipEligible.some((c) => c.slot === u.slot)) {
-          const canHoldStrike =
-            inPhysicalAttackRange(u, foe) &&
-            !bs.enemies.some((e) => e.slot !== foe.slot && inPhysicalAttackRange(u, e));
-          bySlot.set(
-            u.slot,
-            canHoldStrike
-              ? {
-                  slot: u.slot,
-                  mode: MODE_HOLD,
-                  target: NONE,
-                  tx: u.x,
-                  ty: u.y,
-                  text: `${u.name}: ${chipInfoRoll.isPreDuelBoss ? '일기토 전 보스 제자리 견제' : '요새 제자리 안전 짤짤이'} → ${foe.name}`,
-                }
-              : {
-                  slot: u.slot,
-                  mode: MODE_MOVE,
-                  target: foe.slot,
-                  tx: foe.x,
-                  ty: foe.y,
-                  text: `${u.name}: ${chipInfoRoll.isPreDuelBoss ? '일기토 전 보스 견제 파밍' : '요새 안전 짤짤이 파밍'} → ${foe.name}`,
-                },
-          );
-          continue;
+        continue;
+      }
+      if (
+        foe &&
+        chipInfoRoll &&
+        chipInfoRoll.target.slot === foe.slot &&
+        chipEligibleRoll.length === 0 &&
+        RECOVERY.has(terrain[foe.y * bs.width + foe.x]) &&
+        foe.mode === MODE_WAIT &&
+        foe.morale >= 40
+      ) {
+        const regenStep = Math.trunc(foe.maxTroops / 5);
+        const weakThresh = regenStep * 2;
+        if (foe.troops + regenStep > weakThresh) {
+          const wakeReach = (CLASS_MOVE[foe.cls] ?? 4) + Math.max(1, classReach(foe.cls));
+          if (dist(u, foe) <= wakeReach) {
+            const uCells = reachableCells(u, bs, terrain, occupiedRoll, claimedRoll);
+            const otherCmd = victorySlot !== NONE && victorySlot !== foe.slot ? bs.enemies.find((e) => e.slot === victorySlot) : undefined;
+            const outOfWake =
+              uCells
+                .filter((c) => dist(c, foe) > wakeReach && (!otherCmd || dist(c, otherCmd) >= 2))
+                .sort((a, b) => dist(a, foe) - dist(b, foe))[0] ??
+              uCells
+                .filter((c) => dist(c, foe) > dist(u, foe) && (!otherCmd || dist(c, otherCmd) >= 2))
+                .sort((a, b) => dist(b, foe) - dist(a, foe))[0];
+            if (outOfWake) {
+              claimedRoll.add(outOfWake.idx);
+              bySlot.set(u.slot, { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: outOfWake.x, ty: outOfWake.y, text: `${u.name}: 회복 샌드백 보존 이격` });
+              continue;
+            }
+          }
         }
       }
       if (ratio(u) < 0.72 && foe && (!RECOVERY.has(terrain[u.y * bs.width + u.x]) || dist(u, foe) <= 1)) {
@@ -2648,10 +2680,10 @@ function runSingleRollout(
       if ((isLeader || isVip) && !finalCrunch) {
         if (atk >= 3) posScore -= (atk - 2) * 8_500;
         if (atk >= 2 && haz >= 20) posScore -= atk * 4_000;
-        if (atk >= 2) {
+        if (atk >= 1) {
           const inc = tmap.incomingDamageAt(u, u.x, u.y, idx);
-          if (inc >= u.troops * 0.95) posScore -= 32_000;
-          else if (inc >= u.troops * 0.65) posScore -= 18_000;
+          if (inc >= u.troops * 0.95 && (atk >= 2 || ratio(u) < 0.85)) posScore -= 32_000;
+          else if (atk >= 2 && inc >= u.troops * 0.65) posScore -= 18_000;
         }
         if ((atk >= 1 || sleepAtk >= 1) && endBs.ours.length >= 2) {
           const fighters = endBs.ours.filter(
@@ -2942,13 +2974,26 @@ function runSingleRollout(
             endBs.ours.find((u) => u.slot === snap.leader) ??
             endBs.ours[0];
           if (runner) {
+            const initRunner = snap.units[runner.slot];
+            const initRawExitCost =
+              snap.exitDistMap && initRunner?.status === Status.Field
+                ? snap.exitDistMap[initRunner.y * snap.width + initRunner.x]
+                : EXIT_UNREACHABLE;
             const rawExitCost = snap.exitDistMap ? snap.exitDistMap[runner.y * snap.width + runner.x] : EXIT_UNREACHABLE;
             const reachableExit = !snap.exitDistMap || rawExitCost < EXIT_UNREACHABLE;
             if (reachableExit) {
               const exitDist = rawExitCost < EXIT_UNREACHABLE ? rawExitCost : dist(runner, { x: ecx, y: ecy });
+              const initExitDist =
+                initRawExitCost < EXIT_UNREACHABLE
+                  ? initRawExitCost
+                  : initRunner?.status === Status.Field
+                    ? dist(initRunner, { x: ecx, y: ecy })
+                    : exitDist;
               const effSpeed = Math.max(2, (snap.exitRunnerMove || 4) - 0.5);
-              const escapeTurnsNeeded = Math.ceil(exitDist / effSpeed) + 1;
-              const exitFeasible = escapeTurnsNeeded <= remaining + 1;
+              // Evaluate feasibility from turn-start position so every candidate plan uses the same gate
+              // (prevents a cliff where stepping AWAY from the exit flips exitFeasible=false and drops -exitDist*4500!).
+              const initEscapeTurns = Math.ceil(initExitDist / effSpeed) + 1;
+              const exitFeasible = initEscapeTurns <= remaining + (endCmd ? 1 : 2);
               const squadCollapsed = isCombatCrisis(endPlayerCount, endEnemyCount);
               let exitBlockers = 0;
               for (const e of endBs.enemies) {
@@ -2959,25 +3004,25 @@ function runSingleRollout(
                 !endCmd &&
                 Boolean(intel.routVictoryOnly) &&
                 endEnemyCount >= 4 &&
-                remaining <= Math.max(escapeTurnsNeeded + 3, Math.ceil(endEnemyCount * 1.7));
+                remaining <= Math.max(initEscapeTurns + 3, Math.ceil(endEnemyCount * 1.7));
               const combatTooSlow = endCmd
                 ? endMinWalkCmdDist > remaining * 2.5 + 1 ||
-                  (remaining <= Math.min(6, Math.max(4, escapeTurnsNeeded + 1)) &&
+                  (remaining <= Math.min(6, Math.max(4, initEscapeTurns + 1)) &&
                     ratio(endCmd) > 0.45 &&
                     (endMinWalkCmdDist > remaining * 1.8 || exitBlockers === 0)) ||
                   (remaining <= 3 && ratio(endCmd) > 0.25) ||
                   (squadCollapsed && ratio(endCmd) > 0.35)
                 : squadCollapsed ||
                   routEscapeNow ||
-                  (endEnemyCount >= 2 && remaining <= escapeTurnsNeeded + 2);
+                  (endEnemyCount >= 2 && remaining <= initEscapeTurns + 2);
               const soloExitBlocked = Boolean(endCmd && !squadCollapsed && exitBlockers >= 2 && endMinWalkCmdDist <= remaining * 2.2 + 1);
               if (exitFeasible && (squadCollapsed || (!soloExitBlocked && (routEscapeNow || (inFinish && combatTooSlow))))) {
                 const runnerPullCancel = inFinish
                   ? endCmd
                     ? cmdDistOf(runner) * (ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_600 : 1_250) : 0)
-                    : minEnemyDist(endBs, runner) * (ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 750) : 0)
+                    : walkNearOf(runner) * (ref.some((u) => u.slot === runner.slot) ? (finalCrunch ? 1_100 : 750) : 0)
                   : 0;
-                progressScore += runnerPullCancel - exitDist * 4_500;
+                progressScore += runnerPullCancel + (initExitDist - exitDist) * 4_500;
               } else if (ratio(runner) < 0.65) {
                 // Gentle retreat bias: wounded exit runner retreats toward the exit side instead of opposite map corner!
                 progressScore -= exitDist * 140;
@@ -3157,7 +3202,7 @@ function runSingleRollout(
       strategy.farming &&
       !inFinish &&
       nonBossEnemiesLeft >= 1 &&
-      (healthyTeam || (initSquadHealthy && allyDeaths < 2 && leaderMinHpRatio >= 0.4 && endPlayerCount >= 3));
+      (healthyTeam || (initSquadHealthy && allyDeaths < 2 && endPlayerCount >= 3));
     const skippedTreasures =
       strategy.farming &&
       !inFinish &&
@@ -3173,9 +3218,9 @@ function runSingleRollout(
       remaining >= dynamicFinishTurns + 5 &&
       healthyTeam;
     const canChipBossLater =
-      ((snap.bossOnRecovery && snap.bossStatic && snap.initCmdHpRatio >= 0.4) ||
+      ((snap.bossOnRecovery && snap.bossStatic && snap.initCmdHpRatio >= 0.05) ||
         snap.initChipFarmReady ||
-        (snap.bossStatic && snap.bossDuelDist >= 0 && snap.initCmdHpRatio >= 0.65)) &&
+        (snap.bossStatic && snap.bossDuelDist >= 0 && snap.initCmdHpRatio >= 0.5)) &&
       endPlayerCount >= 2 &&
       snap.initNeedsExpCount >= 1;
     const prematureFarmEnd =
