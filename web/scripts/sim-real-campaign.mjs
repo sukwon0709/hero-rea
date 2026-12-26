@@ -16,7 +16,7 @@
 //     --verbose           Log turn-by-turn diagnostics on failures
 
 import { build } from 'esbuild';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -42,6 +42,7 @@ const routeMode = args.route ?? 'lv99';
 const prepMode = args.prep ?? 'none';
 const aiMode = args.mode ?? 'direct';
 const continueOnFail = args['continue-on-fail'] !== undefined;
+const dumpSelfplayPath = args['dump-selfplay'] ? String(args['dump-selfplay']) : '';
 const verbose = args.verbose !== undefined;
 const trace = args.trace !== undefined;
 const traceBattles = new Set(
@@ -59,17 +60,13 @@ try {
     stdin: {
       contents: `
         export { Playthrough } from './src/native/dev/playthrough.ts';
-        export { EVOLVED_STRATEGY } from './src/commander.ts';
-        export { planTurn, BATTLE_PHASE_LABEL } from './src/planner.ts';
-        export { planDirectTurn } from './src/directplanner.ts';
+        export { planDirectTurn, extractStateValueFeatures } from './src/directplanner.ts';
         export { executeDirectUnit, DirectKind } from './src/direct.ts';
         export { analyzeStageIntel } from './src/stageintel.ts';
-        export { castTactic, useHealingItem, useTacticBookItem } from './src/engine/battle/combat.ts';
         export { maxHp, maxMp, tryCure } from './src/engine/battle/rules.ts';
         export { AiMode, CLASS_BAND, CLASS_SUPPLY, NONE, PLAYER_SLOTS, Status, UNIT_SLOTS, UnitFlag } from './src/engine/battle/types.ts';
         export { rosterOfficers } from './src/engine/state.ts';
         export { factionOf } from './src/native/battle/model.ts';
-        export { tacticBookSpec } from './src/level99.ts';
       `,
       resolveDir: process.cwd(),
       loader: 'ts',
@@ -592,6 +589,7 @@ try {
     let directTactics = 0;
     let directItems = 0;
     let turnLogs = [];
+    const selfplaySamples = [];
 
     const origAiUnit = sc.aiUnit.bind(sc);
     const origLeave = sc.leave.bind(sc);
@@ -654,6 +652,16 @@ try {
 
         const bs = sceneToBattleState(sc, g, seq);
         const intel = m.analyzeStageIntel(bs, g.vm.stage);
+        if (dumpSelfplayPath && bs.ours.length > 0 && bs.enemies.length > 0) {
+          const fv = m.extractStateValueFeatures(bs, sc.b.map.terrain, {
+            stageIntel: intel,
+            items: sc.b.s.items,
+          });
+          selfplaySamples.push({
+            turn: sc.b.info.turn + 1,
+            f: Array.from(fv, (v) => Math.round(v * 10000) / 10000),
+          });
+        }
         const priorityOfficers = bs.ours
           .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98))
           .sort((a, b) => {
@@ -664,124 +672,47 @@ try {
           })
           .slice(0, 4)
           .map((u) => u.officer);
-        if (aiMode === 'direct') {
-          const cohortOfficers = prepMode === 'smart' ? selectLv99Cohort(g.state) : undefined;
-          const dPlan = m.planDirectTurn(bs, sc.b.map.terrain, {
-            stageIntel: intel,
-            items: sc.b.s.items,
-            priorityOfficers,
-            cohortOfficers,
-            allowFarm: true,
-            verifySafety: true,
+        const cohortOfficers = prepMode === 'smart' ? selectLv99Cohort(g.state) : undefined;
+        const dPlan = m.planDirectTurn(bs, sc.b.map.terrain, {
+          stageIntel: intel,
+          items: sc.b.s.items,
+          priorityOfficers,
+          cohortOfficers,
+          allowFarm: true,
+          verifySafety: true,
+        });
+        const ph = dPlan.phase;
+        phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
+
+        const curBattleIdx = battleReports.length + 1;
+        const doTrace = trace || traceBattles.has(curBattleIdx);
+        if (verbose || doTrace) {
+          const extra = doTrace
+            ? ` | acts=[${dPlan.actions.map((a) => `s${a.slot}@(${a.destX},${a.destY}):${a.text}`).join('; ')}] | foes=[${bs.enemies.slice(0, 5).map((e) => `${e.name}(s${e.slot},lv${e.level})@(${e.x},${e.y})hp${e.troops}/${e.maxTroops}`).join(' ')}]`
+            : '';
+          const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${ph}] ${dPlan.summary} | ours=${bs.ours.length} foes=${bs.enemies.length}${extra}`;
+          turnLogs.push(tLine);
+          console.log(tLine);
+        }
+
+        // Execute EVERY planned unit in EXACT AI-chosen action order (100% parity with aiblob.asm v3 + 1cb6:3f32!)
+        for (const act of dPlan.actions) {
+          if (sc.b.info.result) break;
+          const u = sc.units[act.slot];
+          if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
+          const leftSlots = [];
+          const handled = m.executeDirectUnit(sc.b.s, sc.b.s, act, (ls) => {
+            leftSlots.push(ls);
           });
-          const ph = dPlan.phase;
-          phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
-
-          const curBattleIdx = battleReports.length + 1;
-          const doTrace = trace || traceBattles.has(curBattleIdx);
-          if (verbose || doTrace) {
-            const extra = doTrace
-              ? ` | acts=[${dPlan.actions.map((a) => `s${a.slot}@(${a.destX},${a.destY}):${a.text}`).join('; ')}] | foes=[${bs.enemies.slice(0, 5).map((e) => `${e.name}(s${e.slot},lv${e.level})@(${e.x},${e.y})hp${e.troops}/${e.maxTroops}`).join(' ')}]`
-              : '';
-            const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${ph}] ours=${bs.ours.length} foes=${bs.enemies.length} exp+${dPlan.expectedExp} sb=${dPlan.sandbagSlot}${extra}`;
-            turnLogs.push(tLine);
-            console.log(tLine);
-          }
-
-          // Execute EVERY planned unit in EXACT AI-chosen action order (100% parity with aiblob.asm v3 + 1cb6:3f32!)
-          for (const act of dPlan.actions) {
-            if (sc.b.info.result) break;
-            const u = sc.units[act.slot];
-            if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
-            const leftSlots = [];
-            const handled = m.executeDirectUnit(sc.b.s, sc.b.s, act, (ls) => {
-              leftSlots.push(ls);
-            });
-            if (handled) {
-              if (act.kind === m.DirectKind.Tactic) directTactics++;
-              if (act.kind === m.DirectKind.Item) directItems++;
-              u.flags |= m.UnitFlag.Acted;
-              if (leftSlots.length) await sc.leaveAll(leftSlots);
-              if (!sc.b.info.result && sc.units[act.slot].status === m.Status.Field) {
-                await sc.unitEvents(act.slot);
-              }
-              await sc.victoryCheck();
+          if (handled) {
+            if (act.kind === m.DirectKind.Tactic) directTactics++;
+            if (act.kind === m.DirectKind.Item) directItems++;
+            u.flags |= m.UnitFlag.Acted;
+            if (leftSlots.length) await sc.leaveAll(leftSlots);
+            if (!sc.b.info.result && sc.units[act.slot].status === m.Status.Field) {
+              await sc.unitEvents(act.slot);
             }
-          }
-        } else {
-          const plan = m.planTurn(bs, sc.b.map.terrain, m.EVOLVED_STRATEGY, {
-            maxEvaluations: maxEvals,
-            maxDepth,
-            stageIntel: intel,
-            items: sc.b.s.items,
-            priorityOfficers,
-            skipFinalShootout: true,
-          });
-
-          const ph = plan.phase ?? 'NONE';
-          phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
-
-          const curBattleIdx = battleReports.length + 1;
-          const doTrace = trace || traceBattles.has(curBattleIdx);
-          if (verbose || doTrace) {
-            const extra = doTrace
-              ? ` | dead=${plan.best.avgAllyDeaths ?? 0} | acts=[${plan.actions.map((a) => `${a.slot}:#${a.tactic}->${a.target}`).join(',')}] | ord=[${plan.orders.map((o) => `${o.slot}:${o.text}`).slice(0, 6).join('; ')}] | ours=[${bs.ours.map((u) => `${u.name}(s${u.slot},lv${u.level},mp${u.mp})@(${u.x},${u.y})hp${Math.round((u.troops * 100) / Math.max(1, u.maxTroops))}%`).join(' ')}] | foes=[${bs.enemies.slice(0, 4).map((e) => `${e.name}@(${e.x},${e.y})hp${Math.round((e.troops * 100) / Math.max(1, e.maxTroops))}%m${e.mode}`).join(' ')}]`
-              : '';
-            const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${m.BATTLE_PHASE_LABEL[ph] ?? ph}] ours=${bs.ours.length} foes=${bs.enemies.length} act=${plan.actions.length} itm=${plan.itemActions.length} lhp=${Math.round((plan.best.worstLeaderMinHpRatio ?? 0) * 100)}% exp+${Math.round(plan.best.avgExp ?? 0)}${extra}`;
-            turnLogs.push(tLine);
-            console.log(tLine);
-          }
-
-          // 1) Apply Classic DOS direct itemActions
-          for (const ia of plan.itemActions) {
-            if (sc.b.info.result) break;
-            const u = sc.units[ia.slot];
-            if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
-            const res = m.tacticBookSpec(ia.itemId)
-              ? m.useTacticBookItem(sc.b.s, ia.slot, ia.itemIdx, ia.target)
-              : m.useHealingItem(sc.b.s, ia.slot, ia.itemIdx, ia.target);
-            if (res.ok) {
-              directItems++;
-              u.flags |= m.UnitFlag.Acted;
-              if (res.left.length) await sc.leaveAll(res.left);
-              await sc.victoryCheck();
-            }
-          }
-
-          // 2) Apply Classic DOS direct tactic actions (exact aiblob.asm morale >= 1 clamp parity)
-          for (const a of plan.actions) {
-            if (sc.b.info.result) break;
-            const u = sc.units[a.slot];
-            if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
-            const isMoraleDrop = a.tactic >= 18 && a.tactic <= 20;
-            const tgt = a.target !== m.NONE && a.target < m.UNIT_SLOTS ? sc.units[a.target] : null;
-            const savedMorale = tgt ? tgt.morale : 0;
-            const wasConfused = tgt ? (tgt.flags & m.UnitFlag.Confused) !== 0 : false;
-            const res = m.castTactic(sc.b.s, a.slot, a.tactic, a.target);
-            if (res.ok) {
-              directTactics++;
-              let leftSlots = res.left;
-              if (tgt && isMoraleDrop && savedMorale > 0 && !wasConfused) {
-                if (tgt.morale < 1) tgt.morale = 1;
-                tgt.flags &= ~m.UnitFlag.Confused;
-                leftSlots = leftSlots.filter((ls) => ls !== a.target);
-              }
-              u.flags |= m.UnitFlag.Acted;
-              if (leftSlots.length) await sc.leaveAll(leftSlots);
-              await sc.victoryCheck();
-            }
-          }
-
-          // 3) Apply orders to remaining player units
-          if (!sc.b.info.result) {
-            for (const ord of plan.orders) {
-              const u = sc.units[ord.slot];
-              if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
-              u.mode = ord.mode;
-              u.target = ord.target;
-              u.tx = ord.tx;
-              u.ty = ord.ty;
-            }
+            await sc.victoryCheck();
           }
         }
       }
@@ -835,6 +766,14 @@ try {
         phases: phaseCounts,
       };
       battleReports.push(report);
+      if (dumpSelfplayPath && selfplaySamples.length > 0) {
+        const battleKey = `${prepMode}:${seed}:b${report.idx}:m${report.map}`;
+        const y = wonByAi ? 1 : 0;
+        const lines = selfplaySamples.map((sp) =>
+          JSON.stringify({ battleKey, seed, prep: prepMode, idx: report.idx, turn: sp.turn, y, f: sp.f }),
+        );
+        appendFileSync(dumpSelfplayPath, lines.join('\n') + '\n', 'utf8');
+      }
       const statusStr = wonByAi ? 'WIN ' : `FAIL(${aiFailedReason})`;
       const phStr = Object.entries(phaseCounts)
         .map(([k, v]) => `${k}:${v}`)

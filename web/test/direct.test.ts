@@ -647,4 +647,392 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(act).toBeDefined();
     expect(act!.destX + act!.destY).toBeGreaterThan(vip.x + vip.y);
   });
+
+  it('extractValueFeatures and evaluateValueModel produce finite bounded probabilities', async () => {
+    const { extractValueFeatures, evaluateValueModel, VALUE_FEATURE_DIM, VALUE_HIDDEN_DIM } = await import('../src/valuefunc');
+    const winning = extractValueFeatures({
+      aliveOurs: 6,
+      initOurs: 6,
+      aliveEnemies: 2,
+      initEnemies: 8,
+      allyPower: 1800,
+      enemyPower: 400,
+      upcomingReinforcements: 0,
+      allyConcaveHpAvg: 0.95,
+      allyLossFrac: 0,
+      enemyKilledFrac: 0.75,
+      enemyHpRemovedFrac: 0.8,
+      hasBoss: 1,
+      bossHpRatio: 0.3,
+      isRoutOnly: 0,
+      vipHpRatio: 1.0,
+      vipMinHpRatio: 0.95,
+      vipThreatRatio: 0,
+      vipAttackers: 0,
+      vipOpenExits: 4,
+      vipDistToEscorts: 2,
+      vipLevelAdvantage: 0.4,
+      remTurns: 18,
+      estFinishTurns: 3,
+      totalTeamHpItems: 8,
+      avgTerrainDef: 15,
+      squadCohesion: 0.9,
+      hasEscapeExit: 0,
+      escapeTurnsNeeded: 999,
+    });
+    expect(winning.length).toBe(VALUE_FEATURE_DIM);
+    for (const v of winning) expect(Number.isFinite(v)).toBe(true);
+    expect(winning[2]).toBeGreaterThan(0.5); // strong positive Lanchester balance
+
+    const losing = extractValueFeatures({
+      aliveOurs: 2,
+      initOurs: 6,
+      aliveEnemies: 16,
+      initEnemies: 16,
+      allyPower: 300,
+      enemyPower: 3600,
+      upcomingReinforcements: 12,
+      allyConcaveHpAvg: 0.4,
+      allyLossFrac: 0.67,
+      enemyKilledFrac: 0,
+      enemyHpRemovedFrac: 0.05,
+      hasBoss: 0,
+      bossHpRatio: 0,
+      isRoutOnly: 1,
+      vipHpRatio: 0.3,
+      vipMinHpRatio: 0.25,
+      vipThreatRatio: 1.4,
+      vipAttackers: 3,
+      vipOpenExits: 1,
+      vipDistToEscorts: 7,
+      vipLevelAdvantage: -0.5,
+      remTurns: 5,
+      estFinishTurns: 20,
+      totalTeamHpItems: 0,
+      avgTerrainDef: 0,
+      squadCohesion: 0.1,
+      hasEscapeExit: 1,
+      escapeTurnsNeeded: 10,
+    });
+    expect(losing[3]).toBeLessThan(-0.7); // overwhelming reinforcement balance
+
+    // Untrained model returns neutral 0.5
+    const untrained = {
+      trained: false,
+      samples: 0,
+      valBrier: 0.25,
+      valAcc: 0.5,
+      w1: new Array(VALUE_HIDDEN_DIM * VALUE_FEATURE_DIM).fill(0),
+      b1: new Array(VALUE_HIDDEN_DIM).fill(0),
+      w2: new Array(VALUE_HIDDEN_DIM).fill(0),
+      b2: 0,
+    };
+    expect(evaluateValueModel(winning, untrained)).toBe(0.5);
+
+    // Trained model with positive Lanchester weight scores winning state higher than losing state
+    const w1 = new Array(VALUE_HIDDEN_DIM * VALUE_FEATURE_DIM).fill(0);
+    w1[2] = 1.5; // hidden unit 0 reads Lanchester balance f[2]
+    const w2 = new Array(VALUE_HIDDEN_DIM).fill(0);
+    w2[0] = 2.0;
+    const trained = { ...untrained, trained: true, w1, w2 };
+    const pWin = evaluateValueModel(winning, trained);
+    const pLoss = evaluateValueModel(losing, trained);
+    expect(pWin).toBeGreaterThan(0.7);
+    expect(pLoss).toBeLessThan(0.3);
+    expect(pWin).toBeGreaterThan(pLoss);
+
+    // Self-play trained production VALUE_MODEL also ranks winning state well above losing state
+    const { VALUE_MODEL } = await import('../src/valuefunc');
+    expect(VALUE_MODEL.trained).toBe(true);
+    expect(VALUE_MODEL.valBrier).toBeLessThan(0.2);
+    expect(evaluateValueModel(winning)).toBeGreaterThan(evaluateValueModel(losing) + 0.3);
+  });
+
+  it('protects defect (아군 전향) target from being killed by teammates while VIP approaches to recruit', async () => {
+    const { planDirectTurn } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const bySlot = new Map();
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 2,
+      y: 5,
+      target: NONE,
+      tx: 2,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 700,
+      maxTroops: 700,
+      cls: 0,
+      level: 8,
+      exp: 0,
+      lead: 82,
+      force: 76,
+      intel: 80,
+      mp: 10,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const ally = {
+      slot: 1,
+      officer: 1,
+      name: '관우',
+      x: 4,
+      y: 4,
+      target: NONE,
+      tx: 4,
+      ty: 4,
+      mode: AiMode.AttackNearest,
+      morale: 95,
+      troops: 900,
+      maxTroops: 900,
+      cls: 6,
+      level: 12,
+      exp: 0,
+      lead: 95,
+      force: 98,
+      intel: 80,
+      mp: 10,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    // Low-HP defect target adjacent to 관우; if 관우 attacks, it kills the recruitable officer!
+    const defectTarget = {
+      slot: PLAYER_SLOTS,
+      officer: 99,
+      name: '동량',
+      x: 4,
+      y: 5,
+      target: NONE,
+      tx: 4,
+      ty: 5,
+      mode: AiMode.Hold,
+      morale: 75,
+      troops: 120,
+      maxTroops: 700,
+      cls: 0,
+      level: 7,
+      exp: 0,
+      lead: 65,
+      force: 70,
+      intel: 55,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const otherEnemy = {
+      slot: PLAYER_SLOTS + 1,
+      officer: 105,
+      name: '적병',
+      x: 7,
+      y: 5,
+      target: NONE,
+      tx: 7,
+      ty: 5,
+      mode: AiMode.Hold,
+      morale: 70,
+      troops: 600,
+      maxTroops: 600,
+      cls: 0,
+      level: 7,
+      exp: 0,
+      lead: 60,
+      force: 65,
+      intel: 50,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    bySlot.set(0, vip);
+    bySlot.set(1, ally);
+    bySlot.set(PLAYER_SLOTS, defectTarget);
+    bySlot.set(PLAYER_SLOTS + 1, otherEnemy);
+
+    const bs = {
+      seq: 21,
+      map: 0,
+      turn: 4,
+      turnLimit: 30,
+      width: 10,
+      height: 10,
+      ours: [vip, ally],
+      enemies: [defectTarget, otherEnemy],
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+
+    const plan = planDirectTurn(bs, new Uint8Array(100), {
+      verifySafety: true,
+      stageIntel: {
+        duels: [],
+        adjEvents: [{ actorOfficer: 0, enemyOfficer: 99, kind: 'defect' }],
+        exits: [],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: null,
+        hasCombatVictory: true,
+        routVictoryOnly: true,
+      } as never,
+    });
+
+    const allyAct = plan.actions.find((a) => a.slot === 1);
+    const vipAct = plan.actions.find((a) => a.slot === 0);
+    expect(allyAct).toBeDefined();
+    expect(vipAct).toBeDefined();
+    // 관우 must NOT kill the recruitable defect officer
+    expect(allyAct!.kind === DirectKind.Attack && allyAct!.target === PLAYER_SLOTS).toBe(false);
+    // 유비 should move adjacent to (4,5) to trigger the defection
+    const vipDist = Math.abs(vipAct!.destX - defectTarget.x) + Math.abs(vipAct!.destY - defectTarget.y);
+    expect(vipDist).toBe(1);
+  });
+
+  it('reinforcement-aware macro playout escapes when scheduled massive reinforcements overwhelm squad', async () => {
+    const { planDirectTurn } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const bySlot = new Map();
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 4,
+      y: 2,
+      target: NONE,
+      tx: 4,
+      ty: 2,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: 550,
+      maxTroops: 550,
+      cls: 0,
+      level: 5,
+      exp: 0,
+      lead: 78,
+      force: 72,
+      intel: 75,
+      mp: 10,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const ally = {
+      slot: 1,
+      officer: 1,
+      name: '호위',
+      x: 5,
+      y: 3,
+      target: NONE,
+      tx: 5,
+      ty: 3,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: 600,
+      maxTroops: 600,
+      cls: 0,
+      level: 6,
+      exp: 0,
+      lead: 75,
+      force: 78,
+      intel: 60,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    bySlot.set(0, vip);
+    bySlot.set(1, ally);
+    const enemies = [];
+    for (let i = 0; i < 6; i++) {
+      const e = {
+        slot: PLAYER_SLOTS + i,
+        officer: 120 + i,
+        name: `강적${i}`,
+        x: 6 + (i % 3),
+        y: 5 + Math.floor(i / 3),
+        target: NONE,
+        tx: 6,
+        ty: 5,
+        mode: AiMode.AttackNearest,
+        morale: 95,
+        troops: 1100,
+        maxTroops: 1100,
+        cls: 6,
+        level: 14,
+        exp: 0,
+        lead: 88,
+        force: 90,
+        intel: 65,
+        mp: 0,
+        flags: 0,
+        items: new Array(8).fill(NONE),
+      };
+      bySlot.set(e.slot, e);
+      enemies.push(e);
+    }
+
+    const bs = {
+      seq: 22,
+      map: 99,
+      turn: 0,
+      turnLimit: 30,
+      width: 12,
+      height: 12,
+      ours: [vip, ally],
+      enemies,
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+
+    const plan = planDirectTurn(bs, new Uint8Array(144), {
+      verifySafety: true,
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [{ officer: 0, x1: 0, y1: 0, x2: 0, y2: 0, teamBonusExp: 0 }],
+        ambushes: [
+          {
+            kind: 'turn',
+            officer: -1,
+            x1: 0,
+            y1: 0,
+            x2: 0,
+            y2: 0,
+            turn: 2,
+            spawnCount: 12,
+            spawnCoords: [
+              [6, 2],
+              [7, 2],
+              [8, 2],
+              [6, 3],
+              [7, 3],
+              [8, 3],
+              [6, 4],
+              [7, 4],
+            ],
+          },
+        ],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: null,
+        hasCombatVictory: true,
+        routVictoryOnly: true,
+        preferredVictory: 'combat-team-exp',
+      } as never,
+    });
+
+    const vipAct = plan.actions.find((a) => a.slot === 0);
+    expect(vipAct).toBeDefined();
+    // VIP moves toward the (0,0) exit instead of charging into the overwhelming reinforcement trap
+    expect(vipAct!.destX + vipAct!.destY).toBeLessThan(vip.x + vip.y);
+    const pkt = directOrderFile(bs.seq, plan.actions);
+    expect(pkt.length).toBeLessThanOrEqual(93);
+  });
 });

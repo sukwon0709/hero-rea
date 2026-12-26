@@ -236,80 +236,6 @@ body.play .header-actions {
   flex-wrap: wrap;
 }
 
-/* Startup Code Helper Bar */
-body.play .codehelp {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 5px 14px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
-  font-size: 13px;
-  flex-shrink: 0;
-}
-body.play .codehelp-label {
-  color: var(--muted);
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-body.play .codehelp-label b { color: var(--fg); font-weight: 600; }
-body.play .codehelp .keys {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex-wrap: wrap;
-}
-body.play .codehelp .keys button {
-  font: 600 13px/1 inherit;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  color: var(--fg);
-  transition: border-color 120ms ease, background-color 120ms ease;
-}
-body.play .codehelp .keys button:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-body.play .codehelp-out {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 10px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  height: 26px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-body.play .codehelp .picked {
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: 2px;
-  min-width: 3.4em;
-  text-align: center;
-  white-space: nowrap;
-}
-body.play .codehelp .arrow { color: var(--muted); font-size: 12px; }
-body.play .codehelp .code {
-  font-size: 14px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--accent);
-  min-width: 2.8em;
-  white-space: nowrap;
-}
-body.play .codehelp .codeclose { margin-left: auto; }
-
 /* Unified AI Control Bar */
 body.play .customai {
   position: relative;
@@ -480,17 +406,6 @@ body.play .ui-tab-icon {
   font-weight: 700;
   color: var(--muted);
 }
-body.play .aistrategy-pill {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--accent);
-  background: var(--accent-soft);
-  padding: 1px 6px;
-  border-radius: 999px;
-  max-width: 110px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 body.play .ailog-count {
   font-size: 11px;
   font-weight: 700;
@@ -517,11 +432,6 @@ body.play .ai-drawer {
   flex-direction: column;
   gap: 10px;
 }
-body.play .drawer-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
 body.play .drawer-head {
   display: flex;
   align-items: center;
@@ -535,86 +445,10 @@ body.play .drawer-title {
   color: var(--muted);
   letter-spacing: 0.01em;
 }
-body.play .drawer-summary {
-  font-size: 12.5px;
-  color: var(--fg);
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 2px 8px;
-}
 body.play .drawer-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-body.play .airow {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-body.play .ai-divider {
-  width: 1px;
-  height: 18px;
-  background: var(--border);
-  margin: 0 2px;
-}
-body.play .aiprompt {
-  width: 100%;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--panel);
-  color: var(--fg);
-  font: 13px/1.45 inherit;
-  resize: vertical;
-  min-height: 52px;
-}
-body.play .aikey {
-  flex: 1 1 240px;
-  min-width: 0;
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--panel);
-  color: var(--fg);
-  font: 12.5px/1 inherit;
-}
-body.play .aistatus {
-  font-size: 12.5px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--fg);
-}
-body.play .aistatus:empty { display: none; }
-
-body.play .aidetails summary,
-body.play .aidetails-sub summary {
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  user-select: none;
-  padding: 2px 0;
-  list-style-position: inside;
-}
-body.play .aidetails summary:hover,
-body.play .aidetails-sub summary:hover { color: var(--fg); }
-body.play .aisettings,
-body.play .aijson {
-  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 8px 10px;
-  margin: 4px 0 0;
-  max-height: 150px;
-  overflow: auto;
-  white-space: pre-wrap;
 }
 
 /* Command Log Drawer */
@@ -655,163 +489,8 @@ body.play .help-list {
 }
 body.play .help-list b { color: var(--fg); font-weight: 600; }
 
-/* 2099+ Extreme Leveling Coach Drawer */
-body.play .aicoach-pill {
-  font-size: 11px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--accent);
-  background: var(--accent-soft);
-  padding: 1px 6px;
-  border-radius: 999px;
-}
-body.play .ui-tab.is-active .aicoach-pill {
-  background: var(--accent);
-  color: #fff;
-}
-body.play .coach-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-body.play .coach-metric {
-  font-size: 12px;
-  padding: 3px 8px;
-  border-radius: 6px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  color: var(--muted);
-}
-body.play .coach-metric b {
-  color: var(--fg);
-  font-weight: 600;
-}
-body.play .coach-roster {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 6px;
-}
-body.play .coach-empty {
-  grid-column: 1 / -1;
-  font-size: 12.5px;
-  color: var(--muted);
-  background: var(--panel);
-  border: 1px dashed var(--border);
-  border-radius: 8px;
-  padding: 12px;
-  text-align: center;
-}
-body.play .coach-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  font-size: 12px;
-}
-body.play .coach-row.is-pinned {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-body.play .coach-row.is-yielding {
-  opacity: 0.8;
-}
-body.play .coach-pin {
-  flex: 0 0 auto;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-}
-body.play .coach-pin:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-body.play .coach-pin.is-pinned {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-body.play .coach-row-main {
-  min-width: 0;
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-body.play .coach-row-top {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px;
-}
-body.play .coach-name {
-  font-weight: 600;
-  color: var(--fg);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-body.play .coach-lv {
-  font-variant-numeric: tabular-nums;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11.5px;
-  color: var(--fg);
-}
-body.play .coach-row-sub {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--muted);
-}
-body.play .coach-tag {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-body.play .coach-tips {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-body.play .coach-tips:empty { display: none; }
-body.play .coach-tip {
-  font-size: 12px;
-  padding: 5px 9px;
-  border-radius: 6px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--fg);
-}
-body.play .coach-branches {
-  margin-top: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-body.play .coach-branch {
-  font-size: 12px;
-  padding: 6px 9px;
-  border-radius: 6px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  color: var(--muted);
-}
-body.play .coach-branch b { color: var(--fg); }
-
 /* ── Mobile Touch Controls & Immersive Fullscreen Mode ───────────────────── */
 body.play.is-immersive .play-header,
-body.play.is-immersive .codehelp,
 body.play.is-immersive .customai {
   display: none !important;
 }
@@ -950,8 +629,7 @@ body.play .dpad-down { grid-column: 2; grid-row: 3; }
     scrollbar-width: none;
   }
   body.play .play-header::-webkit-scrollbar,
-  body.play .ai-toolbar::-webkit-scrollbar,
-  body.play .codehelp::-webkit-scrollbar { display: none; }
+  body.play .ai-toolbar::-webkit-scrollbar { display: none; }
   body.play .header-left,
   body.play .header-actions {
     flex-wrap: nowrap;
@@ -982,21 +660,6 @@ body.play .dpad-down { grid-column: 2; grid-row: 3; }
   body.play .ai-toolbar .ui-tab-icon {
     padding: 0;
   }
-  body.play .codehelp {
-    padding: 5px max(8px, env(safe-area-inset-right)) 5px max(8px, env(safe-area-inset-left));
-    gap: 6px;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  body.play .codehelp .keys { flex-wrap: nowrap; flex-shrink: 0; }
-  body.play .codehelp .keys button {
-    width: 32px;
-    height: 32px;
-    font-size: 14px;
-    touch-action: manipulation;
-  }
-  body.play .codehelp .ui-btn { flex-shrink: 0; }
   /* Overlay drawers on phones/landscape so the DOS canvas is never crushed to 0px */
   body.play .ai-drawer {
     position: absolute;
