@@ -102,7 +102,7 @@ describe('custom-AI bridge code', () => {
     expect(AI_BLOB.length).toBeLessThan(bin.length);
     expect(bin.subarray(0, AI_BLOB.length)).toEqual(AI_BLOB);
     expect(bin.subarray(AI_BLOB.length).every((b) => b === 0)).toBe(true);
-    expect(bin.length).toBeLessThanOrEqual(0x7c0); // room at image 0000:a9a0
+    expect(bin.length).toBeLessThanOrEqual(0x2000); // 8 KB block allocated via DOS INT 21h AH=48h
   });
 
   it('keeps Classic DOS AIORDER.BIN packets strictly <= MAX_PKT (543 B) and never emits ghost-prone preMoves', async () => {

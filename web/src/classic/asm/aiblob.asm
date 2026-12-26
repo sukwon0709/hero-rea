@@ -1,5 +1,5 @@
-; Custom-AI bridge routine for Classic mode (loaded from file AI to image 0000:a9a0 by hook.asm).
-; Assemble: nasm -f bin aiblob.asm -o aiblob.bin  (total size incl. buf MUST be <= 0x7c0 = 1984 B)
+; Custom-AI bridge routine for Classic mode (loaded from file AI into an 8 KB DOS AH=48h block by hook.asm).
+; Assemble: nasm -f bin aiblob.asm -o aiblob.bin  (total size incl. buf MUST be <= 0x2000 = 8192 B)
 ;
 ; Two entry points dispatched via AL:
 ;   AL == 0 (from 1cb6:3f8e via stub at 1cb6:418f, right after 1cb6:3e12 actionOrder):

@@ -652,19 +652,18 @@ describe('DirectAction v3 protocol & executor', () => {
     const { extractValueFeatures, evaluateValueModel, VALUE_FEATURE_DIM, VALUE_HIDDEN_DIM } = await import('../src/valuefunc');
     const winning = extractValueFeatures({
       aliveOurs: 6,
-      initOurs: 6,
       aliveEnemies: 2,
-      initEnemies: 8,
       allyPower: 1800,
       enemyPower: 400,
       upcomingReinforcements: 0,
       allyConcaveHpAvg: 0.95,
-      allyLossFrac: 0,
-      enemyKilledFrac: 0.75,
-      enemyHpRemovedFrac: 0.8,
+      enemyConcaveHpAvg: 0.35,
+      criticallyLowAllyFrac: 0,
+      threatenedAllyFrac: 0,
       hasBoss: 1,
       bossHpRatio: 0.3,
       isRoutOnly: 0,
+      bossOnRecoveryTerrain: 0,
       vipHpRatio: 1.0,
       vipMinHpRatio: 0.95,
       vipThreatRatio: 0,
@@ -679,6 +678,13 @@ describe('DirectAction v3 protocol & executor', () => {
       squadCohesion: 0.9,
       hasEscapeExit: 0,
       escapeTurnsNeeded: 999,
+      teamLevelAdvantage: 0.35,
+      totalAllyMp: 120,
+      healerAliveFrac: 0.33,
+      confusedEnemyFrac: 0.5,
+      confusedAllyFrac: 0,
+      avgDistToObjective: 3,
+      activeUnresolvedEvents: 0,
     });
     expect(winning.length).toBe(VALUE_FEATURE_DIM);
     for (const v of winning) expect(Number.isFinite(v)).toBe(true);
@@ -686,19 +692,18 @@ describe('DirectAction v3 protocol & executor', () => {
 
     const losing = extractValueFeatures({
       aliveOurs: 2,
-      initOurs: 6,
       aliveEnemies: 16,
-      initEnemies: 16,
       allyPower: 300,
       enemyPower: 3600,
       upcomingReinforcements: 12,
       allyConcaveHpAvg: 0.4,
-      allyLossFrac: 0.67,
-      enemyKilledFrac: 0,
-      enemyHpRemovedFrac: 0.05,
+      enemyConcaveHpAvg: 0.95,
+      criticallyLowAllyFrac: 0.5,
+      threatenedAllyFrac: 1.0,
       hasBoss: 0,
       bossHpRatio: 0,
       isRoutOnly: 1,
+      bossOnRecoveryTerrain: 0,
       vipHpRatio: 0.3,
       vipMinHpRatio: 0.25,
       vipThreatRatio: 1.4,
@@ -713,6 +718,13 @@ describe('DirectAction v3 protocol & executor', () => {
       squadCohesion: 0.1,
       hasEscapeExit: 1,
       escapeTurnsNeeded: 10,
+      teamLevelAdvantage: -0.45,
+      totalAllyMp: 5,
+      healerAliveFrac: 0,
+      confusedEnemyFrac: 0,
+      confusedAllyFrac: 0.5,
+      avgDistToObjective: 14,
+      activeUnresolvedEvents: 2,
     });
     expect(losing[3]).toBeLessThan(-0.7); // overwhelming reinforcement balance
 
@@ -744,7 +756,14 @@ describe('DirectAction v3 protocol & executor', () => {
     // Self-play trained production VALUE_MODEL also ranks winning state well above losing state
     const { VALUE_MODEL } = await import('../src/valuefunc');
     expect(VALUE_MODEL.trained).toBe(true);
-    expect(VALUE_MODEL.valBrier).toBeLessThan(0.2);
+    expect(VALUE_MODEL.w1.length).toBe(VALUE_HIDDEN_DIM * VALUE_FEATURE_DIM);
+    expect(VALUE_MODEL.valBrier).toBeLessThan(0.15);
+    // Regression guard: every feature column in w1 must carry non-zero learned weights (no dead zero features!)
+    for (let i = 0; i < VALUE_FEATURE_DIM; i++) {
+      let colNorm = 0;
+      for (let h = 0; h < VALUE_HIDDEN_DIM; h++) colNorm += Math.abs(VALUE_MODEL.w1[h * VALUE_FEATURE_DIM + i]);
+      expect(colNorm).toBeGreaterThan(0);
+    }
     expect(evaluateValueModel(winning)).toBeGreaterThan(evaluateValueModel(losing) + 0.3);
   });
 

@@ -29,7 +29,7 @@ export interface BridgeCI {
 const STORE_KEY = 'hero-custom-ai';
 const SPEED_KEY = 'hero-custom-ai-speed';
 const SPEED_FILE = 'AISPEED';
-const POLL_MS = 50;
+const POLL_MS = 15;
 const LOG_LINES = 40;
 const DEFAULT_SPEED_MUL = 3;
 

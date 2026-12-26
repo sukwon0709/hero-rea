@@ -21,8 +21,8 @@ const WEB_DIR = resolve(__dirname, '..');
 const VALUEFUNC_PATH = join(WEB_DIR, 'src', 'valuefunc.ts');
 const SIM_SCRIPT = join(__dirname, 'sim-real-campaign.mjs');
 
-const IN_DIM = 24;
-const HID_DIM = 16;
+const IN_DIM = 32;
+const HID_DIM = 24;
 
 const args = Object.fromEntries(
   process.argv.slice(2).map((a) => {
@@ -34,7 +34,7 @@ const args = Object.fromEntries(
 const doCollect = args.collect !== undefined;
 const doWrite = args.write !== undefined;
 const dataPath = resolve(args.data ?? '/tmp/hero-selfplay.jsonl');
-const seeds = String(args.seeds ?? '101,202,303,404,505,606,707,808')
+const seeds = String(args.seeds ?? '101,202,303,404,505,606,707,808,909,1111,1313,1515')
   .split(',')
   .map((s) => Number(s.trim()))
   .filter((n) => Number.isFinite(n));
