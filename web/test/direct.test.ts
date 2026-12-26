@@ -1035,4 +1035,275 @@ describe('DirectAction v3 protocol & executor', () => {
     const pkt = directOrderFile(bs.seq, plan.actions);
     expect(pkt.length).toBeLessThanOrEqual(93);
   });
+
+  it('protects map-unlocking duel targets map-wide and triggers adjacent duels via WAIT instead of ATTACK', async () => {
+    const { planDirectTurn } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const bySlot = new Map();
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 4,
+      y: 5,
+      target: NONE,
+      tx: 4,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 95,
+      troops: 900,
+      maxTroops: 900,
+      cls: 0,
+      level: 12,
+      exp: 0,
+      lead: 82,
+      force: 78,
+      intel: 82,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const ally = {
+      slot: 1,
+      officer: 1,
+      name: '관우',
+      x: 5,
+      y: 6,
+      target: NONE,
+      tx: 5,
+      ty: 6,
+      mode: AiMode.AttackNearest,
+      morale: 100,
+      troops: 1200,
+      maxTroops: 1200,
+      cls: 6,
+      level: 20,
+      exp: 0,
+      lead: 96,
+      force: 98,
+      intel: 80,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const unlockTarget = {
+      slot: PLAYER_SLOTS,
+      officer: 55,
+      name: '위속',
+      x: 5,
+      y: 5,
+      target: NONE,
+      tx: 5,
+      ty: 5,
+      mode: AiMode.Hold,
+      morale: 80,
+      troops: 220,
+      maxTroops: 800,
+      cls: 0,
+      level: 8,
+      exp: 0,
+      lead: 65,
+      force: 68,
+      intel: 50,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const farBoss = {
+      slot: PLAYER_SLOTS + 1,
+      officer: 60,
+      name: '여포',
+      x: 11,
+      y: 11,
+      target: NONE,
+      tx: 11,
+      ty: 11,
+      mode: AiMode.Hold,
+      morale: 100,
+      troops: 1500,
+      maxTroops: 1500,
+      cls: 6,
+      level: 18,
+      exp: 0,
+      lead: 95,
+      force: 100,
+      intel: 45,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    bySlot.set(0, vip);
+    bySlot.set(1, ally);
+    bySlot.set(PLAYER_SLOTS, unlockTarget);
+    bySlot.set(PLAYER_SLOTS + 1, farBoss);
+
+    const bs = {
+      seq: 30,
+      map: 14,
+      turn: 5,
+      turnLimit: 45,
+      width: 12,
+      height: 12,
+      ours: [vip, ally],
+      enemies: [unlockTarget, farBoss],
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+
+    const plan = planDirectTurn(bs, new Uint8Array(144), {
+      verifySafety: false,
+      stageIntel: {
+        duels: [
+          {
+            actorOfficer: 0,
+            enemyOfficer: 55,
+            defeatsEnemy: false,
+            endsBattle: false,
+            unlocksMap: true,
+            givesItem: false,
+          },
+        ],
+        adjEvents: [],
+        exits: [],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [{ officer: 0, x1: 2, y1: 2, x2: 2, y2: 2 }],
+        victoryOfficer: 60,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+        preferredVictory: 'combat-team-exp',
+      } as never,
+    });
+
+    const allyAct = plan.actions.find((a) => a.slot === 1)!;
+    const vipAct = plan.actions.find((a) => a.slot === 0)!;
+    // Teammate must NEVER kill the map-unlocking duel target
+    expect(allyAct.kind === DirectKind.Attack && allyAct.target === PLAYER_SLOTS).toBe(false);
+    // VIP triggers the adjacent duel cleanly via WAIT (firing MAIN.EXE 8ad2) instead of ATTACK
+    expect(vipAct.kind).toBe(DirectKind.Wait);
+    expect(Math.abs(vipAct.destX - unlockTarget.x) + Math.abs(vipAct.destY - unlockTarget.y)).toBe(1);
+  });
+
+  it('steps onto MAP_CHIP drawbridge switch once map-unlocking duels complete and yields non-matching allies', async () => {
+    const { planDirectTurn } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const bySlot = new Map();
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 4,
+      y: 5,
+      target: NONE,
+      tx: 4,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 95,
+      troops: 900,
+      maxTroops: 900,
+      cls: 0,
+      level: 12,
+      exp: 0,
+      lead: 82,
+      force: 78,
+      intel: 82,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const blocker = {
+      slot: 1,
+      officer: 1,
+      name: '관우',
+      x: 5,
+      y: 5,
+      target: NONE,
+      tx: 5,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 95,
+      troops: 1100,
+      maxTroops: 1100,
+      cls: 6,
+      level: 18,
+      exp: 0,
+      lead: 95,
+      force: 98,
+      intel: 80,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const farBoss = {
+      slot: PLAYER_SLOTS,
+      officer: 60,
+      name: '여포',
+      x: 11,
+      y: 11,
+      target: NONE,
+      tx: 11,
+      ty: 11,
+      mode: AiMode.Hold,
+      morale: 100,
+      troops: 1500,
+      maxTroops: 1500,
+      cls: 6,
+      level: 18,
+      exp: 0,
+      lead: 95,
+      force: 100,
+      intel: 45,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    bySlot.set(0, vip);
+    bySlot.set(1, blocker);
+    bySlot.set(PLAYER_SLOTS, farBoss);
+
+    const bs = {
+      seq: 31,
+      map: 14,
+      turn: 15,
+      turnLimit: 45,
+      width: 12,
+      height: 12,
+      ours: [vip, blocker],
+      enemies: [farBoss],
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+
+    const plan = planDirectTurn(bs, new Uint8Array(144), {
+      verifySafety: false,
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [{ officer: 0, x1: 5, y1: 5, x2: 5, y2: 5 }],
+        victoryOfficer: 60,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+        preferredVictory: 'combat-team-exp',
+      } as never,
+    });
+
+    const blockerAct = plan.actions.find((a) => a.slot === 1)!;
+    const vipAct = plan.actions.find((a) => a.slot === 0)!;
+    // Non-matching ally yields off the officer-specific switch cell (5,5)
+    expect(blockerAct.destX === 5 && blockerAct.destY === 5).toBe(false);
+    // Matching VIP steps onto (5,5) to trigger MAP_CHIP drawbridge lowering
+    expect(vipAct.destX).toBe(5);
+    expect(vipAct.destY).toBe(5);
+  });
 });

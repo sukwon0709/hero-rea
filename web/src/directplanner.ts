@@ -162,6 +162,7 @@ interface ActiveDuel {
   priority: boolean;
   givesDuelExp: boolean;
   isDefect?: boolean;
+  isMapUnlock?: boolean;
 }
 
 interface TreasureTarget {
@@ -209,7 +210,7 @@ interface BattleContext {
   nearbyEnemies: number;
   avgSquadHpRatio: number;
   anyUnitCritical: boolean;
-  ambushList: { x1: number; y1: number; x2: number; y2: number }[];
+  ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number }[];
   currentTurn1Based: number;
   turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[];
   isVipSlot: (ai: AiState, cs: CombatState, slot: number) => boolean;
@@ -675,7 +676,19 @@ function computeExpWeights(
   priorityOfficers?: readonly number[],
   cohortOfficers?: ReadonlySet<number>,
 ): Map<number, number> {
-  const prio = new Set(priorityOfficers ?? []);
+  const defaultPrio =
+    priorityOfficers ??
+    bs.ours
+      .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98))
+      .sort((a, b) => {
+        const aSup = (a.cls === CLASS_BAND || a.cls === CLASS_SUPPLY) && a.level < 24 ? 1 : 0;
+        const bSup = (b.cls === CLASS_BAND || b.cls === CLASS_SUPPLY) && b.level < 24 ? 1 : 0;
+        if (aSup !== bSup) return bSup - aSup;
+        return b.level - a.level;
+      })
+      .slice(0, 4)
+      .map((u) => u.officer);
+  const prio = new Set(defaultPrio);
   const levels = bs.ours.filter((u) => u.level < 99).map((u) => u.level);
   const avgLv = levels.length ? levels.reduce((a, b) => a + b, 0) / levels.length : 1;
   const out = new Map<number, number>();
@@ -846,7 +859,14 @@ function buildBattleContext(
       if (aSlot !== NONE && eSlot !== NONE) {
         const ends = Boolean(d.endsBattle) || (Boolean(d.defeatsEnemy) && (eSlot === bossSlot || enemySlots.length <= 1));
         const prio = Boolean(d.unlocksMap) || Boolean(d.givesItem);
-        activeDuels.push({ allySlot: aSlot, enemySlot: eSlot, endsBattle: ends, priority: prio, givesDuelExp: Boolean(d.defeatsEnemy) });
+        activeDuels.push({
+          allySlot: aSlot,
+          enemySlot: eSlot,
+          endsBattle: ends,
+          priority: prio,
+          givesDuelExp: Boolean(d.defeatsEnemy),
+          isMapUnlock: Boolean(d.unlocksMap),
+        });
         if (ends) endingDuelEnemySlots.add(eSlot);
       }
     }
@@ -865,6 +885,7 @@ function buildBattleContext(
           priority: prio,
           givesDuelExp: false,
           isDefect: ev.kind === 'defect',
+          isMapUnlock: Boolean(ev.unlocksMap),
         });
         if (ends) endingDuelEnemySlots.add(eSlot);
       }
@@ -892,7 +913,7 @@ function buildBattleContext(
   }
 
   const ambushCells = new Set<number>();
-  const ambushList: { x1: number; y1: number; x2: number; y2: number }[] = [];
+  const ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number }[] = [];
   const turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[] = [];
   const currentTurn1Based = bs.turn + 1;
   if (intel?.ambushes) {
@@ -906,7 +927,7 @@ function buildBattleContext(
         continue;
       }
       if (az.kind !== 'area') continue;
-      ambushList.push({ x1: az.x1, y1: az.y1, x2: az.x2, y2: az.y2 });
+      ambushList.push({ officer: az.officer, x1: az.x1, y1: az.y1, x2: az.x2, y2: az.y2 });
       for (let y = az.y1; y <= az.y2; y++) {
         for (let x = az.x1; x <= az.x2; x++) {
           if (x >= 0 && y >= 0 && x < ai.width && y < ai.height) ambushCells.add(y * ai.width + x);
@@ -1733,10 +1754,10 @@ function generatePolicyPlan(
       const reservedForDuel = (es: number): boolean => {
         if (ctx.remTurns <= 2) return false;
         return ctx.activeDuels.some((d) => {
-          if (d.enemySlot !== es || (!d.givesDuelExp && !d.isDefect) || d.allySlot === slot) return false;
-          if (policy.focusBoss && !d.isDefect && ctx.remTurns <= 3) return false;
+          if (d.enemySlot !== es || (!d.givesDuelExp && !d.isDefect && !d.isMapUnlock) || d.allySlot === slot) return false;
+          if (policy.focusBoss && !d.isDefect && !d.isMapUnlock && ctx.remTurns <= 3) return false;
           const au = ai.units[d.allySlot];
-          const maxD = d.isDefect ? 16 : 7;
+          const maxD = d.isMapUnlock ? 999 : d.isDefect ? 16 : 7;
           return au.status === Status.Field && !(au.flags & UnitFlag.Confused) && manhattan(au.x, au.y, ai.units[es].x, ai.units[es].y) <= maxD;
         });
       };
@@ -1772,9 +1793,10 @@ function generatePolicyPlan(
         return false;
       };
 
+      const myOfficer = cs.officerIds?.[u.officer] ?? u.officer;
       const myTreasure = ctx.treasures.find((tr) => {
-        if (tr.whoOfficer !== null && cs.officerIds?.[u.officer] !== tr.whoOfficer) return false;
-        return unitAt(ai, tr.x, tr.y) === NONE || (u.x === tr.x && u.y === tr.y);
+        if (tr.whoOfficer !== null && myOfficer !== tr.whoOfficer) return false;
+        return tr.isSwitch || unitAt(ai, tr.x, tr.y) === NONE || (u.x === tr.x && u.y === tr.y);
       });
 
       // Band `+` cross MP loop positioning bonus
@@ -1947,12 +1969,26 @@ function generatePolicyPlan(
         posScore += tDef * (thr.attackers > 0 ? policy.terrainWeight : policy.terrainWeight * 0.4);
         if (isRecTile && (hpRatio < 0.9 || u.morale < 75)) posScore += hpRatio < 0.6 ? 380 : 160;
 
-        // Ambush avoidance & escape exit non-blocking (never pop Wave 2 ambush while Wave 1 is still active!)
-        if (ctx.ambushCells.has(tidx) && aliveEnemies.length >= 2 && !policy.focusBoss) {
+        // Ambush avoidance & officer-specific ambush/switch/exit non-blocking
+        if (aliveEnemies.length === 0 && ctx.ambushList.length > 0) {
+          for (const az of ctx.ambushList) {
+            if (tx >= az.x1 && tx <= az.x2 && ty >= az.y1 && ty <= az.y2) {
+              const matches = az.officer === 0x400 || myOfficer === az.officer;
+              posScore += matches ? 6000 : -6000;
+            }
+          }
+        } else if (ctx.ambushCells.has(tidx) && aliveEnemies.length >= 2 && !policy.focusBoss) {
           const activeWave = ctx.nearbyChargingEnemies >= 1;
           posScore -= policy.escapeMode ? (vip ? 60 : 2400) : vip ? 2800 : activeWave ? 1800 : 320;
         }
         if (policy.escapeMode && !vip && ctx.escapeCells.has(tidx)) posScore -= 6000;
+        if (
+          ctx.treasures.some(
+            (tr) => tr.isSwitch && tr.whoOfficer !== null && tr.whoOfficer !== myOfficer && tr.x === tx && tr.y === ty,
+          )
+        ) {
+          posScore -= 4500;
+        }
 
         // VIP dead-end pocket avoidance (<= 1 passable exit)
         if (vip && aliveEnemies.length >= 2 && !(policy.escapeMode && ctx.escapeCells.has(tidx))) {
@@ -2046,8 +2082,15 @@ function generatePolicyPlan(
 
         // Objective movement (VIP rear-guard vs ESCAPE escort vs Dijkstra march)
         let vipFrontPen = 0;
-        const pursuingDefectNow = Boolean(desiredDuel?.isDefect && aliveEnemies.length <= 3 && !policy.farmMode);
-        if (vip && !policy.escapeMode && !isSoloVip && !pursuingDefectNow && vipEscort && aliveEnemies.length >= 1) {
+        const hasPendingMapUnlockDuel = ctx.activeDuels.some(
+          (d) => d.isMapUnlock && ai.units[d.enemySlot]?.status === Status.Field,
+        );
+        const mySwitchReady = Boolean(myTreasure?.isSwitch && !hasPendingMapUnlockDuel);
+        const pursuingPriorityObj = Boolean(
+          (desiredDuel?.isDefect && aliveEnemies.length <= 3 && !policy.farmMode) ||
+            ((desiredDuel?.isMapUnlock || mySwitchReady) && ctx.nearbyChargingEnemies <= 1),
+        );
+        if (vip && !policy.escapeMode && !isSoloVip && !pursuingPriorityObj && vipEscort && aliveEnemies.length >= 1) {
           const dPrev = manhattan(u.x, u.y, vipEscort.cx, vipEscort.cy);
           const dNow = manhattan(tx, ty, vipEscort.cx, vipEscort.cy);
           // In BOSS_STRIKE, VIP stays safely behind non-VIP finishers (never suicide-marches into boss crossfire!)
@@ -2100,22 +2143,27 @@ function generatePolicyPlan(
 
         if (policy.escapeMode && vip && ctx.escapeCells.has(tidx)) posScore += 15000;
 
-        // Treasure pickup
+        // Treasure pickup & MAP_CHIP switch (drawbridge / castle gate trigger)
         if (myTreasure && tx === myTreasure.x && ty === myTreasure.y && safeAfterHit > 0) {
-          posScore += 520;
-        } else if (myTreasure && !vip && !isBand && !isSupply && !policy.kiteMode && !policy.escapeMode && manhattan(u.x, u.y, myTreasure.x, myTreasure.y) <= 6) {
+          posScore += mySwitchReady ? 6000 : myTreasure.isSwitch ? 120 : 520;
+        } else if (mySwitchReady && myTreasure && !policy.escapeMode) {
+          const dPrev = manhattan(u.x, u.y, myTreasure.x, myTreasure.y);
+          const dNow = manhattan(tx, ty, myTreasure.x, myTreasure.y);
+          if (dNow < dPrev && safeAfterHit > o.hp * (vip ? 0.45 : 0.3)) posScore += (dPrev - dNow) * 260;
+        } else if (myTreasure && !myTreasure.isSwitch && !vip && !isBand && !isSupply && !policy.kiteMode && !policy.escapeMode && manhattan(u.x, u.y, myTreasure.x, myTreasure.y) <= 6) {
           const dPrev = manhattan(u.x, u.y, myTreasure.x, myTreasure.y);
           const dNow = manhattan(tx, ty, myTreasure.x, myTreasure.y);
           if (dNow < dPrev && safeAfterHit > o.hp * 0.4) posScore += (dPrev - dNow) * 45;
         }
 
         // Desired duel / defect recruitment adjacency
+        let triggersDuelOnWait = false;
         if (desiredDuel) {
           const eu = ai.units[desiredDuel.enemySlot];
           if (eu.status === Status.Field) {
             const dNow = manhattan(tx, ty, eu.x, eu.y);
             const thrWithout =
-              dNow === 1 && (desiredDuel.givesDuelExp || desiredDuel.isDefect)
+              dNow === 1 && (desiredDuel.givesDuelExp || desiredDuel.isDefect || desiredDuel.priority)
                 ? cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach, new Set([desiredDuel.enemySlot]))
                 : thr;
             const effWithoutDuel = thrWithout.totalDmg * (vip ? 1.25 : 1.0);
@@ -2125,19 +2173,23 @@ function generatePolicyPlan(
               (desiredDuel.priority && effWithoutDuel < o.hp * 0.55) ||
               effThreat < o.hp * 0.52;
             if (dNow === 1 && safeForVipDuel) {
-              if (desiredDuel.givesDuelExp || desiredDuel.isDefect) {
+              triggersDuelOnWait = desiredDuel.givesDuelExp || desiredDuel.isDefect || desiredDuel.priority;
+              if (triggersDuelOnWait) {
                 if (lethalPen > 0 && (desiredDuel.endsBattle || effWithoutDuel < o.hp * lethalRatio)) posScore += lethalPen;
                 if (vip && vipThreatPen > 0 && effWithoutDuel < o.hp * 0.45 && thrWithout.attackers <= 1) posScore += vipThreatPen;
               }
-              posScore += desiredDuel.isDefect ? 4200 : desiredDuel.priority ? 3000 : 2500;
+              posScore += desiredDuel.isDefect ? 4200 : desiredDuel.priority ? 3800 : 2500;
             } else if (safeForVipDuel && !policy.kiteMode) {
-              posScore += (manhattan(u.x, u.y, eu.x, eu.y) - dNow) * (desiredDuel.isDefect ? 170 : 75);
+              posScore += (manhattan(u.x, u.y, eu.x, eu.y) - dNow) * (desiredDuel.isMapUnlock ? 190 : desiredDuel.isDefect ? 170 : 75);
             }
           }
         }
 
         // --- Candidate 1: WAIT ---
-        const waitIdlePen = !isRecTile && !policy.farmMode && !policy.kiteMode && thr.totalDmg > 0 && hpRatio < 0.72 ? 280 : 0;
+        const waitIdlePen =
+          !triggersDuelOnWait && !isRecTile && !policy.farmMode && !policy.kiteMode && thr.totalDmg > 0 && hpRatio < 0.72
+            ? 280
+            : 0;
         candidates.push({
           action: {
             slot,
@@ -2146,7 +2198,11 @@ function generatePolicyPlan(
             kind: DirectKind.Wait,
             id: 0,
             target: NONE,
-            text: tx === u.x && ty === u.y ? '현위치 대기' : `이동 (${tx},${ty})`,
+            text: triggersDuelOnWait
+              ? `일기토/전향 유도 (${tx},${ty})`
+              : tx === u.x && ty === u.y
+                ? '현위치 대기'
+                : `이동 (${tx},${ty})`,
           },
           score: posScore - waitIdlePen,
           expectedExp:
@@ -2165,6 +2221,9 @@ function generatePolicyPlan(
         if (atkRange !== NONE && !isBand && !isSupply) {
           const targets = unitsInRange(ai, u, atkRange, tx, ty, false);
           for (const es of targets) {
+            // Never physically attack an adjacent desiredDuel target: WAIT fires 8ad2 immediately with
+            // zero counterattack damage and zero risk of killing the target before the duel/defection runs!
+            if (triggersDuelOnWait && desiredDuel && es === desiredDuel.enemySlot) continue;
             const eu = ai.units[es];
             const eo = ai.officers[eu.officer];
             const dmg = physicalDamage({
@@ -2189,7 +2248,7 @@ function generatePolicyPlan(
               ctx.remTurns > 3 &&
               ctx.activeDuels.some(
                 (d) =>
-                  d.isDefect &&
+                  (d.isDefect || d.isMapUnlock) &&
                   d.enemySlot === es &&
                   d.allySlot !== slot &&
                   ai.units[d.allySlot].status === Status.Field,
@@ -2925,9 +2984,17 @@ function evaluateBeamNode(
   sc += concaveHpSum * 9_500;
   sc += node.vipMinHpRatio * 5_500;
 
+  const bossOnRec =
+    ctx.bossSlot !== NONE &&
+    ai.units[ctx.bossSlot]?.status === Status.Field &&
+    onRecoveryTerrain(ai, ai.units[ctx.bossSlot].x, ai.units[ctx.bossSlot].y);
+  const regenBossCleanup =
+    bossOnRec && !escapeCommitted && (snap.initEnemyCount <= 3 || ctx.remTurns <= ctx.finishBuffer + 6);
   sc += node.enemiesKilled * 18_500;
-  sc += node.enemyHpBarsRemoved * 6_500;
-  sc += node.bossDmgRatio * (timeoutImminent ? 75_000 : ctx.bossActivelyCharging ? 18_000 : 8_000);
+  sc += node.enemyHpBarsRemoved * (regenBossCleanup ? 11_000 : 6_500);
+  sc +=
+    node.bossDmgRatio *
+    (timeoutImminent ? 95_000 : regenBossCleanup ? 35_000 : ctx.bossActivelyCharging ? 18_000 : 8_000);
 
   // 3) Exact Scenario Events
   if (node.defectTriggered) sc += 28_000;
@@ -3854,7 +3921,7 @@ function rescueOrRefinePlan(
       (d) =>
         d.allySlot === ds &&
         !d.endsBattle &&
-        d.givesDuelExp &&
+        (d.givesDuelExp || d.isDefect || d.isMapUnlock) &&
         ai.units[d.enemySlot]?.status === Status.Field,
     );
     if (duelTarget) {
@@ -3885,6 +3952,18 @@ function rescueOrRefinePlan(
         const tDef = terrainDefence(ai.terrain[k]);
         for (const es of unitsInRange(ai, u, atkRange, tx, ty, false)) {
           if (policy.protectBoss && es === ctx.bossSlot) continue;
+          if (
+            ctx.remTurns > 3 &&
+            ctx.activeDuels.some(
+              (d) =>
+                (d.isDefect || d.isMapUnlock) &&
+                d.enemySlot === es &&
+                d.allySlot !== ds &&
+                ai.units[d.allySlot]?.status === Status.Field,
+            )
+          ) {
+            continue;
+          }
           const eu = ai.units[es];
           const eo = ai.officers[eu.officer];
           const dmg = physicalDamage({

@@ -4,15 +4,13 @@
 ; Two entry points dispatched via AL:
 ;   AL == 0 (from 1cb6:3f8e via stub at 1cb6:418f, right after 1cb6:3e12 actionOrder):
 ;     - Installs INT 66h + GRPDRV AH=1Ah AI turbo speed-up hooks once and reads 1-byte AISPEED.
-;     - On pass 0 ([bp-3]==0) with DS:0x3a3c bit 0 set: writes AISTATE.BIN (seq + DGROUP:0000..fff0)
+;     - On pass 0 ([bp-3]==0) with DS:0x3a3c bit 0 set: writes AISTATE.BIN
+;       (seq + DGROUP:0000..fff0 + live map terrain [DS:0x677a]:0x0f00, 960 B)
 ;       and polls AIORDER.BIN (up to ~36s) until seq matches.
-;     - Supports TWO AIORDER.BIN formats:
-;         Format v3 Direct Action Queue (3 + count*6 B, max 93 B):
-;           [seq, 0xfe, count(0..15)] + count * [slot, destX, destY, kind, id, targetSlot]
-;           Overrides unit[slot].order (+0x08) to AI-chosen order 0..count-1 (unlisted allied NPCs
-;           keep sequential orders after count) and activates direct_exec for pass 0.
-;         Format v1 Legacy (1 + 210 B):
-;           [seq] + 15 * 14-byte player unit records copied to DS:0xe2a2 (direct_exec off).
+;     - Reads Format v3 Direct Action Queue (3 + count*6 B, max 93 B):
+;         [seq, 0xfe, count(0..15)] + count * [slot, destX, destY, kind, id, targetSlot]
+;       Overrides unit[slot].order (+0x08) to AI-chosen order 0..count-1 (unlisted allied NPCs
+;       keep sequential orders after count) and activates direct_exec for pass 0.
 ;   AL == 1 (from 1cb6:cedf inside 1cb6:ce50 via stub2 at 1cb6:41b0):
 ;     - Runs for player units in pass 0 when direct_on == 1 (enemies/scripted/NPCs return AX=0).
 ;     - Validates legal destination via MAIN.EXE's own 1cb6:bd7e (occupancy), 1cb6:c9bc (ZOC BFS,
@@ -36,10 +34,14 @@ OFF_SIZE    equ 0x2c
 OFF_CNT     equ 384
 TACTIC_MP   equ 0x44ec          ; DS:0x44ec[0..35] tactic MP cost table
 BOPT        equ 0x7a84          ; battleOptions word in DGROUP
+MAP_SEG_PTR equ 0x677a          ; DS:0x677a live map segment (+0x0f00 = W*H live terrain)
+TERRAIN_OFF equ 0x0f00
+TERRAIN_LEN equ 0x03c0          ; 960 B (0x12c0 - 0x0f00)
 SEG_DELTA   equ 0x313a - 0x1cb6 ; DGROUP - 1cb6 segment delta (0x1484)
 DIR_REC     equ 6               ; [slot, destX, destY, kind, id, target]
-MAX_PKT     equ 211             ; exact size of legacy v1 packet (1 + 15*14); v3 is <= 93 B
-DIRECT_TBL  equ buf + 112       ; 90 B (buf+112..201): disjoint from v3 packet (buf+0..92)
+MAX_PKT     equ 96              ; Format v3 packet is <= 93 B (3 + 15*6)
+DIRECT_TBL  equ buf + MAX_PKT   ; 90 B (buf+96..185): disjoint from v3 packet (buf+0..92)
+BUF_TOTAL   equ MAX_PKT + 15 * DIR_REC ; 186 B total scratch buffer
 
 start:
     test al, al
@@ -97,6 +99,17 @@ start:
     mov cx, 0xfff0
     xor dx, dx
     int 0x21
+    mov ax, [MAP_SEG_PTR]          ; live map segment handle ([DS:0x677a])
+    test ax, ax
+    jz .close_state
+    push ds
+    mov ds, ax
+    mov ah, 0x40                   ; append live terrain [mapSeg:0x0f00] (960 B)
+    mov cx, TERRAIN_LEN
+    mov dx, TERRAIN_OFF
+    int 0x21
+    pop ds
+.close_state:
     mov ah, 0x3e                   ; close AISTATE.BIN
     int 0x21
 
@@ -114,7 +127,7 @@ start:
     cmp cx, 3
     jb .next
     cmp byte [cs:buf + 1], 0xfe
-    jne .chk_legacy
+    jne .next
     xor ax, ax
     mov al, [cs:buf + 2]           ; count
     cmp al, 15
@@ -185,20 +198,6 @@ start:
     add bx, UNIT_SIZE
     loop .fr_loop
     mov byte [cs:direct_on], 1
-    jmp short .done
-
-.chk_legacy:
-    cmp cx, MAX_PKT
-    jb .next
-    push ds
-    pop es                         ; ES = DGROUP
-    push cs
-    pop ds                         ; DS = CS
-    mov si, buf + 1
-    mov di, UNITS
-    mov cx, 15 * UNIT_SIZE
-    cld
-    rep movsb
     jmp short .done
 
 .next:
@@ -899,4 +898,4 @@ grp_rem:      dw 0
 sname:        db 'AISTATE.BIN', 0
 oname:        db 'AIORDER.BIN', 0
 spname:       db 'AISPEED', 0
-buf:          times MAX_PKT db 0
+buf:          times BUF_TOTAL db 0
