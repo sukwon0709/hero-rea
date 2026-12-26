@@ -2,6 +2,7 @@
 // Supports both full portfolio search ('plan') and parallel multi-seed verification ('eval').
 
 import type { BattleState, Strategy } from './commander';
+import { planDirectTurn, type DirectPlanResult } from './directplanner';
 import {
   evaluatePlanCandidates,
   planTurn,
@@ -40,11 +41,27 @@ export interface PlannerWorkerEvalRequest {
   priorityOfficers?: number[];
 }
 
-export type PlannerWorkerRequest = PlannerWorkerPlanRequest | PlannerWorkerEvalRequest;
+export interface PlannerWorkerDirectRequest {
+  kind: 'direct';
+  id: number;
+  state: BattleState;
+  terrain: Uint8Array | null;
+  itemTable?: { value: number; type: number; name?: string }[] | null;
+  stageIntel?: StageIntel | null;
+  priorityOfficers?: number[];
+  cohortOfficers?: number[];
+  allowFarm?: boolean;
+}
+
+export type PlannerWorkerRequest =
+  | PlannerWorkerPlanRequest
+  | PlannerWorkerEvalRequest
+  | PlannerWorkerDirectRequest;
 
 export interface PlannerWorkerResponse {
   id: number;
   result?: PlanResult;
+  directResult?: DirectPlanResult;
   summaries?: RolloutSummary[];
   error?: string;
 }
@@ -53,6 +70,19 @@ self.onmessage = (ev: MessageEvent<PlannerWorkerRequest>) => {
   const req = ev.data;
   try {
     const items = req.itemTable ? (itemId: number) => req.itemTable![itemId] : undefined;
+    if (req.kind === 'direct') {
+      const directResult = planDirectTurn(req.state, req.terrain, {
+        items,
+        stageIntel: req.stageIntel,
+        priorityOfficers: req.priorityOfficers,
+        cohortOfficers: req.cohortOfficers ? new Set(req.cohortOfficers) : undefined,
+        allowFarm: req.allowFarm ?? true,
+        verifySafety: true,
+      });
+      const msg: PlannerWorkerResponse = { id: req.id, directResult };
+      self.postMessage(msg);
+      return;
+    }
     if (req.kind === 'eval') {
       const summaries = evaluatePlanCandidates(
         req.state,

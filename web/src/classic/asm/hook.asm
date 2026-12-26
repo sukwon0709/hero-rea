@@ -1,14 +1,14 @@
 ; Resident part of the custom-AI bridge, patched into MAIN.EXE by autobattle.ts.
-; Assemble: nasm -f bin hook.asm -o hook.bin (the stub bytes, then the DGROUP bytes)
-;
-; 1cb6:3f7f `cmp byte [bp-3],1` (start of each computer pass in 1cb6:3f32) becomes `call stub; nop`.
-; The stub (in the dead debug code at 1cb6:418f) loads the file AI the first time, then far-calls it
-; at every pass, the first one included, and finally redoes the replaced compare.
+; Assemble: nasm -f bin hook.asm -o hook.bin
+; Sections in output order:
+;   stub       (30 B at 1cb6:418f..41ac) — pass-start hook called from 1cb6:3f8e (after 3e12 actionOrder)
+;   stub2      (19 B at 1cb6:41b0..41c2) — per-unit ce50 hook called from 1cb6:cedf (dead e525&1 branch)
+;   stub2_tail (10 B at 1cb6:41c5..41ce) — jump dispatcher (skips 2-byte MZ reloc at 1cb6:41c3..41c4)
+;   dgroup     (54 B at DS:0x3ad7..3b0c) — far pointer + AI file loader (runs with CS = DS)
 ;
 ; The blob goes to image 0000:a9a0, inside the copy-protection answer table (0000:a997, 1000 words).
 ; Only the startup code check reads that table (main() 0cf5:aafc -> 0cf5:a3e4 -> 0000:90f8), so it
-; is free once the game runs. A DOS memory block is not used: it could sit where the far heap grows.
-; The loader lives in DGROUP (the unused debug-menu strings at DS:0x3ad7) and runs with CS = DS.
+; is free once the game runs.
 
 bits 16
 
@@ -24,17 +24,41 @@ stub:
     push cs                  ; first time: far-call the loader, which returns the new CODESEG in AX
     call .tramp
 .have:
-    cmp ax, 1
-    je .done
+    dec ax                   ; AX == 1 (load failed) -> ZF=1; valid segment -> ZF=0
+    jz .done
+    xor al, al               ; AL = 0: pass-start entry in aiblob
     call far [CODEPTR]
 .done:
-    cmp byte [bp-3], 1
+    mov byte [bp-2], 0       ; redoes the replaced instruction at 1cb6:3f8e
     ret
 .tramp:
     push ds
     push loader
     retf
 stub_end:
+
+section stub2 vstart=0x41b0 align=1
+stub2:
+    mov ax, [CODESEG]
+    cmp ax, 1
+    jbe .s2_ret
+    mov al, 1                ; AL = 1: per-unit direct_exec entry in aiblob
+    call far [CODEPTR]
+    or ax, ax
+    jnz short $+5            ; skip .s2_ret (1 B) + reloc word at 41c3..41c4 (2 B) -> 1cb6:41c5
+.s2_ret:
+    ret                      ; AX == 0: fall back to original ce50 switch(mode) at 1cb6:cef2
+stub2_end:
+
+section stub2_tail vstart=0x41c5 align=1
+stub2_tail:
+    pop cx                   ; discard near return address (1cb6:cee2)
+    dec ax                   ; AX == 1: run native c3f4 move + 8a6e + cd4a/b2d6 + 8ad2 + 4abc + 5e0e
+    jnz .to_events
+    jmp 0xd073
+.to_events:                  ; AX == 2: direct_exec already ran c3f4 + native item/pass -> events & redraw
+    jmp 0xd0b6
+stub2_tail_end:
 
 section dgroup vstart=0x3ad7 align=1
     dw 0, 0                  ; CODEPTR, CODESEG
