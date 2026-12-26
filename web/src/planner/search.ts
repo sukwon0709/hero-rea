@@ -386,10 +386,10 @@ export function evaluateBeamNode(
   const endTerrainDefAvg = aliveTracked > 0 ? terrainDefSum / aliveTracked : 0;
 
   let sc = 0;
-  sc -= node.deadAllySlots.length * (urgentFinish ? 10_000 : 58_000);
-  sc -= node.allyDeathsT1 * (urgentFinish ? 4_000 : 12_000);
-  sc += concaveHpSum * 9_500;
-  sc += node.vipMinHpRatio * 5_500;
+  sc -= node.deadAllySlots.length * (urgentFinish ? 10_000 : escapeCommitted ? 14_000 : 58_000);
+  sc -= node.allyDeathsT1 * (urgentFinish ? 4_000 : escapeCommitted ? 5_000 : 12_000);
+  sc += concaveHpSum * (escapeCommitted ? 4_500 : 9_500);
+  sc += node.vipMinHpRatio * (escapeCommitted ? 12_000 : 5_500);
 
   const bossOnRec =
     ctx.bossSlot !== NONE &&
@@ -397,11 +397,19 @@ export function evaluateBeamNode(
     onRecoveryTerrain(ai, ai.units[ctx.bossSlot].x, ai.units[ctx.bossSlot].y);
   const regenBossCleanup =
     bossOnRec && !escapeCommitted && (snap.initEnemyCount <= 3 || ctx.remTurns <= ctx.finishBuffer + 6);
-  sc += node.enemiesKilled * 18_500;
-  sc += node.enemyHpBarsRemoved * (regenBossCleanup ? 11_000 : 6_500);
+  sc += node.enemiesKilled * (escapeCommitted ? 6_000 : 18_500);
+  sc += node.enemyHpBarsRemoved * (escapeCommitted ? 2_000 : regenBossCleanup ? 11_000 : 6_500);
   sc +=
     node.bossDmgRatio *
-    (timeoutImminent ? 95_000 : regenBossCleanup ? 35_000 : ctx.bossActivelyCharging ? 18_000 : 8_000);
+    (escapeCommitted
+      ? 2_000
+      : timeoutImminent
+        ? 95_000
+        : regenBossCleanup
+          ? 35_000
+          : ctx.bossActivelyCharging
+            ? 18_000
+            : 8_000);
 
   // 3) Exact Scenario Events
   if (node.defectTriggered) sc += 28_000;
@@ -410,15 +418,17 @@ export function evaluateBeamNode(
   if (node.ambushPopped) sc -= ctx.nearbyChargingEnemies >= 1 ? 24_000 : 6_000;
 
   // 4) Resource & EXP Efficiency
-  const isFarmNode = node.policyChain[0] === 'FARM' || (ctx.allowFarmNow && ctx.nearbyEnemies <= 2);
+  const isFarmNode = !escapeCommitted && (node.policyChain[0] === 'FARM' || (ctx.allowFarmNow && ctx.nearbyEnemies <= 2));
   sc -= node.itemsUsed * (ctx.totalTeamHpItems <= 8 ? 2_200 : 750);
-  sc += node.weightedExpGained * (isFarmNode ? 62 : 28);
+  sc += node.weightedExpGained * (escapeCommitted ? 10 : isFarmNode ? 62 : 28);
 
   // 5) Minimal Tie-Breaker (Objective Progress & Leaf Terrain) + Self-Play Learned Value Function V_theta(s)
-  const useEscapeProg = escapeCommitted && node.policyChain[0] === 'ESCAPE';
-  const effProg = useEscapeProg ? node.escapeProgress : node.combatProgress;
-  sc += effProg * (useEscapeProg ? 3_200 : timeoutImminent ? 520 : 110);
-  if (useEscapeProg && node.escapeProgress > 0) sc += 22_000;
+  if (escapeCommitted) {
+    sc += node.escapeProgress * 7_500;
+    if (node.policyChain[0] === 'ESCAPE' && node.escapeProgress > 0) sc += 18_000;
+  } else {
+    sc += node.combatProgress * (timeoutImminent ? 520 : 110);
+  }
   sc += endTerrainDefAvg * (urgentFinish ? 15 : 45);
 
   if (VALUE_MODEL.trained) {
@@ -1110,6 +1120,7 @@ export function rescueOrRefinePlan(
       for (const [tx, ty] of tiles) {
         const k = ty * ai.width + tx;
         if (vipTarget && !policy.escapeMode && ctx.hasMultipleVictory && ctx.escapeCells.has(k)) continue;
+        if (!vipTarget && ctx.escapeCells.has(k)) continue;
         let blockerSlot = NONE;
         if (res0.has(k)) {
           const bAct = bestActs.find((a) => a.slot !== ds && a.destX === tx && a.destY === ty);
@@ -1118,10 +1129,37 @@ export function rescueOrRefinePlan(
         }
         const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach);
         const ambushPen = ctx.ambushCells.has(k) && aliveEnemies.length >= 2 ? 3500 : 0;
+        let vipGeoPen = 0;
+        if (vipTarget && !(policy.escapeMode && ctx.escapeCells.has(k))) {
+          const vMt = CLASS_MOVE_TYPE[o.cls] ?? 0;
+          let openExits = 0;
+          for (let d = 0; d < 4; d++) {
+            const nb = neighbour(ai, tx, ty, d);
+            if (!nb) continue;
+            if (moveCost(vMt, ai.terrain[nb[1] * ai.width + nb[0]]) >= 100) continue;
+            const occ = unitAt(ai, nb[0], nb[1]);
+            if (occ >= PLAYER_SLOTS && occ !== NONE) continue;
+            openExits++;
+          }
+          if (openExits <= 1) vipGeoPen += 1200;
+          let minEnemyDist = 99;
+          for (const es of aliveEnemies) {
+            const eu = ai.units[es];
+            if (eu.flags & UnitFlag.Confused) continue;
+            const d = manhattan(tx, ty, eu.x, eu.y);
+            if (d < minEnemyDist) minEnemyDist = d;
+          }
+          if (minEnemyDist <= 1) vipGeoPen += 1400;
+          else if (minEnemyDist === 2) vipGeoPen += 350;
+          if (!policy.escapeMode && !onRecoveryTerrain(ai, tx, ty) && (tx <= 0 || tx >= ai.width - 1 || ty <= 0 || ty >= ai.height - 1)) {
+            vipGeoPen += 450;
+          }
+        }
         const sc =
           -thr.totalDmg * 5 -
           (vipTarget && thr.hasControlTactic ? 800 : 0) -
-          ambushPen +
+          ambushPen -
+          vipGeoPen +
           terrainDefence(ai.terrain[k]) * 5 +
           (onRecoveryTerrain(ai, tx, ty) ? 240 : 0) +
           (hasEscort ? -manhattan(tx, ty, escortCx, escortCy) * 80 : 0) +
