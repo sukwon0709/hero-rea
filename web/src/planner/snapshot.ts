@@ -752,7 +752,7 @@ export function pickChipFarmTarget(
 
   if (s.enemies.length === 1) {
     const lone = s.enemies[0];
-    if (RECOVERY.has(terrain[lone.y * s.width + lone.x]) && ratio(lone) >= 0.25 && hasChipperFor(lone)) {
+    if (RECOVERY.has(terrain[lone.y * s.width + lone.x]) && hasChipperFor(lone)) {
       return { target: lone, isPreDuelBoss: false, isNonBossSandbag: false };
     }
     if (isSleepingEnemy(lone) && stageIntel) {
@@ -783,19 +783,22 @@ export function pickChipFarmTarget(
   }
 
   // General Isolated Recovery-Tile Boss Farming: when the commander stands on a RECOVERY tile right beside
-  // our squad (dist <= 4) while all remaining non-bosses (<= 4) are distant sleeping garrison guards (dist >= 12),
-  // chip-farming + MP-draining the regenerating boss right here yields 3x+ more EXP than marching across the map!
+  // our squad (dist <= 4) while all remaining non-bosses (<= 4) are distant sleeping garrison guards outside
+  // wake reach and far from the boss (dist >= 10), chip-farming + MP-draining the regenerating boss right here
+  // yields 3x+ more EXP than marching across the map!
   if (s.enemies.length >= 2 && s.enemies.length <= 5 && victorySlot !== NONE) {
     const cmd = s.enemies.find((e) => e.slot === victorySlot);
     if (
       cmd &&
       RECOVERY.has(terrain[cmd.y * s.width + cmd.x]) &&
-      ratio(cmd) >= 0.25 &&
       s.ours.some((u) => dist(u, cmd) <= 4) &&
       hasChipperFor(cmd) &&
-      s.enemies.every(
-        (e) => e.slot === cmd.slot || (isSleepingEnemy(e) && s.ours.every((u) => dist(u, e) >= 12)),
-      )
+      s.enemies.every((e) => {
+        if (e.slot === cmd.slot) return true;
+        if (!isSleepingEnemy(e) || dist(e, cmd) < 10) return false;
+        const wakeReach = (CLASS_MOVE[e.cls] ?? 4) + Math.max(1, classReach(e.cls)) + 1;
+        return s.ours.every((u) => dist(u, e) > wakeReach);
+      })
     ) {
       return { target: cmd, isPreDuelBoss: false, isNonBossSandbag: false, isIsolatedRecBoss: true };
     }
@@ -835,15 +838,15 @@ export function selectSafeChippers(
   const duelFloor = computeDuelSafeHpFloor(s, terrain, target, stageIntel, victorySlot);
   const tgtOnRec = RECOVERY.has(tgtTerr);
   const tgtMoraleLow = target.morale <= 20;
-  // MAIN.EXE physicalDamage is 100% deterministic and RECOVERY tiles heal +150..+250 HP every turn;
-  // keeping minRemain tight (8% / 45 HP) lets fighters chip 42%-55% HP sandbags back into isWeak (<=40%)!
+  // MAIN.EXE physicalDamage is 100% deterministic (no crits!) and RECOVERY tiles heal +20% HP every turn;
+  // keeping minRemain tight (5% / 28 HP when morale > 20) lets fighters safely pin mobile sandbags <= 20% HP!
   const minRemain =
     duelFloor > 0
       ? duelFloor
       : tgtOnRec
         ? tgtMoraleLow
           ? Math.max(100, Math.round(target.maxTroops * 0.2))
-          : Math.max(45, Math.round(target.maxTroops * 0.08))
+          : Math.max(28, Math.round(target.maxTroops * 0.05))
         : Math.max(90, Math.round(target.maxTroops * 0.22));
   let hpBudget = target.troops - minRemain;
   if (hpBudget <= 0) return [];
@@ -894,7 +897,7 @@ export function selectSafeChippers(
     const meleeCounterRisk = tgtOnRec && !isRanged && classReach(target.cls) === 1 && CLASS_ATTACK_TYPE[x.cls] === 0;
     // MAIN.EXE physicalDamage is 100% deterministic (never random); extra factor only covers counterattacks!
     const worstDmg = Math.ceil(dmg * (meleeCounterRisk ? 1.45 : 1.06));
-    if (worstDmg >= target.troops * 0.82 || worstDmg > hpBudget) continue;
+    if (worstDmg >= target.troops * 0.85 || worstDmg > hpBudget) continue;
     if (!isRanged) {
       const retal = physicalDamage({
         attack: tgtAtk,
@@ -931,12 +934,17 @@ export function selectSafeChippers(
     return { units: out, total };
   };
   let best = pickGreedy(cands);
-  // MAIN.EXE AiMode.Wait (+50 recovery-tile attraction) only holds while hp <= 40% (isWeak).
-  // If a mobile recovery-tile sandbag healed above 40% and our low-level-first pick leaves it >40%
-  // (so it would walk off the village on enemy turn!), prefer a heavier safe subset that pins it <=40%!
-  const weakThresh = Math.trunc(target.maxTroops / 5) * 2;
-  if (tgtOnRec && target.mode !== MODE_HOLD && target.troops - best.total > weakThresh && cands.length > 1) {
-    const needPinDmg = target.troops - weakThresh;
+  // MAIN.EXE runs runRegen (+20% = max/5) BEFORE AiMode.Wait isWeak (<=40% = 2*(max/5) or morale<40).
+  // Pin mobile recovery-tile sandbags to <=20% HP before enemy turn so regen lands <=40% and keeps them glued to the tile!
+  const pinThresh = Math.trunc(target.maxTroops / 5);
+  if (
+    tgtOnRec &&
+    target.mode !== MODE_HOLD &&
+    target.morale >= 40 &&
+    target.troops - best.total > pinThresh &&
+    cands.length > 1
+  ) {
+    const needPinDmg = target.troops - pinThresh;
     const byHeavy = cands.slice().sort((a, b) => b.dmg - a.dmg || a.unit.level - b.unit.level);
     const heavy = pickGreedy(byHeavy);
     if (heavy.total >= needPinDmg || heavy.total > best.total) {
@@ -1806,8 +1814,9 @@ export function computeDynamicFinishTurns(
   const extra = (bossOnRecovery ? 2 : 0) + (hasAreaAmbush && initMinCmdDist > 6 ? 2 : 0);
   let travelTurns = Math.max(avgSteps, minSteps) + extra;
   if (routEnemyCount >= 4) {
-    const capMax = routStaticOnly ? 12 : 9;
-    const capFracRout = routStaticOnly ? 0.40 : 0.32;
+    const bigRout = routEnemyCount >= 6;
+    const capMax = routStaticOnly ? (bigRout ? 14 : 12) : bigRout ? 11 : 9;
+    const capFracRout = routStaticOnly ? (bigRout ? 0.46 : 0.40) : bigRout ? 0.38 : 0.32;
     const routCap = turnLimit > 0 ? Math.min(capMax, Math.max(baseFinishTurns + 2, Math.floor(turnLimit * capFracRout))) : capMax;
     const routTurns = routStaticOnly
       ? Math.min(routCap, Math.ceil(routEnemyCount * 0.95) + Math.ceil(initAvgCmdDist / 5) + 1)

@@ -488,6 +488,55 @@ export function buildMacroPlans(
     });
     push('유비 대피 + 전선 교전', evadeOrders);
 
+    // 5a-bis) Optional Boss-Sparing Leader Evade: keeps pure Macro 5a intact for emergencies while giving
+    // rollout search a clean candidate that avoids accidentally executing a low-HP or duel-protected boss
+    // when non-boss enemies still remain during farming!
+    const bossForEvade = victorySlot !== NONE ? s.enemies.find((e) => e.slot === victorySlot) : undefined;
+    const bossHasDuelEvade = Boolean(
+      bossForEvade &&
+        stageIntel?.duels?.some(
+          (d) =>
+            d.enemyOfficer === bossForEvade.officer &&
+            (d.actorOfficer === 0x400 || s.ours.some((u) => u.officer === d.actorOfficer)),
+        ),
+    );
+    if (
+      !inFinish &&
+      strategy.farming &&
+      !combatCrisisMacro &&
+      s.ours.length >= 3 &&
+      bossForEvade &&
+      (ratio(bossForEvade) < 0.45 || bossHasDuelEvade) &&
+      s.enemies.some((e) => e.slot !== victorySlot)
+    ) {
+      const nonBossPool = s.enemies.filter((e) => e.slot !== victorySlot && (!isolateSleepingEarly || !isSleepingEnemy(e)));
+      const fallbackNonBoss = nonBossPool.length > 0 ? nonBossPool : s.enemies.filter((e) => e.slot !== victorySlot);
+      const nonBossLeaderThreat = leaderUnderThreat
+        ? fallbackNonBoss
+            .filter((e) => dist(e, leader) <= 6)
+            .sort((a, b) => dist(a, leader) - dist(b, leader) || ratio(a) - ratio(b))[0]
+        : undefined;
+      const spareBossEvadeOrders: Order[] = evadeOrders.map((o) => {
+        if (o.slot === leader.slot || o.slot === vipSlot) return o;
+        if (o.mode !== MODE_ATTACK && o.target !== victorySlot) return o;
+        const u = s.bySlot.get(o.slot);
+        if (!u || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) return o;
+        const pick =
+          (nonBossLeaderThreat && dist(u, nonBossLeaderThreat) <= 7 ? nonBossLeaderThreat : undefined) ??
+          fallbackNonBoss.slice().sort((a, b) => dist(u, a) - dist(u, b))[0];
+        if (!pick) return o;
+        return guardDeferredActor(u, {
+          slot: u.slot,
+          mode: MODE_MOVE,
+          target: pick.slot,
+          tx: pick.x,
+          ty: pick.y,
+          text: `${u.name}: 보스 보존 · 비보스 교전 → ${pick.name}`,
+        });
+      });
+      push('유비 대피 + 보스 보존 교전', spareBossEvadeOrders);
+    }
+
     // 5a) VIP Immediate Hold-Heal + Bodyguard Interception (lets threatened wounded 유비/VIP drink 보리/콩 or take #24 heal cleanly!)
     const leaderHurtThreat =
       ratio(leader) < 0.78 &&
@@ -539,10 +588,13 @@ export function buildMacroPlans(
     !tmap.hasMobileEnemies,
   );
   const vipUnitMacro = vipSlot !== NONE && vipSlot !== s.leader ? s.bySlot.get(vipSlot) : undefined;
+  const chipInfo5b = pickChipFarmTarget(s, terrain, stageIntel, victorySlot);
+  const foe5b = chipInfo5b?.target ?? s.enemies[0];
+  const foe5bOnRec = Boolean(foe5b && RECOVERY.has(terrain[foe5b.y * s.width + foe5b.x]));
   const squadHealthyForFarm =
-    (!leader || (ratio(leader) >= 0.72 && (leader.flags & UnitFlag.Confused) === 0)) &&
-    (!vipUnitMacro || (ratio(vipUnitMacro) >= 0.72 && (vipUnitMacro.flags & UnitFlag.Confused) === 0)) &&
-    !s.ours.some((u) => (u.flags & UnitFlag.Confused) !== 0 || ratio(u) < 0.55);
+    (!leader || (ratio(leader) >= (foe5bOnRec ? 0.65 : 0.72) && (leader.flags & UnitFlag.Confused) === 0)) &&
+    (!vipUnitMacro || (ratio(vipUnitMacro) >= (foe5bOnRec ? 0.65 : 0.72) && (vipUnitMacro.flags & UnitFlag.Confused) === 0)) &&
+    !s.ours.some((u) => (u.flags & UnitFlag.Confused) !== 0 || (!foe5bOnRec && ratio(u) < 0.55));
   const loneDefectLowHp = Boolean(
     s.enemies.length === 1 &&
       stageIntel?.adjEvents?.some(
@@ -561,22 +613,22 @@ export function buildMacroPlans(
     squadHealthyForFarm &&
     s.turnLimit > 0 &&
     remaining >= dynFinishMacro + 2 &&
-    !hasAreaAmbushMacro &&
+    (!hasAreaAmbushMacro || Boolean(foe5b && foe5bOnRec && s.ours.some((u) => dist(u, foe5b) <= 4))) &&
     !hasFutureTurnAmbushMacro &&
     !hasUncollectedTreasure &&
     !imminentReinforceEarly &&
     hasFarmResMacro &&
-    s.enemies.length <= (farmResMacro.twoEnemySandbag ? 2 : Math.max(1, fpMacro.spareEnemies));
+    s.enemies.length <=
+      (farmResMacro.isolatedRecBoss ? 5 : farmResMacro.twoEnemySandbag ? 2 : Math.max(1, fpMacro.spareEnemies));
 
   // 5b) Safe End-of-Battle EXP Farm Formation (supports 1..3 군악대 disjoint '+' crosses at safe dist-3
-  //     so 4..12 allies fire #18/#15/#21/#24/#30 (+8/+12 EXP) simultaneously, plus safe fortress chipper!)
-  if (safeFarmAtTurn0 && (farmResMacro.hasBand || Boolean(s.enemies[0] && RECOVERY.has(terrain[s.enemies[0].y * s.width + s.enemies[0].x])))) {
+  //     so 4..12 allies fire #18/#15/#21/#24/#30 (+8/+12 EXP) simultaneously, plus safe fortress/village chippers!)
+  if (safeFarmAtTurn0 && (farmResMacro.hasBand || foe5bOnRec)) {
     const bandUnits = s.ours.filter((u) => u.cls === CLASS_BAND);
     const bandSlotSet = new Set(bandUnits.map((b) => b.slot));
-    const foe = s.enemies[0];
+    const foe = foe5b;
     const farmClaimed = new Set<number>();
-    const foeIdx = foe ? foe.y * s.width + foe.x : -1;
-    const foeOnRec = Boolean(foe && foeIdx >= 0 && RECOVERY.has(terrain[foeIdx]));
+    const foeOnRec = foe5bOnRec;
     const hasBossEvent = Boolean(
       foe &&
         stageIntel &&
@@ -597,7 +649,7 @@ export function buildMacroPlans(
       farmResMacro.chipFarmReady && foe && foeOnRec && !hasBossEvent
         ? selectSafeChippers(s, terrain, foe, vipSlot, stageIntel, victorySlot)
         : [];
-    const chipper = chipList5b[0];
+    const chipSlots5b = new Set(chipList5b.map((c) => c.slot));
     // Place all 1..3 군악대 anchors first, spreading additional bands >=3 tiles apart so '+' crosses never collide!
     const bandAnchorBySlot = new Map<number, { x: number; y: number; moved: boolean }>();
     const placedBandAnchors: { x: number; y: number }[] = [];
@@ -660,7 +712,7 @@ export function buildMacroPlans(
           ? { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: anc.x, ty: anc.y, text: `${u.name}: 군악대 안전 이동 (${anc.x},${anc.y})` }
           : { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 군악대 안전 파밍 중심` };
       }
-      if (chipper && foe && u.slot === chipper.slot) {
+      if (foe && chipSlots5b.has(u.slot)) {
         return {
           slot: u.slot,
           mode: MODE_MOVE,
@@ -669,6 +721,9 @@ export function buildMacroPlans(
           ty: foe.y,
           text: `${u.name}: 안전 요새 견제 파밍 → ${foe.name}`,
         };
+      }
+      if (foeOnRec && ratio(u) < 0.55 && (!RECOVERY.has(terrain[u.y * s.width + u.x]) || (foe && dist(u, foe) <= 1))) {
+        return retreatWounded(u, farmClaimed);
       }
       if (placedBandAnchors.length > 0 && needsExp(u) && crossSpots.length > 0) {
         if (placedBandAnchors.some((p) => dist(u, p) === 1) && (!foe || dist(u, foe) >= 2)) {
@@ -926,6 +981,16 @@ export function buildMacroPlans(
     };
     const fortOrders: Order[] = s.ours.map((u) => {
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (u.cls === CLASS_SUPPLY && canCastHpHeal(u, s.learnTable)) {
+        const hurt = findPriorityWoundedAlly(s, vipSlot, u.slot);
+        if (hurt && ratio(hurt) < 0.72 && dist(u, hurt) > 2) {
+          const step = pickSafeSupportStep(u, hurt, s, terrain, occupied, fortClaimed, tmap);
+          if (step) {
+            fortClaimed.add(step.idx);
+            return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 치유 합류 이동 (${step.x},${step.y})` };
+          }
+        }
+      }
       const isRear =
         u.slot === s.leader || u.slot === vipSlot || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || u.cls === CLASS_SORCERER;
       const uCells = reachableCells(u, s, terrain, occupied, fortClaimed);
@@ -1247,6 +1312,16 @@ export function buildMacroPlans(
     const leaderRef = s.bySlot.get(s.leader);
     const coverOrders: Order[] = s.ours.map((u) => {
       if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
+      if (u.cls === CLASS_SUPPLY && canCastHpHeal(u, s.learnTable)) {
+        const hurt = findPriorityWoundedAlly(s, vipSlot, u.slot);
+        if (hurt && ratio(hurt) < 0.72 && dist(u, hurt) > 2) {
+          const step = pickSafeSupportStep(u, hurt, s, terrain, occupied, claimed, tmap);
+          if (step) {
+            claimed.add(step.idx);
+            return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: step.x, ty: step.y, text: `${u.name}: 치유 합류 이동 (${step.x},${step.y})` };
+          }
+        }
+      }
       const isRear =
         u.slot === s.leader || u.slot === vipSlot || u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY || ratio(u) < 0.65;
       const cells = reachableCells(u, s, terrain, occupied, claimed);
@@ -1520,7 +1595,7 @@ export function buildMacroPlans(
     exitRunner && exitRunnerDist < EXIT_UNREACHABLE
       ? Math.ceil(exitRunnerDist / Math.max(2, (CLASS_MOVE[exitRunner.cls] ?? 4) - 0.5)) + 1
       : 999;
-  const exitFeasibleMacro = exitRunnerTurns <= remaining + 1;
+  const exitFeasibleMacro = exitRunnerTurns <= remaining + (cmd ? 1 : 2);
   const routEscapeWindow =
     Boolean(stageIntel?.routVictoryOnly && stageIntel.exits.length > 0 && s.enemies.length >= 4) &&
     exitFeasibleMacro &&
@@ -1563,7 +1638,7 @@ export function buildMacroPlans(
       const exitOnly = stageIntel.preferredVictory === 'exit';
       const runnerExitDist = exitCostAt(runner.x, runner.y, runner.y * s.width + runner.x);
       const enemiesAhead = s.enemies.filter((e) => exitCostAt(e.x, e.y, e.y * s.width + e.x) < runnerExitDist && dist(e, runner) <= 7);
-      const screenExitPath = exitOnly || combatCrisisMacro || (!cmd && s.enemies.length >= 4) || enemiesAhead.length > 0;
+      const screenExitPath = exitOnly || combatCrisisMacro || enemiesAhead.length > 0;
       const aheadBlocker = screenExitPath
         ? enemiesAhead.sort((a, b) => dist(a, runner) - dist(b, runner))[0] ?? null
         : null;
@@ -1582,8 +1657,8 @@ export function buildMacroPlans(
         }
         if (hasMpOverflowRisk(u)) return baseOrders.find((o) => o.slot === u.slot)!;
         if (screenExitPath) {
-          // On escape-only, rout-only, or combat-crisis emergency-exit stages, escorts clear blockers ahead of the runner
-          // and withdraw/screen WITH the runner toward the exit instead of diving into pursuers!
+          // On escape-only, combat-crisis, or blocked-corridor emergency-exit stages, escorts clear blockers ahead
+          // of the runner and withdraw/screen WITH the runner toward the exit instead of diving into pursuers!
           if (aheadBlocker && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY && ratio(u) >= 0.55) {
             return {
               slot: u.slot,
@@ -1618,7 +1693,7 @@ export function buildMacroPlans(
         return { slot: u.slot, mode: MODE_ATTACK, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 탈출 호위 교전` };
       });
       push(exitOnly ? '탈출 지점 호위' : '비상 탈출 돌파', exitOrders);
-      if ((exitOnly || combatCrisisMacro) && plans.length > 2) {
+      if ((exitOnly || combatCrisisMacro || routEscapeWindow) && plans.length > 2) {
         const last = plans.pop()!;
         plans.splice(1, 0, last);
       }
@@ -2367,17 +2442,20 @@ export function buildMacroPlans(
             return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: stepOut.x, ty: stepOut.y, text: `${u.name}: 일기토 착즙 보존 이격 (${stepOut.x},${stepOut.y})` };
           }
         }
+        const chipEligible15b =
+          chipInfoMacro && chipInfoMacro.target.slot === loneSpared.slot
+            ? selectSafeChippers(
+                s,
+                terrain,
+                loneSpared,
+                vipSlot,
+                stageIntel,
+                victorySlot,
+                (x, avail) => inDebuffRange(x.x, x.y, avail),
+              )
+            : [];
         if (chipInfoMacro && chipInfoMacro.target.slot === loneSpared.slot && !isEndingEventActorOnFoe) {
-          const chipEligible = selectSafeChippers(
-            s,
-            terrain,
-            loneSpared,
-            vipSlot,
-            stageIntel,
-            victorySlot,
-            (x, avail) => inDebuffRange(x.x, x.y, avail),
-          );
-          if (chipEligible.some((c) => c.slot === u.slot)) {
+          if (chipEligible15b.some((c) => c.slot === u.slot)) {
             const label = chipInfoMacro.isPreDuelBoss ? '일기토 전 보스 견제 파밍' : '요새 안전 짤짤이 파밍';
             const canHoldStrike =
               inPhysicalAttackRange(u, loneSpared) &&
@@ -2386,6 +2464,35 @@ export function buildMacroPlans(
               return { slot: u.slot, mode: MODE_HOLD, target: NONE, tx: u.x, ty: u.y, text: `${u.name}: 제자리 ${label} → ${loneSpared.name}` };
             }
             return { slot: u.slot, mode: MODE_MOVE, target: loneSpared.slot, tx: loneSpared.x, ty: loneSpared.y, text: `${u.name}: ${label} → ${loneSpared.name}` };
+          }
+        }
+        if (
+          chipInfoMacro &&
+          chipInfoMacro.target.slot === loneSpared.slot &&
+          chipEligible15b.length === 0 &&
+          RECOVERY.has(terrain[loneSpared.y * s.width + loneSpared.x]) &&
+          loneSpared.mode === MODE_WAIT &&
+          loneSpared.morale >= 40
+        ) {
+          const regenStep = Math.trunc(loneSpared.maxTroops / 5);
+          const weakThresh = regenStep * 2;
+          if (loneSpared.troops + regenStep > weakThresh) {
+            const wakeReach = (CLASS_MOVE[loneSpared.cls] ?? 4) + Math.max(1, classReach(loneSpared.cls));
+            if (dFoe <= wakeReach) {
+              const uCells = reachableCells(u, s, terrain, occupied, drainClaimed);
+              const otherCmd = victorySlot !== NONE && victorySlot !== loneSpared.slot ? s.enemies.find((e) => e.slot === victorySlot) : undefined;
+              const outOfWake =
+                uCells
+                  .filter((c) => dist(c, loneSpared) > wakeReach && (!otherCmd || dist(c, otherCmd) >= 2))
+                  .sort((a, b) => dist(a, loneSpared) - dist(b, loneSpared))[0] ??
+                uCells
+                  .filter((c) => dist(c, loneSpared) > dFoe && (!otherCmd || dist(c, otherCmd) >= 2))
+                  .sort((a, b) => dist(b, loneSpared) - dist(a, loneSpared))[0];
+              if (outOfWake) {
+                drainClaimed.add(outOfWake.idx);
+                return { slot: u.slot, mode: MODE_MOVE_ONLY, target: NONE, tx: outOfWake.x, ty: outOfWake.y, text: `${u.name}: 회복 샌드백 보존 이격 (${outOfWake.x},${outOfWake.y})` };
+              }
+            }
           }
         }
         // Wounded fighter during FARM_DRAIN: step onto a reachable safe recovery tile (or march toward nearest empty RECOVERY tile) to heal and rotate back in!

@@ -3726,12 +3726,15 @@ describe('multi-turn lookahead planner', () => {
     // Moving east toward bridge (9,5) must strictly decrease routDistMap cost from (2,2) -> (6,2)
     expect(snap.routDistMap![2 * 12 + 6]).toBeLessThan(snap.routDistMap![2 * 12 + 2]);
 
-    // computeDynamicFinishTurns: static-only rout garrison allows wider cap than active mobile waves
+    // computeDynamicFinishTurns: static-only rout garrison allows wider cap than active mobile waves,
+    // and large routs (>=6 enemies) scale cap from 9/12 to 11/14.
+    const smallActiveRout = computeDynamicFinishTurns(14, 10, 30, 5, false, false, false, 1, 6, false, -1, 5, false);
     const activeRout = computeDynamicFinishTurns(14, 10, 30, 5, false, false, false, 1, 6, false, -1, 12, false);
     const staticRout = computeDynamicFinishTurns(14, 10, 30, 5, false, false, false, 1, 6, false, -1, 12, true);
-    expect(activeRout).toBeLessThanOrEqual(9);
+    expect(smallActiveRout).toBeLessThanOrEqual(9);
+    expect(activeRout).toBeLessThanOrEqual(11);
     expect(staticRout).toBeGreaterThanOrEqual(activeRout);
-    expect(staticRout).toBeLessThanOrEqual(12);
+    expect(staticRout).toBeLessThanOrEqual(14);
   });
 
   it('pickBossMarchOrder strikes a reachable corridor blocker when a wall detour stalls forward progress', () => {
@@ -3916,5 +3919,237 @@ describe('multi-turn lookahead planner', () => {
     expect(Math.abs(oLeader.tx - 8) + Math.abs(oLeader.ty - 5)).toBe(1);
     expect(oAlly.target).not.toBe(15);
   });
+
+  it('selectSafeChippers pins a mobile recovery-tile sandbag <=20% HP so post-regen stays <=40% (isWeak)', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 64;
+    const ds = file.subarray(1);
+    ds[0xe194] = 12;
+    ds[0xe195] = 10;
+    ds[0xe198] = 8;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b111; // slots 0, 1, 2
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, atkStat: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = atkStat;
+      ds[o + 0x19] = atkStat;
+      ds[o + 0x1a] = 70;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    // Sandbag at (6,5) on recovery fortress (terrain=13) with MODE_WAIT (mobile!), Lv.12 cls=0 (maxTroops=1200), hp=430 (36%)
+    putU(0, 0, 2, 5, 0, 12, 1200, 75, 7); // 유비 safe
+    putU(1, 1, 5, 5, 0, 5, 700, 55, 7); // lighter low-level chipper (leaves sandbag >20% alone)
+    putU(2, 2, 7, 5, 0, 10, 1000, 88, 7); // heavier safe chipper that pins <=20% (240 HP) without overkill
+    putU(15, 10, 6, 5, 0, 12, 430, 75, MODE_WAIT); // mobile sandbag on recovery tile
+
+    const terrain = new Uint8Array(12 * 10);
+    terrain[5 * 12 + 6] = 13; // recovery fortress under sandbag
+    const s = parseState(file)!;
+    const sandbag = s.enemies[0];
+    const chippers = selectSafeChippers(s, terrain, sandbag, 0, undefined, 15);
+    expect(chippers.length).toBeGreaterThanOrEqual(1);
+    // Heavy chipper (slot 2) must be included to drive sandbag <= 20% before enemy-turn +20% regen
+    expect(chippers.some((c) => c.slot === 2)).toBe(true);
+  });
+
+  it('Macro 5a-bis emits an optional boss-sparing evade plan alongside pure Macro 5a when a low-HP victory boss coexists with non-bosses', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 65;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 12;
+    ds[0xe198] = 12;
+    ds[0xe199] = 40;
+    ds[0x3ad5] = 0b111; // slots 0, 1, 2
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 5, 6, 0, 8, 900, 7); // 유비 healthy
+    putU(1, 1, 6, 6, 6, 10, 1100, 7); // 관우 adjacent to low-HP boss
+    putU(2, 2, 6, 5, 6, 10, 1100, 7); // 장비 adjacent to low-HP boss
+    putU(15, 10, 7, 6, 0, 10, 200, 2); // victory boss at 20% HP (<45%)
+    putU(16, 11, 12, 6, 0, 10, 900, 1); // remaining non-boss enemy
+
+    const terrain = new Uint8Array(16 * 12);
+    const s = parseState(file)!;
+    const tmap = buildTacticalMap(s, terrain);
+    const intel: StageIntel = {
+      duels: [],
+      adjEvents: [],
+      treasures: [],
+      ambushes: [],
+      mapSwitches: [],
+      victoryOfficer: 10,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      routVictoryOnly: false,
+      exits: [],
+      preferredVictory: 'combat-team-exp',
+    };
+    const plans = buildMacroPlans(s, terrain, tmap, EVOLVED_STRATEGY, false, false, intel, 15, 0);
+    const pureEvade = plans.find((p) => p.label === '유비 대피 + 전선 교전');
+    const spareEvade = plans.find((p) => p.label === '유비 대피 + 보스 보존 교전');
+    expect(pureEvade).toBeDefined();
+    expect(spareEvade).toBeDefined();
+    // Fighters in 5a-bis must redirect to non-boss slot 16 instead of executing low-HP boss slot 15
+    const o1 = spareEvade!.orders.find((o) => o.slot === 1)!;
+    const o2 = spareEvade!.orders.find((o) => o.slot === 2)!;
+    expect(o1.target).toBe(16);
+    expect(o2.target).toBe(16);
+  });
+
+  it('Macro 5e and Macro 9 steer CLASS_SUPPLY healers toward wounded frontliners instead of drifting away', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 66;
+    const ds = file.subarray(1);
+    ds[0xe194] = 16;
+    ds[0xe195] = 12;
+    ds[0xe198] = 4;
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b111;
+    const lt = 0x4510;
+    ds.fill(0xff, lt, lt + 36 * CLASS_COUNT);
+    ds[lt + 24 * CLASS_COUNT + 11] = 1; // CLASS_SUPPLY knows #24 HP heal
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      ds[r + 0xd] = mp;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 80;
+      ds[o + 0x19] = 80;
+      ds[o + 0x1a] = 80;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 5, 5, 0, 12, 1200, 10, 7); // 유비 healthy
+    putU(1, 1, 2, 5, 11, 12, 1100, 30, 7); // 손건 CLASS_SUPPLY west of squad
+    putU(2, 2, 8, 5, 6, 12, 550, 10, 7); // wounded frontliner (<50% HP) east at (8,5)
+    putU(15, 10, 13, 5, 1, 12, 1200, 0, 1); // mobile enemy east
+
+    const terrain = new Uint8Array(16 * 12);
+    // Attractive forest west of 손건 at (0,5) that would previously lure 손건 away from wounded ally
+    terrain[5 * 16 + 0] = 3;
+    const s = parseState(file)!;
+    const tmap = buildTacticalMap(s, terrain);
+    const plans = buildMacroPlans(s, terrain, tmap, EVOLVED_STRATEGY, false, false, undefined, 15, 0);
+    const fortPlan = plans.find((p) => p.label === '요새·길목 방어선 구축');
+    const coverPlan = plans.find((p) => p.label === '고방어 지형 전개');
+    expect(fortPlan).toBeDefined();
+    expect(coverPlan).toBeDefined();
+    const oFort = fortPlan!.orders.find((o) => o.slot === 1)!;
+    const oCover = coverPlan!.orders.find((o) => o.slot === 1)!;
+    expect(oFort.tx).toBeGreaterThan(2);
+    expect(oCover.tx).toBeGreaterThan(2);
+  });
+
+  it('Macro 12a routEscapeWindow prioritizes emergency escape and keeps non-crisis escorts fighting when exit corridor is open', () => {
+    const file = new Uint8Array(STATE_SIZE);
+    file[0] = 67;
+    const ds = file.subarray(1);
+    ds[0xe194] = 20;
+    ds[0xe195] = 20;
+    ds[0xe198] = 22; // turn 23/30 -> remaining=7
+    ds[0xe199] = 30;
+    ds[0x3ad5] = 0b11111; // 5 allies (non-crisis vs 5 enemies)
+    const putU = (slot: number, off: number, x: number, y: number, cls: number, lv: number, hp: number, mode: number) => {
+      const r = 0xe2a2 + slot * 14;
+      ds[r] = off;
+      ds[r + 3] = x;
+      ds[r + 4] = y;
+      ds[r + 5] = 0xff;
+      ds[r + 9] = 2;
+      ds[r + 0xb] = mode;
+      ds[r + 0xc] = 100;
+      const o = 0x7a94 + off * 0x2c;
+      ds[o + 0x18] = 85;
+      ds[o + 0x19] = 85;
+      ds[o + 0x1a] = 75;
+      ds[o + 0x1e] = hp & 0xff;
+      ds[o + 0x1f] = hp >> 8;
+      ds[o + 0x20] = cls;
+      ds[o + 0x21] = lv;
+      for (let k = 0; k < 8; k++) ds[o + 0x23 + k] = 0xff;
+    };
+    putU(0, 0, 8, 4, 0, 14, 1400, 7); // 유비 north of enemies, open feasible path to exit (2,0)
+    putU(1, 1, 12, 12, 6, 15, 1600, 7);
+    putU(2, 2, 13, 12, 6, 15, 1600, 7);
+    putU(3, 3, 11, 12, 0, 14, 1400, 7);
+    putU(4, 4, 12, 13, 0, 14, 1400, 7);
+    // 5 enemies south at y=16..18 (exit corridor north-west to (2,0) is completely clear!)
+    putU(15, 10, 12, 17, 0, 14, 1400, 3);
+    putU(16, 11, 13, 17, 0, 14, 1400, 3);
+    putU(17, 12, 11, 17, 0, 14, 1400, 3);
+    putU(18, 13, 12, 18, 0, 14, 1400, 3);
+    putU(19, 14, 14, 17, 0, 14, 1400, 3);
+
+    const terrain = new Uint8Array(20 * 20);
+    terrain[4 * 20 + 10] = 13; // fortress east of 유비 so Macro 5a (defense) and Macro 12a (exit sprint) differ
+    const s = parseState(file)!;
+    const tmap = buildTacticalMap(s, terrain);
+    const intel: StageIntel = {
+      duels: [],
+      adjEvents: [],
+      treasures: [],
+      ambushes: [],
+      mapSwitches: [],
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatVictoryBonusExp: 50,
+      hasCombatVictory: true,
+      routVictoryOnly: true,
+      exits: [{ officer: 0, x1: 2, y1: 0, x2: 2, y2: 0, teamBonusExp: 50 }],
+      preferredVictory: 'combat-team-exp',
+    };
+    const snap = buildSnapshot(s, terrain, undefined, intel);
+    const plans = buildMacroPlans(s, terrain, tmap, EVOLVED_STRATEGY, true, true, intel, NONE, 0, snap.exitDistMap, snap.exitTarget, snap.routDistMap);
+    const escIdx = plans.findIndex((p) => p.label === '비상 탈출 돌파');
+    expect(escIdx).toBeGreaterThanOrEqual(0);
+    expect(escIdx).toBeLessThanOrEqual(3); // promoted near front of plans during routEscapeWindow
+    const escPlan = plans[escIdx];
+    const oLiu = escPlan.orders.find((o) => o.slot === 0)!;
+    const oGuan = escPlan.orders.find((o) => o.slot === 1)!;
+    expect(oLiu.mode).toBe(MODE_MOVE_ONLY);
+    expect(oLiu.tx + oLiu.ty).toBeLessThan(8 + 4); // 유비 moves toward exit (2,0)
+    expect(oGuan.mode).toBe(MODE_ATTACK); // non-crisis escort keeps fighting instead of passive 0-kill retreat
+  });
 });
+
 
