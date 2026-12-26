@@ -1,14 +1,12 @@
 // Direct-Action Tactical Battle Planner for Classic DOS Format v3 (aiblob.asm).
 //
 // 100% general (zero hardcoded stages, officers, or coordinates).
-// Architecture: 2-Turn (4-Ply: Us T1 -> Enemy T1 -> Us T2 -> Enemy T2) Real-Engine
-// Portfolio Rollout Planner.
+// Architecture: 3-4 Turn (6-8 Ply) Real-Engine Beam Search + 5-Seed Monte Carlo Verification.
 //
-// Instead of betting the turn on a single fragile 1-ply heuristic guess, we generate
-// a small portfolio of clean, orthogonal squad-level tactical policies (ASSAULT,
-// BOSS_STRIKE, DEFEND, KITE, LURE, FARM, ESCAPE), simulate EVERY unique candidate
-// forward for 2 full turns through the exact MAIN.EXE combat/AI/regen engine across
-// multiple RNG seeds, and pick the plan with the best real simulated outcome.
+// Instead of betting the turn on 1-2 ply heuristic tuning, we branch forward 3-4 full turns
+// (6-8 plies: Us -> Allied NPC -> Enemy -> Regen repeated) through the exact MAIN.EXE combat/AI
+// engine, score future states with a pure 5-term material/victory evaluator, and verify top
+// Turn-1 candidates across 5 diverse RNG seeds with per-unit rescue/refinement.
 
 import { DirectKind, computeReachGrid, executeDirectUnit, type DirectAction } from './direct';
 import {
@@ -100,7 +98,7 @@ export interface DirectPlanResult {
   summary: string;
 }
 
-type PolicyId = 'ASSAULT' | 'BOSS_STRIKE' | 'DEFEND' | 'KITE' | 'LURE' | 'FARM' | 'ESCAPE';
+type PolicyId = 'TERRAIN_PHALANX' | 'BAIT_ONE' | 'ASSAULT' | 'REGROUP_HEAL' | 'BOSS_STRIKE' | 'FARM' | 'ESCAPE';
 
 interface TacticalPolicy {
   id: PolicyId;
@@ -116,12 +114,16 @@ interface TacticalPolicy {
   crowdPenalty: number;
   /** Multiplier on terrain defence & recovery tile preference. */
   terrainWeight: number;
-  /** Weight for advancing toward primary goals (0 in KITE). */
+  /** Weight for advancing toward primary goals (0 in REGROUP_HEAL). */
   marchWeight: number;
-  /** Pull back from enemies & heal aggressively. */
+  /** Pull back from enemies & shuttle wounded units to recovery villages/forts. */
   kiteMode: boolean;
-  /** Send 1-2 healthy tanks onto high-def edge-lure tiles while keeping rest safe. */
-  lureMode: boolean;
+  /** Full-map recovery-tile shuttle for battered units when sustain is scarce. */
+  healShuttleMode: boolean;
+  /** Surgical AiMode.Wait single-pull: 1 tank/duelist steps onto cellEnemyCount===1 while rest stage at 0 threat. */
+  baitOneMode: boolean;
+  /** Avoid unfavorable non-lethal melee counter-trades on low-defense terrain. */
+  avoidBadTrade: boolean;
   /** Dedicated EXP farming mode (Band `+` crosses, sandbag preservation, #15..#35). */
   farmMode: boolean;
   /** Escape sprint mode (VIP sprints to exit; escorts screen). */
@@ -203,6 +205,10 @@ interface BattleContext {
   npcThreatensBoss: boolean;
   bossActivelyCharging: boolean;
   bossMinDistToSquad: number;
+  nearbyChargingEnemies: number;
+  nearbyEnemies: number;
+  avgSquadHpRatio: number;
+  anyUnitCritical: boolean;
   ambushList: { x1: number; y1: number; x2: number; y2: number }[];
   isVipSlot: (ai: AiState, cs: CombatState, slot: number) => boolean;
   isFarmableSandbag: (ai: AiState, es: number, enemyCount: number, ourCount: number) => boolean;
@@ -218,48 +224,49 @@ interface ScoredCandidate {
   isChipSetup: boolean;
 }
 
-interface RolloutOutcome {
-  wonTurn: 0 | 1 | 2;
-  wonByEarlyExit: boolean;
-  wonEarlyWhileFarmable: boolean;
-  vipDead: boolean;
-  vipCrit: boolean;
-  vipMinHpRatio: number;
-  vipDeadEnd: boolean;
-  allyDeaths: number;
-  allyDeathsT1: number;
-  zeroSustainCritAllies: number;
-  allyHpLostRatio: number;
-  enemiesKilled: number;
-  bossDmgRatio: number;
-  totalEnemyDmg: number;
-  avgAllyHpRatio: number;
-  weightedExpGained: number;
-  itemsUsed: number;
-  ambushTriggered: boolean;
-  duelTriggered: boolean;
-  treasureCollected: boolean;
-  combatProgress: number;
-  escapeProgress: number;
-  anyCombatOrSupport: boolean;
+interface SearchSnapshot {
+  initEnemyCount: number;
+  initBossHp: number;
+  initEnemyHpBars: number;
+  trackedOurs: number[];
+  initAllyExp: Int32Array;
+  initCombatDist: Int32Array;
+  initEscapeDist: Int32Array;
 }
 
-interface AggregateEval {
-  score: number;
-  vipDead: boolean;
-  vipCrit: boolean;
-  vipMinHpRatio: number;
-  maxAllyDeaths: number;
-  avgAllyDeaths: number;
-  wonRate: number;
-  wonTurn1: boolean;
+interface BeamNode {
+  state: WorkingState;
+  rootIndex: number;
+  depth: number;
+  policyChain: PolicyId[];
+  wonTurn: number;
   wonByEarlyExit: boolean;
   wonEarlyWhileFarmable: boolean;
+  vipDeadTurn: number;
+  vipMinHpRatio: number;
+  deadAllySlots: number[];
+  allyDeathsT1: number;
+  itemsUsed: number;
+  ambushPopped: boolean;
+  duelTriggered: boolean;
+  duelBonusExp: number;
+  treasureCollected: boolean;
+  enemiesKilled: number;
+  enemyHpBarsRemoved: number;
+  bossDmgRatio: number;
+  weightedExpGained: number;
+  combatProgress: number;
+  escapeProgress: number;
+  score: number;
+}
+
+interface MultiSeedEval {
+  score: number;
+  vipDeadCount: number;
+  vipMinHpRatio: number;
+  maxAllyDeaths: number;
+  wonRate: number;
   avgWeightedExp: number;
-  avgEnemiesKilled: number;
-  avgItemsUsed: number;
-  avgBossDmgRatio: number;
-  avgProgress: number;
   deadAllySlots: number[];
 }
 
@@ -1049,6 +1056,30 @@ function buildBattleContext(
   const farmCands = enemySlots.filter((es) => isFarmableSandbag(ai, es, enemySlots.length, ourSlots.length));
   const sandbagSlot = farmCands.length > 0 ? pickSandbagSlot(ai, farmCands, bossSlot, endingDuelEnemySlots) : NONE;
 
+  let nearbyChargingEnemies = 0;
+  let nearbyEnemies = 0;
+  for (const es of enemySlots) {
+    const eu = ai.units[es];
+    let minD = 999;
+    for (const os of ourSlots) {
+      const d = manhattan(eu.x, eu.y, ai.units[os].x, ai.units[os].y);
+      if (d < minD) minD = d;
+    }
+    if (minD <= 10) {
+      nearbyEnemies++;
+      if (eu.mode !== AiMode.Wait && eu.mode !== AiMode.Hold) nearbyChargingEnemies++;
+    }
+  }
+  let hpSum = 0;
+  let anyUnitCritical = false;
+  for (const os of ourSlots) {
+    const o = ai.officers[ai.units[os].officer];
+    const r = maxHp(o) > 0 ? o.hp / maxHp(o) : 1;
+    hpSum += r;
+    if (r < (isVipSlot(ai, cs, os) ? 0.65 : 0.48)) anyUnitCritical = true;
+  }
+  const avgSquadHpRatio = ourSlots.length > 0 ? hpSum / ourSlots.length : 1;
+
   return {
     width: ai.width,
     height: ai.height,
@@ -1083,6 +1114,10 @@ function buildBattleContext(
     npcThreatensBoss,
     bossActivelyCharging,
     bossMinDistToSquad,
+    nearbyChargingEnemies,
+    nearbyEnemies,
+    avgSquadHpRatio,
+    anyUnitCritical,
     ambushList,
     isVipSlot,
     isFarmableSandbag,
@@ -1090,16 +1125,15 @@ function buildBattleContext(
 }
 
 // ============================================================================
-// 3. Clean Orthogonal Tactical Policies
+// 3. Clean Orthogonal Tactical Policies (Branching Moves for 4-Turn Beam Search)
 // ============================================================================
 
-function buildPortfolioPolicies(
+function makePolicyById(
+  id: PolicyId,
   ctx: BattleContext,
   enemyCount: number,
   ourCount: number,
-  escapeReachable: boolean,
-): TacticalPolicy[] {
-  const policies: TacticalPolicy[] = [];
+): TacticalPolicy {
   const bossSafeToProtect =
     ctx.allowFarmNow &&
     !ctx.npcThreatensBoss &&
@@ -1109,153 +1143,177 @@ function buildPortfolioPolicies(
     enemyCount > 1 &&
     ourCount >= 3;
 
-  // 1) ASSAULT: Decisive focus-fire & wave clearing (never protects an actively charging boss!)
-  policies.push({
-    id: 'ASSAULT',
-    phase: 'COMBAT',
-    label: '교전·돌파',
-    protectBoss: bossSafeToProtect,
-    focusBoss: false,
-    threatWeight: 0.14,
-    crowdPenalty: 580,
-    terrainWeight: 1.8,
-    marchWeight: 36,
-    kiteMode: false,
-    lureMode: false,
-    farmMode: false,
-    escapeMode: false,
-    allowRiskyFinish: false,
-    beanHpThresh: 0.44,
-  });
-
-  // 2) BOSS_STRIKE: Full commitment to killing bossSlot / triggering battle duels (zero protectBoss!)
-  if (ctx.bossSlot !== NONE) {
-    const urgentBoss = ctx.remTurns <= ctx.finishBuffer + 2 || ctx.bossActivelyCharging;
-    policies.push({
-      id: 'BOSS_STRIKE',
-      phase: 'FINISH',
-      label: '마무리·보스집중',
-      protectBoss: false,
-      focusBoss: true,
-      threatWeight: urgentBoss ? 0.05 : 0.16,
-      crowdPenalty: urgentBoss ? 140 : 620,
-      terrainWeight: urgentBoss ? 1.0 : 2.0,
-      marchWeight: urgentBoss ? 165 : 70,
-      kiteMode: false,
-      lureMode: false,
-      farmMode: false,
-      escapeMode: false,
-      allowRiskyFinish: urgentBoss,
-      beanHpThresh: urgentBoss ? 0.36 : 0.48,
-    });
+  switch (id) {
+    case 'TERRAIN_PHALANX':
+      return {
+        id: 'TERRAIN_PHALANX',
+        phase: 'COMBAT',
+        label: '지형방어·각개격파',
+        protectBoss: bossSafeToProtect,
+        focusBoss: false,
+        threatWeight: 0.48,
+        crowdPenalty: 1450,
+        terrainWeight: 6.2,
+        marchWeight: 14,
+        kiteMode: false,
+        healShuttleMode: false,
+        baitOneMode: false,
+        avoidBadTrade: true,
+        farmMode: false,
+        escapeMode: false,
+        allowRiskyFinish: false,
+        beanHpThresh: 0.46,
+      };
+    case 'BAIT_ONE':
+      return {
+        id: 'BAIT_ONE',
+        phase: 'COMBAT',
+        label: '단독유인·각개격파',
+        protectBoss: bossSafeToProtect,
+        focusBoss: false,
+        threatWeight: 0.45,
+        crowdPenalty: 1600,
+        terrainWeight: 6.0,
+        marchWeight: 26,
+        kiteMode: false,
+        healShuttleMode: false,
+        baitOneMode: true,
+        avoidBadTrade: true,
+        farmMode: false,
+        escapeMode: false,
+        allowRiskyFinish: false,
+        beanHpThresh: 0.44,
+      };
+    case 'ASSAULT':
+      return {
+        id: 'ASSAULT',
+        phase: 'COMBAT',
+        label: '교전·집중격파',
+        protectBoss: bossSafeToProtect,
+        focusBoss: false,
+        threatWeight: 0.18,
+        crowdPenalty: 700,
+        terrainWeight: 2.6,
+        marchWeight: 34,
+        kiteMode: false,
+        healShuttleMode: false,
+        baitOneMode: false,
+        avoidBadTrade: false,
+        farmMode: false,
+        escapeMode: false,
+        allowRiskyFinish: false,
+        beanHpThresh: 0.42,
+      };
+    case 'REGROUP_HEAL':
+      return {
+        id: 'REGROUP_HEAL',
+        phase: 'COMBAT',
+        label: '재정비·회복후퇴',
+        protectBoss: false,
+        focusBoss: false,
+        threatWeight: 1.25,
+        crowdPenalty: 1900,
+        terrainWeight: 5.5,
+        marchWeight: 0,
+        kiteMode: true,
+        healShuttleMode: true,
+        baitOneMode: false,
+        avoidBadTrade: true,
+        farmMode: false,
+        escapeMode: false,
+        allowRiskyFinish: false,
+        beanHpThresh: 0.56,
+      };
+    case 'BOSS_STRIKE': {
+      const urgentBoss = ctx.remTurns <= ctx.finishBuffer + 3 || ctx.bossActivelyCharging;
+      return {
+        id: 'BOSS_STRIKE',
+        phase: 'FINISH',
+        label: '마무리·보스집중',
+        protectBoss: false,
+        focusBoss: true,
+        threatWeight: urgentBoss ? 0.06 : 0.22,
+        crowdPenalty: urgentBoss ? 180 : 720,
+        terrainWeight: urgentBoss ? 1.2 : 2.4,
+        marchWeight: urgentBoss ? 165 : 65,
+        kiteMode: false,
+        healShuttleMode: false,
+        baitOneMode: false,
+        avoidBadTrade: false,
+        farmMode: false,
+        escapeMode: false,
+        allowRiskyFinish: urgentBoss,
+        beanHpThresh: urgentBoss ? 0.36 : 0.46,
+      };
+    }
+    case 'FARM':
+      return {
+        id: 'FARM',
+        phase: 'FARM',
+        label: '육성·경험치',
+        protectBoss: true,
+        focusBoss: false,
+        threatWeight: 0.45,
+        crowdPenalty: 1000,
+        terrainWeight: 2.8,
+        marchWeight: 10,
+        kiteMode: false,
+        healShuttleMode: false,
+        baitOneMode: false,
+        avoidBadTrade: true,
+        farmMode: true,
+        escapeMode: false,
+        allowRiskyFinish: false,
+        beanHpThresh: 0.42,
+      };
+    case 'ESCAPE':
+      return {
+        id: 'ESCAPE',
+        phase: 'ESCAPE',
+        label: '탈출돌파',
+        protectBoss: false,
+        focusBoss: false,
+        threatWeight: 0.55,
+        crowdPenalty: 900,
+        terrainWeight: 2.2,
+        marchWeight: 220,
+        kiteMode: false,
+        healShuttleMode: false,
+        baitOneMode: false,
+        avoidBadTrade: true,
+        farmMode: false,
+        escapeMode: true,
+        allowRiskyFinish: false,
+        beanHpThresh: 0.56,
+      };
   }
+}
 
-  // 3) DEFEND: High-defense terrain/village hold, strict divide-and-conquer (<=1 attacker), stages cleanly to safe edge
-  policies.push({
-    id: 'DEFEND',
-    phase: 'COMBAT',
-    label: '지형방어·각개격파',
-    protectBoss: bossSafeToProtect,
-    focusBoss: false,
-    threatWeight: 0.42,
-    crowdPenalty: 1150,
-    terrainWeight: 4.5,
-    marchWeight: 30,
-    kiteMode: false,
-    lureMode: false,
-    farmMode: false,
-    escapeMode: false,
-    allowRiskyFinish: false,
-    beanHpThresh: 0.50,
-  });
-
-  // 4) KITE: Tactical withdrawal out of crossfire, recovery tiles, safe ranged poke & healing
-  policies.push({
-    id: 'KITE',
-    phase: 'COMBAT',
-    label: '재정비·후퇴전',
-    protectBoss: false,
-    focusBoss: false,
-    threatWeight: 1.15,
-    crowdPenalty: 1800,
-    terrainWeight: 5.0,
-    marchWeight: 0,
-    kiteMode: true,
-    lureMode: false,
-    farmMode: false,
-    escapeMode: false,
-    allowRiskyFinish: false,
-    beanHpThresh: 0.62,
-  });
-
-  // 5) LURE: 1-2 healthy tanks edge-lure passive enemies onto high-def terrain; rest stay safe
+function buildPortfolioPolicies(
+  ctx: BattleContext,
+  enemyCount: number,
+  ourCount: number,
+): TacticalPolicy[] {
+  const policies: TacticalPolicy[] = [
+    makePolicyById('TERRAIN_PHALANX', ctx, enemyCount, ourCount),
+    makePolicyById('ASSAULT', ctx, enemyCount, ourCount),
+    makePolicyById('REGROUP_HEAL', ctx, enemyCount, ourCount),
+  ];
   if (enemyCount >= 2 && ourCount >= 2) {
-    policies.push({
-      id: 'LURE',
-      phase: 'COMBAT',
-      label: '선봉유인',
-      protectBoss: bossSafeToProtect,
-      focusBoss: false,
-      threatWeight: 0.35,
-      crowdPenalty: 900,
-      terrainWeight: 5.5,
-      marchWeight: 32,
-      kiteMode: false,
-      lureMode: true,
-      farmMode: false,
-      escapeMode: false,
-      allowRiskyFinish: false,
-      beanHpThresh: 0.45,
-    });
+    policies.push(makePolicyById('BAIT_ONE', ctx, enemyCount, ourCount));
   }
-
-  // 6) FARM: Sandbag EXP maximization (Band `+` crosses, #15..#35, recovery-tile chipping)
+  if (ctx.bossSlot !== NONE) {
+    policies.push(makePolicyById('BOSS_STRIKE', ctx, enemyCount, ourCount));
+  }
   const canFarmNow =
     ctx.allowFarmNow &&
     ctx.remTurns > ctx.finishBuffer + 1 &&
     ctx.sandbagSlot !== NONE &&
-    (enemyCount <= 2 || ctx.hasBandUnit || ctx.hasAreaHealNow || ctx.hasFarmTacticNow);
+    (enemyCount <= 2 ||
+      (enemyCount <= 4 && ctx.nearbyChargingEnemies === 0 && (ctx.hasBandUnit || ctx.hasAreaHealNow)));
   if (canFarmNow) {
-    policies.push({
-      id: 'FARM',
-      phase: 'FARM',
-      label: '육성·경험치',
-      protectBoss: true,
-      focusBoss: false,
-      threatWeight: 0.45,
-      crowdPenalty: 1000,
-      terrainWeight: 2.8,
-      marchWeight: 10,
-      kiteMode: false,
-      lureMode: false,
-      farmMode: true,
-      escapeMode: false,
-      allowRiskyFinish: false,
-      beanHpThresh: 0.42,
-    });
+    policies.push(makePolicyById('FARM', ctx, enemyCount, ourCount));
   }
-
-  // 7) ESCAPE: VIP exit sprint + non-VIP bodyguard screening (ONLY when an exit is actually reachable in remTurns!)
-  if (ctx.escapeCoords.length > 0 && escapeReachable) {
-    policies.push({
-      id: 'ESCAPE',
-      phase: 'ESCAPE',
-      label: '탈출돌파',
-      protectBoss: false,
-      focusBoss: false,
-      threatWeight: 0.55,
-      crowdPenalty: 900,
-      terrainWeight: 2.2,
-      marchWeight: 220,
-      kiteMode: false,
-      lureMode: false,
-      farmMode: false,
-      escapeMode: true,
-      allowRiskyFinish: false,
-      beanHpThresh: 0.58,
-    });
-  }
-
   return policies;
 }
 
@@ -1290,6 +1348,13 @@ function generatePolicyPlan(
     primaryGoals.push([ai.units[ctx.bossSlot].x, ai.units[ctx.bossSlot].y]);
   } else if (enemySlots.length === 0 && ctx.ambushList.length > 0) {
     for (const az of ctx.ambushList) {
+      const stepX = Math.max(1, Math.trunc((az.x2 - az.x1 + 1) / 5));
+      const stepY = Math.max(1, Math.trunc((az.y2 - az.y1 + 1) / 5));
+      for (let y = az.y1; y <= az.y2; y += stepY) {
+        for (let x = az.x1; x <= az.x2; x += stepX) {
+          primaryGoals.push([x, y]);
+        }
+      }
       primaryGoals.push([Math.trunc((az.x1 + az.x2) / 2), Math.trunc((az.y1 + az.y2) / 2)]);
     }
   } else {
@@ -1362,22 +1427,68 @@ function generatePolicyPlan(
     }),
   );
 
-  // Lure vanguard slots (top 2 healthiest non-VIP fighters for LURE policy)
-  const lureVanguards = new Set<number>();
-  if (policy.lureMode) {
+  // Surgical BAIT_ONE single-puller: 1 durable non-VIP tank or nearby winning duelist steps onto
+  // cellEnemyCount===1 while ALL other allies stage at cellEnemyCount===0 right behind to 1-turn-kill!
+  let baitSlot = NONE;
+  let baitEdgeDist: Uint16Array | null = null;
+  const initThreat = sharedBaseThreat ?? computeEnemyThreatMaps(ai, enemySlots);
+  if (policy.baitOneMode) {
     const combatNonVip = ourSlots
       .filter((s) => {
         if (ctx.isVipSlot(ai, cs, s)) return false;
         const o = ai.officers[ai.units[s].officer];
         return o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY;
       })
-      .sort((a, b) => ai.officers[ai.units[b].officer].hp - ai.officers[ai.units[a].officer].hp);
-    const healthy = combatNonVip.filter((s) => {
+      .sort((a, b) => {
+        const ua = ai.units[a];
+        const ub = ai.units[b];
+        const oa = ai.officers[ua.officer];
+        const ob = ai.officers[ub.officer];
+        const aDuel = ctx.activeDuels.some(
+          (d) =>
+            d.allySlot === a &&
+            !d.endsBattle &&
+            d.givesDuelExp &&
+            ai.units[d.enemySlot]?.status === Status.Field &&
+            manhattan(ua.x, ua.y, ai.units[d.enemySlot].x, ai.units[d.enemySlot].y) <= movePoints(oa, ai.items) + 4,
+        );
+        const bDuel = ctx.activeDuels.some(
+          (d) =>
+            d.allySlot === b &&
+            !d.endsBattle &&
+            d.givesDuelExp &&
+            ai.units[d.enemySlot]?.status === Status.Field &&
+            manhattan(ub.x, ub.y, ai.units[d.enemySlot].x, ai.units[d.enemySlot].y) <= movePoints(ob, ai.items) + 4,
+        );
+        if (aDuel !== bDuel) return aDuel ? -1 : 1;
+        const aScore = oa.hp * 0.7 + defencePower(oa, ua.morale, ai.items) * 2.5 + (CLASS_ATTACK_TYPE[oa.cls] === 0 ? 180 : 0);
+        const bScore = ob.hp * 0.7 + defencePower(ob, ub.morale, ai.items) * 2.5 + (CLASS_ATTACK_TYPE[ob.cls] === 0 ? 180 : 0);
+        return bScore - aScore;
+      });
+    const healthyBait = combatNonVip.filter((s) => {
       const o = ai.officers[ai.units[s].officer];
-      return o.hp * 100 >= maxHp(o) * 45;
+      return o.hp * 100 >= maxHp(o) * 52;
     });
-    const chosen = (healthy.length > 0 ? healthy : combatNonVip).slice(0, 2);
-    for (const s of chosen) lureVanguards.add(s);
+    baitSlot = (healthyBait[0] ?? combatNonVip[0]) ?? NONE;
+    if (baitSlot !== NONE) {
+      const bu = ai.units[baitSlot];
+      const bMt = CLASS_MOVE_TYPE[ai.officers[bu.officer].cls] ?? 0;
+      const singlePullCoords: [number, number][] = [];
+      for (let y = 0; y < ai.height; y++) {
+        for (let x = 0; x < ai.width; x++) {
+          const idx = y * ai.width + x;
+          if (initThreat.cellEnemyCount[idx] !== 1) continue;
+          if (moveCost(bMt, ai.terrain[idx]) >= 100) continue;
+          if (ctx.ambushCells.has(idx) && enemySlots.length >= 2) continue;
+          const occ = unitAt(ai, x, y);
+          if (occ >= PLAYER_SLOTS && occ !== NONE) continue;
+          singlePullCoords.push([x, y]);
+        }
+      }
+      if (singlePullCoords.length > 0) {
+        baitEdgeDist = distanceMapTo(ai, singlePullCoords, bMt, false);
+      }
+    }
   }
 
   // Farm tank slot (takes 1 controlled scratch when everyone is 100% HP/morale in FARM)
@@ -1446,13 +1557,39 @@ function generatePolicyPlan(
         if (gd < frontDist) frontDist = gd;
       }
     }
-    return { cx: Math.round(sx / chosen.length), cy: Math.round(sy / chosen.length), frontDist, allWounded: chosen.every((g) => !g.healthy) };
+    const cxRaw = sx / chosen.length;
+    const cyRaw = sy / chosen.length;
+    let cx = Math.round(cxRaw);
+    let cy = Math.round(cyRaw);
+    // Offset VIP anchor 2 tiles BEHIND our frontline (away from the nearest enemy cluster), never in the melee centroid!
+    const nearFoes = getAliveEnemies(ai)
+      .map((es) => ({ eu: ai.units[es], d: manhattan(cx, cy, ai.units[es].x, ai.units[es].y) }))
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 4);
+    if (nearFoes.length > 0 && nearFoes[0].d <= 9) {
+      let ex = 0;
+      let ey = 0;
+      for (const nf of nearFoes) {
+        ex += nf.eu.x;
+        ey += nf.eu.y;
+      }
+      ex /= nearFoes.length;
+      ey /= nearFoes.length;
+      const dx = cxRaw - ex;
+      const dy = cyRaw - ey;
+      const len = Math.hypot(dx, dy);
+      if (len > 0.25) {
+        cx = Math.max(1, Math.min(ai.width - 2, Math.round(cxRaw + (dx / len) * 2.2)));
+        cy = Math.max(1, Math.min(ai.height - 2, Math.round(cyRaw + (dy / len) * 2.2)));
+      }
+    }
+    return { cx, cy, frontDist, allWounded: chosen.every((g) => !g.healthy) };
   };
 
   const plannedActions: DirectAction[] = [];
   const actedSlots = new Set<number>();
   let totalExpectedExp = 0;
-  let threatState = sharedBaseThreat ?? computeEnemyThreatMaps(ai, enemySlots);
+  let threatState = initThreat;
   const remainingUnacted = () => ourSlots.filter((s) => !actedSlots.has(s) && ai.units[s].status === Status.Field);
 
   const triggersEarlyEscape = (slot: number, x: number, y: number): boolean => {
@@ -1524,7 +1661,7 @@ function generatePolicyPlan(
       const sandbagDist = policy.farmMode ? getSandbagDist(u) : null;
       const myDistSb = sandbagDist ? sandbagDist[u.y * ai.width + u.x] : 0xffff;
 
-      // Nearest enemy distance from current tile (for KITE withdrawal gradient)
+      // Nearest enemy distance from current tile (for KITE / REGROUP_HEAL withdrawal gradient)
       let curNearestEnemy = 999;
       if (policy.kiteMode && aliveEnemies.length > 0) {
         for (const es of aliveEnemies) {
@@ -1533,16 +1670,17 @@ function generatePolicyPlan(
         }
       }
 
-      // Safe recovery tile map for wounded units in KITE / DEFEND / zero-sustain COMBAT
+      // Safe recovery tile map: in REGROUP_HEAL (healShuttleMode), shuttle battered units across the ENTIRE map!
       const hasOwnHpItem = o.items.some((id) => {
         const h = healingItemSpec(id);
         return Boolean(h && !h.area && (h.kind & 1) !== 0);
       });
       const wantRecTile =
         !policy.escapeMode &&
-        !policy.focusBoss &&
         ctx.allRecCoords.length > 0 &&
-        (policy.kiteMode ? hpRatio < 0.78 : !hasOwnHpItem && !ctx.hasHealTactic && hpRatio < 0.60);
+        (policy.healShuttleMode
+          ? hpRatio < 0.80
+          : !policy.focusBoss && !hasOwnHpItem && !ctx.hasHealTactic && hpRatio < 0.62);
       let recDistMap: Uint16Array | null = null;
       let myRecDist = 0xffff;
       if (wantRecTile) {
@@ -1693,7 +1831,8 @@ function generatePolicyPlan(
         return Math.round(b * mul);
       };
 
-      const isLureTank = policy.lureMode && lureVanguards.has(slot);
+      const isBaiter = policy.baitOneMode && slot === baitSlot;
+      const myBaitDist = isBaiter && baitEdgeDist ? baitEdgeDist[u.y * ai.width + u.x] : 0xffff;
       const candidates: ScoredCandidate[] = [];
 
       for (const [tx, ty] of tiles) {
@@ -1706,7 +1845,7 @@ function generatePolicyPlan(
         const thr = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach);
 
         const effThreat = thr.totalDmg * (vip ? 1.25 : 1.0) * (thr.attackers >= 2 ? 1.1 : 1.0);
-        const lethalRatio = vip ? (hpRatio < 0.65 ? 0.56 : 0.74) : policy.allowRiskyFinish ? 1.15 : 0.92;
+        const lethalRatio = vip ? (hpRatio < 0.65 ? 0.50 : 0.60) : policy.allowRiskyFinish ? 1.15 : 0.92;
         const safeAfterHit = o.hp - effThreat;
         const isLethalTile =
           effThreat >= o.hp * lethalRatio ||
@@ -1724,41 +1863,61 @@ function generatePolicyPlan(
           posScore -= lethalPen;
         } else {
           if (vip && thr.hasControlTactic) posScore -= hpRatio < 0.6 ? 1500 : 650;
-          if (vip && thr.attackers >= 2) posScore -= 1800 + (thr.attackers - 2) * 700;
-          else if (vip && thr.attackers >= 1 && ourSlots.length >= 3 && !policy.escapeMode) posScore -= 520;
+          if (vip && thr.attackers >= 2) posScore -= 2400 + (thr.attackers - 2) * 900;
+          else if (vip && thr.attackers >= 1 && ourSlots.length >= 3 && !policy.escapeMode) posScore -= 1150;
 
           if (thr.totalDmg > 0) {
-            const dmgMul = vip ? 0.65 : isBand || isSupply ? 0.45 : isLureTank ? 0.10 : policy.threatWeight;
+            const dmgMul = vip ? 0.65 : isBand || isSupply ? 0.45 : isBaiter ? 0.12 : policy.threatWeight;
             posScore -= thr.totalDmg * dmgMul;
             if (!vip && thr.attackers >= 2) {
-              const extraAtk = isLureTank ? Math.max(0, thr.attackers - 2) : thr.attackers - 1;
-              posScore -= extraAtk * policy.crowdPenalty;
+              const extraAtk = thr.attackers - 1;
+              posScore -= extraAtk * (isBaiter ? 1900 : policy.crowdPenalty);
             }
             if (u.morale < (vip ? 46 : 34)) posScore -= (vip ? 55 : 22) * (46 - u.morale);
             // Controlled scratch for farm tank
             if (policy.farmMode && slot === farmTankSlot && squadNeedsFarmScratch && thr.attackers === 1 && safeAfterHit >= maxHp(o) * 0.42) {
               posScore += 520;
             }
-            // Lure tank loves standing on high-def terrain drawing 1-2 enemies!
-            if (isLureTank && thr.attackers >= 1 && thr.attackers <= 2 && safeAfterHit >= maxHp(o) * 0.45) {
-              posScore += 280 + tDef * 4 + (isRecTile ? 180 : 0);
+            // Surgical BAIT_ONE: baiter pulls EXACTLY 1 enemy onto high-def/recovery tile; everyone else stays at 0 threat!
+            if (isBaiter) {
+              if (thr.attackers === 1 && safeAfterHit >= maxHp(o) * 0.45) {
+                posScore += 920 + tDef * 8 + (isRecTile ? 300 : 0);
+              }
+            } else if (policy.baitOneMode) {
+              posScore -= 2400 + thr.totalDmg * 0.8;
             } else if (!policy.kiteMode && isCounterClass && thr.attackers === 1 && safeAfterHit >= maxHp(o) * 0.48) {
-              posScore += 40 + tDef * 1.5;
+              posScore += 55 + tDef * 2.0;
             }
           } else {
             if (vip && aliveEnemies.length >= 2 && !policy.escapeMode) posScore += 360;
-            if (policy.kiteMode || (policy.lureMode && !isLureTank)) posScore += 280;
+            if (policy.kiteMode) posScore += 280;
+            if (policy.baitOneMode && !isBaiter) posScore += 460;
             if (!policy.focusBoss && hpRatio < (vip ? 0.68 : 0.45)) posScore += 240;
           }
         }
 
-        // Terrain defense & recovery tiles
-        posScore += tDef * (thr.attackers > 0 ? policy.terrainWeight : policy.terrainWeight * 0.35);
-        if (isRecTile && (hpRatio < 0.9 || u.morale < 75)) posScore += hpRatio < 0.6 ? 320 : 140;
+        // Surgical BAIT_ONE geometry: baiter marches toward single-pull edge; squad stages 2-3 tiles behind baiter!
+        if (policy.baitOneMode && baitSlot !== NONE && ai.units[baitSlot]?.status === Status.Field) {
+          if (isBaiter && thr.attackers === 0 && baitEdgeDist && myBaitDist < 0xffff && baitEdgeDist[tidx] < 0xffff) {
+            posScore += (myBaitDist - baitEdgeDist[tidx]) * 115;
+          } else if (!isBaiter && thr.attackers === 0) {
+            const bu = ai.units[baitSlot];
+            const dPrev = manhattan(u.x, u.y, bu.x, bu.y);
+            const dNow = manhattan(tx, ty, bu.x, bu.y);
+            if (dNow >= 2 && dNow <= 3) posScore += 220;
+            else if (dNow === 1) posScore += 80;
+            else if (dNow < dPrev) posScore += (dPrev - dNow) * 75;
+          }
+        }
 
-        // Ambush avoidance & escape exit non-blocking
+        // Terrain defense & recovery tiles
+        posScore += tDef * (thr.attackers > 0 ? policy.terrainWeight : policy.terrainWeight * 0.4);
+        if (isRecTile && (hpRatio < 0.9 || u.morale < 75)) posScore += hpRatio < 0.6 ? 380 : 160;
+
+        // Ambush avoidance & escape exit non-blocking (never pop Wave 2 ambush while Wave 1 is still active!)
         if (ctx.ambushCells.has(tidx) && aliveEnemies.length >= 2 && !policy.focusBoss) {
-          posScore -= policy.escapeMode ? (vip ? 60 : 2400) : vip ? 2400 : 260;
+          const activeWave = ctx.nearbyChargingEnemies >= 1;
+          posScore -= policy.escapeMode ? (vip ? 60 : 2400) : vip ? 2800 : activeWave ? 1800 : 320;
         }
         if (policy.escapeMode && !vip && ctx.escapeCells.has(tidx)) posScore -= 6000;
 
@@ -1777,34 +1936,47 @@ function generatePolicyPlan(
           if (exits <= 1) posScore -= 520;
         }
 
-        // Squad cohesion
-        if (!policy.escapeMode && aliveEnemies.length >= 3) {
-          let nearAllies = 0;
+        // Squad cohesion (tight phalanx prevents squad splitting into isolated halves!)
+        let nearAllies = 0;
+        if (!policy.escapeMode && aliveEnemies.length >= 2) {
           for (const os of ourSlots) {
             if (os === slot) continue;
             const ou = ai.units[os];
             if (ou.status === Status.Field && manhattan(tx, ty, ou.x, ou.y) <= 3) nearAllies++;
           }
-          posScore += Math.min(3, nearAllies) * (policy.id === 'DEFEND' || policy.kiteMode ? 48 : 26);
+          const cohW = policy.healShuttleMode || policy.kiteMode ? 115 : policy.id === 'TERRAIN_PHALANX' ? 75 : 34;
+          posScore += Math.min(3, nearAllies) * cohW;
+        }
+
+        // Map-edge anti-pinning guard (never back ourselves into a map boundary wall with enemies nearby!)
+        if (
+          !policy.escapeMode &&
+          !isRecTile &&
+          aliveEnemies.length >= 2 &&
+          (tx <= 0 || tx >= ai.width - 1 || ty <= 0 || ty >= ai.height - 1)
+        ) {
+          posScore -= vip ? 620 : 320;
         }
 
         // Band `+` cross bonus
         posScore += bandBonusAt(tx, ty);
 
-        // KITE withdrawal & recovery shuttle
-        if (policy.kiteMode && aliveEnemies.length > 0) {
+        // REGROUP_HEAL cohesive withdrawal & full-map recovery-village shuttle (never scatter radially!)
+        if (policy.kiteMode && aliveEnemies.length > 0 && (nearAllies >= 1 || ourSlots.length <= 2)) {
           let minE = 999;
           for (const es of aliveEnemies) {
             const d = manhattan(tx, ty, ai.units[es].x, ai.units[es].y);
             if (d < minE) minE = d;
           }
-          if (minE > curNearestEnemy && curNearestEnemy <= 6) {
-            posScore += Math.min(4, minE - curNearestEnemy) * (vip ? 95 : 65);
+          if (minE > curNearestEnemy && curNearestEnemy <= 5) {
+            posScore += Math.min(3, minE - curNearestEnemy) * (vip ? 65 : 35);
           }
         }
-        if (wantRecTile && recDistMap && thr.totalDmg === 0 && myRecDist <= 8 && recDistMap[tidx] < 0xffff) {
-          posScore += (myRecDist - recDistMap[tidx]) * 65;
-          if (isRecTile) posScore += 320;
+        const recMaxDist = policy.healShuttleMode ? 0xfffe : 10;
+        if (wantRecTile && recDistMap && thr.totalDmg === 0 && myRecDist <= recMaxDist && recDistMap[tidx] < 0xffff) {
+          const recStepW = policy.healShuttleMode ? 115 : 65;
+          posScore += (myRecDist - recDistMap[tidx]) * recStepW;
+          if (isRecTile) posScore += policy.healShuttleMode ? 580 : 320;
         }
 
         // FARM positioning (sandbag proximity & avoiding accidental counter-kill on fragile sandbag)
@@ -1871,9 +2043,11 @@ function generatePolicyPlan(
               ? myDistGoal > 7
                 ? 16
                 : 4
-              : isLureTank
-                ? 95
-                : policy.lureMode
+              : isBaiter
+                ? baitEdgeDist
+                  ? 18
+                  : 85
+                : policy.baitOneMode
                   ? 8
                   : policy.marchWeight;
           posScore += prog * mw;
@@ -1988,7 +2162,12 @@ function generatePolicyPlan(
             const eMissingRatio = maxHp(eo) > 0 ? Math.max(0, 1 - eo.hp / maxHp(eo)) : 0;
             const highPrioEnemy = !isProtected && (eo.cls === CLASS_SUPPLY || eo.cls === CLASS_BAND || eo.cls === 15);
             let sc = posScore + rawExp * 24 * wExp - counterDmg * 0.55;
-            if (!isProtected && eMissingRatio > 0.05) sc += Math.round(eMissingRatio * 240);
+            if (policy.avoidBadTrade && !kills && !isProtected && isCounterClass && tDef < 15 && counterDmg + effThreat > dmg * 1.15) {
+              sc -= Math.round((counterDmg + effThreat - dmg) * 0.9 + 260);
+            }
+            if (!isProtected && eMissingRatio > 0.05) {
+              sc += Math.round(eMissingRatio * 750) + (eo.hp <= 550 ? 280 : 0);
+            }
             if (highPrioEnemy) sc += kills ? 340 : 240;
 
             if (kills) {
@@ -1997,8 +2176,8 @@ function generatePolicyPlan(
               const effWithout = thrWithout.totalDmg * (vip ? 1.25 : 1.0) * (thrWithout.attackers >= 2 ? 1.1 : 1.0);
               if (lethalPen > 0 && (winsBattleNow || effWithout < o.hp * lethalRatio)) sc += lethalPen;
               if (winsBattleNow && !isProtected) sc += 5500;
-              if (!policy.focusBoss && !winsBattleNow && betterFinisherExists(es)) sc -= 360;
-              else sc += 300 + (es === ctx.bossSlot && policy.focusBoss ? 2800 : 0);
+              if (!policy.focusBoss && !winsBattleNow && aliveEnemies.length <= 3 && betterFinisherExists(es)) sc -= 320;
+              else sc += 920 + (es === ctx.bossSlot && policy.focusBoss ? 2800 : 0);
               if (policy.focusBoss && es !== ctx.bossSlot) sc += 380;
             } else {
               const hpAfter = eo.hp - dmg;
@@ -2286,7 +2465,8 @@ function generatePolicyPlan(
                 const alreadyActed = actedSlots.has(as) || as === slot;
                 const asVip = ctx.isVipSlot(ai, cs, as);
                 const critHp = need.hpRatio < (asVip ? Math.max(0.55, policy.beanHpThresh) : policy.beanHpThresh);
-                const urgentHp = (hSpec.kind & 1) !== 0 && (critHp || (alreadyActed && need.inDanger && need.hpRatio < 0.76));
+                const beanWasteGuard = (hSpec.kind & 1) !== 0 && hSpec.power >= 400 && !need.inDanger && !asVip && need.missingHp < 260;
+                const urgentHp = !beanWasteGuard && (hSpec.kind & 1) !== 0 && (critHp || (alreadyActed && need.inDanger && need.hpRatio < 0.76));
                 const urgentMorale = (hSpec.kind & 2) !== 0 && ((need.confused && need.hpRatio >= 0.45) || (au.morale < 34 && need.hpRatio >= 0.45));
                 if (!urgentHp && !urgentMorale) continue;
                 const healBonus = asVip && (need.inDanger || critHp) ? 4400 : alreadyActed && need.inDanger ? 1750 : 620;
@@ -2393,7 +2573,7 @@ function generatePolicyPlan(
 }
 
 // ============================================================================
-// 5. Exact 2-Turn (4-Ply) Real-Engine Rollout Simulator
+// 5. Composable Single-Turn Exact Engine Step & Pure 5-Term Evaluator
 // ============================================================================
 
 function actionSignature(acts: readonly DirectAction[]): string {
@@ -2404,30 +2584,26 @@ function actionSignature(acts: readonly DirectAction[]): string {
   return s;
 }
 
-/** Simulates 2 full turns (Us T1 -> NPC -> Enemy T1 -> Regen -> Us T2 -> NPC -> Enemy T2) in MAIN.EXE! */
-function simulateTwoTurns(
+function createSearchSnapshot(
   baseWork: WorkingState,
-  planT1: readonly DirectAction[],
-  policy: TacticalPolicy,
   ctx: BattleContext,
-  seed: number,
   progressMap: Uint16Array | null,
   escapeMap: Uint16Array | null,
-): { outcome: RolloutOutcome; deadAllySlots: number[] } {
-  const sim = cloneWorkingState(baseWork, seed);
-  const { ai, cs, controllable } = sim;
-
+): SearchSnapshot {
+  const { ai, controllable } = baseWork;
   const initEnemies = getAliveEnemies(ai);
-  const initEnemyCount = initEnemies.length;
   const initBossHp =
     ctx.bossSlot !== NONE && ai.units[ctx.bossSlot]?.status === Status.Field
       ? ai.officers[ai.units[ctx.bossSlot].officer].hp
       : 0;
-  let initTotalEnemyHp = 0;
-  for (const es of initEnemies) initTotalEnemyHp += ai.officers[ai.units[es].officer].hp;
+  let initEnemyHpBars = 0;
+  for (const es of initEnemies) {
+    const eo = ai.officers[ai.units[es].officer];
+    const m = maxHp(eo);
+    initEnemyHpBars += m > 0 ? eo.hp / m : 0;
+  }
 
   const initAllyExp = new Int32Array(PLAYER_SLOTS);
-  const initAllyHp = new Int32Array(PLAYER_SLOTS);
   const initCombatDist = new Int32Array(PLAYER_SLOTS);
   const initEscapeDist = new Int32Array(PLAYER_SLOTS);
   const trackedOurs: number[] = [];
@@ -2437,27 +2613,150 @@ function simulateTwoTurns(
       trackedOurs.push(s);
       const o = ai.officers[u.officer];
       initAllyExp[s] = o.level * 100 + o.exp;
-      initAllyHp[s] = o.hp;
       initCombatDist[s] = progressMap ? progressMap[u.y * ai.width + u.x] : 0xffff;
       initEscapeDist[s] = escapeMap ? escapeMap[u.y * ai.width + u.x] : 0xffff;
     }
   }
 
-  let vipDead = false;
-  let vipCrit = false;
-  let vipMinHpRatio = 1;
-  const deadAllySlots: number[] = [];
-  let allyDeathsT1 = 0;
-  let itemsUsed = 0;
-  let ambushTriggered = false;
-  let duelTriggered = false;
-  let duelBonusExp = 0;
-  let treasureCollected = false;
-  let anyCombatOrSupport = false;
-  let wonTurn: 0 | 1 | 2 = 0;
-  let wonByEarlyExit = false;
+  return {
+    initEnemyCount: initEnemies.length,
+    initBossHp,
+    initEnemyHpBars,
+    trackedOurs,
+    initAllyExp,
+    initCombatDist,
+    initEscapeDist,
+  };
+}
 
-  const onLeave = (s: number, turnNum: 1 | 2) => {
+/**
+ * Pure 5-Term Leaf Evaluator V(state):
+ *   1. Terminal Victory / Defeat (VIP survival is absolute #1)
+ *   2. Material Balance (Surviving Allies + Concave HP + Enemy Kills + Enemy HP Bars)
+ *   3. Exact Scenario Events (Duels, Treasures, Ambush Triggers)
+ *   4. Resource & EXP Efficiency (Items saved, Weighted EXP)
+ *   5. Minimal Tie-Breaker (Objective distance progress + Leaf terrain defense)
+ */
+function evaluateBeamNode(
+  node: BeamNode,
+  ctx: BattleContext,
+  snap: SearchSnapshot,
+  allowEarlyWin: boolean,
+  escapeCommitted: boolean,
+): number {
+  const { ai } = node.state;
+  const urgentFinish = ctx.remTurns <= ctx.finishBuffer;
+  const timeoutImminent = ctx.remTurns <= ctx.finishBuffer + 2;
+
+  // 1) Terminal Defeat / Victory
+  if (node.vipDeadTurn > 0) {
+    return -10_000_000 + node.vipDeadTurn * 100_000 - node.deadAllySlots.length * 10_000;
+  }
+
+  if (node.wonTurn > 0) {
+    const urgent = ctx.remTurns <= ctx.finishBuffer + 1 || ctx.preferredVictory === 'exit' || escapeCommitted;
+    const wantWinNow = urgent || allowEarlyWin || (!node.wonByEarlyExit && !node.wonEarlyWhileFarmable);
+    if (wantWinNow) {
+      return (
+        1_000_000 -
+        node.deadAllySlots.length * (urgent ? 8_000 : 40_000) -
+        node.wonTurn * 4_000 +
+        node.weightedExpGained * 45 +
+        node.enemiesKilled * 2_000
+      );
+    }
+    return node.wonByEarlyExit ? -55_000 : -45_000;
+  }
+
+  // 2) Material Balance (Exact Lanchester + Concave HP Preservation)
+  let concaveHpSum = 0;
+  let terrainDefSum = 0;
+  let aliveTracked = 0;
+  for (const s of snap.trackedOurs) {
+    const u = ai.units[s];
+    if (u.status !== Status.Field) continue;
+    aliveTracked++;
+    const o = ai.officers[u.officer];
+    const m = maxHp(o);
+    const ratio = m > 0 ? o.hp / m : 1;
+    concaveHpSum += Math.sqrt(Math.max(0, ratio));
+    terrainDefSum += terrainDefence(ai.terrain[u.y * ai.width + u.x]);
+  }
+  const endTerrainDefAvg = aliveTracked > 0 ? terrainDefSum / aliveTracked : 0;
+
+  let sc = 0;
+  sc -= node.deadAllySlots.length * (urgentFinish ? 10_000 : 58_000);
+  sc -= node.allyDeathsT1 * (urgentFinish ? 4_000 : 12_000);
+  sc += concaveHpSum * 9_500;
+  sc += node.vipMinHpRatio * 5_500;
+
+  sc += node.enemiesKilled * 18_500;
+  sc += node.enemyHpBarsRemoved * 6_500;
+  sc += node.bossDmgRatio * (timeoutImminent ? 75_000 : ctx.bossActivelyCharging ? 18_000 : 8_000);
+
+  // 3) Exact Scenario Events
+  if (node.duelTriggered) sc += 9_500;
+  if (node.treasureCollected) sc += 3_500;
+  if (node.ambushPopped) sc -= ctx.nearbyChargingEnemies >= 1 ? 24_000 : 6_000;
+
+  // 4) Resource & EXP Efficiency
+  const isFarmNode = node.policyChain[0] === 'FARM' || (ctx.allowFarmNow && ctx.nearbyEnemies <= 2);
+  sc -= node.itemsUsed * (ctx.totalTeamHpItems <= 8 ? 2_200 : 750);
+  sc += node.weightedExpGained * (isFarmNode ? 62 : 28);
+
+  // 5) Minimal Tie-Breaker (Objective Progress & Leaf Terrain)
+  const useEscapeProg = escapeCommitted && node.policyChain[0] === 'ESCAPE';
+  const effProg = useEscapeProg ? node.escapeProgress : node.combatProgress;
+  sc += effProg * (useEscapeProg ? 420 : timeoutImminent ? 520 : 110);
+  sc += endTerrainDefAvg * (urgentFinish ? 15 : 45);
+
+  return sc;
+}
+
+/**
+ * Advances a BeamNode by EXACTLY 1 full MAIN.EXE turn:
+ *   Player actions -> Allied NPCs -> Enemy Regen & Phase -> Next-Turn Player Regen & Cure.
+ */
+function stepFullTurn(
+  parentState: WorkingState,
+  parentMeta: {
+    rootIndex: number;
+    depth: number;
+    policyChain: PolicyId[];
+    vipMinHpRatio: number;
+    deadAllySlots: number[];
+    allyDeathsT1: number;
+    itemsUsed: number;
+    ambushPopped: boolean;
+    duelTriggered: boolean;
+    duelBonusExp: number;
+    treasureCollected: boolean;
+  },
+  plan: readonly DirectAction[],
+  policyId: PolicyId,
+  ctx: BattleContext,
+  snap: SearchSnapshot,
+  seed: number,
+  progressMap: Uint16Array | null,
+  escapeMap: Uint16Array | null,
+): BeamNode {
+  const sim = cloneWorkingState(parentState, seed);
+  const { ai, cs, controllable } = sim;
+  const turnNum = parentMeta.depth + 1;
+
+  let wonTurn = 0;
+  let wonByEarlyExit = false;
+  let vipDeadTurn = 0;
+  let vipMinHpRatio = parentMeta.vipMinHpRatio;
+  const deadAllySlots = parentMeta.deadAllySlots.slice();
+  let allyDeathsT1 = parentMeta.allyDeathsT1;
+  let itemsUsed = parentMeta.itemsUsed;
+  let ambushPopped = parentMeta.ambushPopped;
+  let duelTriggered = parentMeta.duelTriggered;
+  let duelBonusExp = parentMeta.duelBonusExp;
+  let treasureCollected = parentMeta.treasureCollected;
+
+  const onLeave = (s: number) => {
     unitLeaves(ai, s);
     if (s < PLAYER_SLOTS && (controllable.has(s) || ctx.isVipSlot(ai, cs, s))) {
       if (!deadAllySlots.includes(s)) {
@@ -2465,38 +2764,44 @@ function simulateTwoTurns(
         if (turnNum === 1) allyDeathsT1++;
       }
       if (ctx.isVipSlot(ai, cs, s)) {
-        vipDead = true;
+        vipDeadTurn = turnNum;
         vipMinHpRatio = 0;
       }
     }
   };
 
-  const checkPlayerStepTriggers = (act: DirectAction, turnNum: 1 | 2): boolean => {
+  const checkCombatWin = (): boolean => {
+    const enemiesNow = getAliveEnemies(ai);
+    const bossDead =
+      ctx.bossSlot !== NONE &&
+      !ctx.routVictoryOnly &&
+      ctx.victoryOfficerOnField &&
+      ai.units[ctx.bossSlot].status !== Status.Field;
+    return bossDead || (enemiesNow.length === 0 && ctx.escapeCoords.length === 0);
+  };
+
+  const checkPlayerStepTriggers = (act: DirectAction): boolean => {
     const u = ai.units[act.slot];
     if (u.status !== Status.Field) return false;
     if (act.kind === DirectKind.Item) itemsUsed++;
-    if (act.kind === DirectKind.Attack || act.kind === DirectKind.Tactic) anyCombatOrSupport = true;
     const key = u.y * ai.width + u.x;
-    if (ctx.ambushCells.has(key) && getAliveEnemies(ai).length >= 2) ambushTriggered = true;
+    if (ctx.ambushCells.has(key) && getAliveEnemies(ai).length >= 2) ambushPopped = true;
     for (const tr of ctx.treasures) {
       if (u.x === tr.x && u.y === tr.y && (tr.whoOfficer === null || cs.officerIds?.[u.officer] === tr.whoOfficer)) {
         treasureCollected = true;
       }
     }
-    // Check escape win
     if (ctx.isVipSlot(ai, cs, act.slot) && ctx.escapeCells.has(key)) {
       wonTurn = turnNum;
       wonByEarlyExit = ctx.hasMultipleVictory;
       return true;
     }
-    // Check duel / adjacency triggers
     for (const d of ctx.activeDuels) {
       const au = ai.units[d.allySlot];
       const eu = ai.units[d.enemySlot];
       if (au.status !== Status.Field || eu.status !== Status.Field) continue;
       if (manhattan(au.x, au.y, eu.x, eu.y) !== 1) continue;
       duelTriggered = true;
-      anyCombatOrSupport = true;
       if (d.givesDuelExp) {
         duelBonusExp += 100 * (ctx.expWeights.get(d.allySlot) ?? 1.0);
         unitLeaves(ai, d.enemySlot);
@@ -2506,24 +2811,17 @@ function simulateTwoTurns(
         return true;
       }
     }
-    // Check combat win (boss defeated or all enemies routed)
-    const enemiesNow = getAliveEnemies(ai);
-    const bossDead =
-      ctx.bossSlot !== NONE &&
-      !ctx.routVictoryOnly &&
-      ctx.victoryOfficerOnField &&
-      ai.units[ctx.bossSlot].status !== Status.Field;
-    if (bossDead || (enemiesNow.length === 0 && ctx.escapeCoords.length === 0)) {
+    if (checkCombatWin()) {
       wonTurn = turnNum;
       return true;
     }
     return false;
   };
 
-  const runSideAi = (playerSide: boolean, turnNum: 1 | 2) => {
+  const runSideAi = (playerSide: boolean) => {
     const simCombined = { ...ai, closeup: cs.closeup, officerIds: cs.officerIds };
     if (!playerSide) {
-      if (turnNum === 2) applySideRegen(simCombined, false);
+      applySideRegen(simCombined, false);
       for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
         const eu = simCombined.units[s];
         if (eu.status !== Status.Field) continue;
@@ -2532,78 +2830,51 @@ function simulateTwoTurns(
       }
     }
     for (const s of actionOrder(simCombined, playerSide)) {
-      if (playerSide && controllable.has(s)) continue; // only green allied NPCs!
+      if (playerSide && controllable.has(s)) continue;
       const u = simCombined.units[s];
       if (u.status !== Status.Field) continue;
       aiPrepare(simCombined, u);
       const res = aiTakeTurn(simCombined, u);
       if (!res) continue;
-      if (res.hit) for (const l of res.hit.left) onLeave(l, turnNum);
-      if (res.cast) for (const l of res.cast.left) onLeave(l, turnNum);
-      if (vipDead) break;
+      if (res.hit) for (const l of res.hit.left) onLeave(l);
+      if (res.cast) for (const l of res.cast.left) onLeave(l);
+      if (vipDeadTurn > 0) break;
     }
-    // Check combat victory after counterattack / NPC phase
-    if (!wonTurn && !vipDead) {
-      const enemiesNow = getAliveEnemies(ai);
-      const bossDead =
-        ctx.bossSlot !== NONE &&
-        !ctx.routVictoryOnly &&
-        ctx.victoryOfficerOnField &&
-        ai.units[ctx.bossSlot].status !== Status.Field;
-      if (bossDead || (enemiesNow.length === 0 && ctx.escapeCoords.length === 0)) {
-        wonTurn = turnNum;
-      }
+    if (!wonTurn && vipDeadTurn === 0 && checkCombatWin()) {
+      wonTurn = turnNum;
     }
   };
 
-  const inspectVipState = () => {
-    for (let s = 0; s < PLAYER_SLOTS; s++) {
-      if (!ctx.isVipSlot(ai, cs, s)) continue;
-      const vu = ai.units[s];
-      if (vu.status !== Status.Field) {
-        vipMinHpRatio = 0;
-        vipDead = true;
-        continue;
-      }
+  // 1) Player phase
+  for (const act of plan) {
+    if (vipDeadTurn > 0 || wonTurn > 0) break;
+    executeDirectUnit(ai, cs, act, onLeave);
+    if (checkPlayerStepTriggers(act)) break;
+  }
+
+  // 2) Allied green NPCs
+  if (!wonTurn && vipDeadTurn === 0 && ctx.alliedNpcCount > 0) runSideAi(true);
+
+  // 3) Enemy phase
+  if (!wonTurn && vipDeadTurn === 0) runSideAi(false);
+
+  // Inspect VIP HP after enemy phase (before player start-of-next-turn regen!)
+  for (let s = 0; s < PLAYER_SLOTS; s++) {
+    if (!ctx.isVipSlot(ai, cs, s)) continue;
+    const vu = ai.units[s];
+    if (vu.status !== Status.Field) {
+      vipMinHpRatio = 0;
+      if (vipDeadTurn === 0) vipDeadTurn = turnNum;
+    } else {
       const vo = ai.officers[vu.officer];
-      const mhp = maxHp(vo);
-      const ratio = mhp > 0 ? vo.hp / mhp : 1;
-      if (ratio < vipMinHpRatio) vipMinHpRatio = ratio;
-      const vipHasHpItem = vo.items.some((id) => {
-        const h = healingItemSpec(id);
-        return Boolean(h && !h.area && (h.kind & 1) !== 0);
-      });
-      let inZoc = false;
-      for (let d = 0; d < 4; d++) {
-        const nb = neighbour(ai, vu.x, vu.y, d);
-        if (!nb) continue;
-        const occ = unitAt(ai, nb[0], nb[1]);
-        if (occ >= PLAYER_SLOTS && occ !== NONE && !(ai.units[occ].flags & UnitFlag.Confused)) {
-          inZoc = true;
-          break;
-        }
-      }
-      const critThresh = !vipHasHpItem ? (inZoc ? 0.62 : 0.46) : inZoc ? 0.44 : 0.28;
-      if ((vu.flags & UnitFlag.Confused) || ratio < critThresh || vu.morale < 30) {
-        vipCrit = true;
-      }
+      const m = maxHp(vo);
+      const r = m > 0 ? vo.hp / m : 1;
+      if (r < vipMinHpRatio) vipMinHpRatio = r;
     }
-  };
-
-  // --- TURN 1: Player Actions -> Allied NPCs -> Enemy Phase ---
-  for (const act of planT1) {
-    if (vipDead || wonTurn) break;
-    executeDirectUnit(ai, cs, act, (ls) => onLeave(ls, 1));
-    if (checkPlayerStepTriggers(act, 1)) break;
-  }
-  if (!wonTurn && !vipDead && ctx.alliedNpcCount > 0) runSideAi(true, 1);
-  if (!wonTurn && !vipDead) {
-    runSideAi(false, 1);
-    inspectVipState();
   }
 
-  // --- TURN 2 (4-Ply Lookahead!): Regen -> Player T2 Response -> Allied NPCs -> Enemy T2 ---
-  if (!wonTurn && !vipDead && ctx.remTurns >= 1) {
+  // 4) Prepare start of next Player turn (regen + clear flags + cure confusion)
+  if (!wonTurn && vipDeadTurn === 0) {
     applySideRegen(ai, true);
     for (let s = 0; s < PLAYER_SLOTS; s++) {
       const u = ai.units[s];
@@ -2611,114 +2882,49 @@ function simulateTwoTurns(
       u.flags &= ~(UnitFlag.Moved | UnitFlag.Acted);
       tryCure(ai.rng, u, ai.officers[u.officer].lead);
     }
-
-    // Choose crisp Turn-2 continuation policy:
-    // - ESCAPE stays ESCAPE; FARM stays FARM; BOSS_STRIKE stays BOSS_STRIKE
-    // - KITE/DEFEND/LURE follow up with ASSAULT (counter-punching lured/weakened foes!)
-    const t2Policy: TacticalPolicy =
-      policy.escapeMode || policy.farmMode || policy.focusBoss
-        ? policy
-        : {
-            id: 'ASSAULT',
-            phase: 'COMBAT',
-            label: '후속교전',
-            protectBoss: policy.protectBoss,
-            focusBoss: false,
-            threatWeight: 0.24,
-            crowdPenalty: 700,
-            terrainWeight: 2.5,
-            marchWeight: 24,
-            kiteMode: false,
-            lureMode: false,
-            farmMode: false,
-            escapeMode: false,
-            allowRiskyFinish: false,
-            beanHpThresh: 0.48,
-          };
-
-    const t2Plan = generatePolicyPlan(sim, ctx, t2Policy);
-    for (const act of t2Plan.actions) {
-      if (vipDead || wonTurn) break;
-      executeDirectUnit(ai, cs, act, (ls) => onLeave(ls, 2));
-      if (checkPlayerStepTriggers(act, 2)) break;
-    }
-    if (!wonTurn && !vipDead && ctx.alliedNpcCount > 0) runSideAi(true, 2);
-    if (!wonTurn && !vipDead) {
-      runSideAi(false, 2);
-      inspectVipState();
-    }
   }
 
-  // Compute exact outcome metrics from final 2-turn state
+  // Compute cumulative metrics vs initial snapshot
   const endEnemies = getAliveEnemies(ai);
-  const enemiesKilled = Math.max(0, initEnemyCount - endEnemies.length);
-  let endTotalEnemyHp = 0;
-  for (const es of endEnemies) endTotalEnemyHp += ai.officers[ai.units[es].officer].hp;
-  const totalEnemyDmg = Math.max(0, initTotalEnemyHp - endTotalEnemyHp);
+  const enemiesKilled = Math.max(0, snap.initEnemyCount - endEnemies.length);
+  let endEnemyHpBars = 0;
+  for (const es of endEnemies) {
+    const eo = ai.officers[ai.units[es].officer];
+    const m = maxHp(eo);
+    endEnemyHpBars += m > 0 ? eo.hp / m : 0;
+  }
+  const enemyHpBarsRemoved = Math.max(0, snap.initEnemyHpBars - endEnemyHpBars);
 
   const endBossHp =
     ctx.bossSlot !== NONE && ai.units[ctx.bossSlot]?.status === Status.Field
       ? ai.officers[ai.units[ctx.bossSlot].officer].hp
       : 0;
-  const bossDmgRatio = initBossHp > 0 ? Math.max(0, (initBossHp - endBossHp) / initBossHp) : 0;
+  const bossDmgRatio = snap.initBossHp > 0 ? Math.max(0, (snap.initBossHp - endBossHp) / snap.initBossHp) : 0;
 
   let weightedExpGained = duelBonusExp;
-  let hpRatioSum = 0;
-  let allyHpLostRatio = 0;
-  let zeroSustainCritAllies = 0;
   let combatProgress = 0;
   let escapeProgress = 0;
-  const zeroSustain = !ctx.hasHealTactic && ctx.totalTeamHpItems === 0;
-
-  for (const s of trackedOurs) {
+  for (const s of snap.trackedOurs) {
     const u = ai.units[s];
     if (u.status !== Status.Field) continue;
     const o = ai.officers[u.officer];
-    const expDiff = Math.max(0, o.level * 100 + o.exp - initAllyExp[s]);
+    const expDiff = Math.max(0, o.level * 100 + o.exp - snap.initAllyExp[s]);
     weightedExpGained += expDiff * (ctx.expWeights.get(s) ?? 1.0);
-    const mhp = maxHp(o);
-    const ratio = mhp > 0 ? o.hp / mhp : 1;
-    hpRatioSum += ratio;
-    if (o.hp < initAllyHp[s] && mhp > 0) {
-      allyHpLostRatio += (initAllyHp[s] - o.hp) / mhp;
-    }
-    if (zeroSustain && !ctx.isVipSlot(ai, cs, s) && o.hp < initAllyHp[s] && ratio < 0.25) {
-      zeroSustainCritAllies++;
-    }
     const isVip = ctx.isVipSlot(ai, cs, s);
     if (progressMap) {
-      const d0 = initCombatDist[s];
+      const d0 = snap.initCombatDist[s];
       const d1 = progressMap[u.y * ai.width + u.x];
       if (d0 < 0xffff && d1 < 0xffff) {
         combatProgress += (d0 - d1) * (isVip ? 0.45 : 1.0);
       }
     }
     if (escapeMap && isVip) {
-      const d0 = initEscapeDist[s];
+      const d0 = snap.initEscapeDist[s];
       const d1 = escapeMap[u.y * ai.width + u.x];
       if (d0 < 0xffff && d1 < 0xffff) {
         escapeProgress += (d0 - d1) * 4.0;
       }
     }
-  }
-  const avgAllyHpRatio = trackedOurs.length > 0 ? hpRatioSum / trackedOurs.length : 0;
-
-  // Check if VIP ended trapped in a <=1-exit dead-end next to enemies
-  let vipDeadEnd = false;
-  if (!vipDead && !wonTurn && ctx.leaderSlot !== NONE && ai.units[ctx.leaderSlot]?.status === Status.Field && endEnemies.length >= 2) {
-    const vu = ai.units[ctx.leaderSlot];
-    const vo = ai.officers[vu.officer];
-    const vMt = CLASS_MOVE_TYPE[vo.cls] ?? 0;
-    let exits = 0;
-    for (let d = 0; d < 4; d++) {
-      const nb = neighbour(ai, vu.x, vu.y, d);
-      if (!nb) continue;
-      if (moveCost(vMt, ai.terrain[nb[1] * ai.width + nb[0]]) >= 100) continue;
-      const occ = unitAt(ai, nb[0], nb[1]);
-      if (occ >= PLAYER_SLOTS && occ !== NONE) continue;
-      exits++;
-    }
-    if (exits <= 1) vipDeadEnd = true;
   }
 
   const wonEarlyWhileFarmable =
@@ -2726,218 +2932,340 @@ function simulateTwoTurns(
     ctx.allowFarmNow &&
     ctx.remTurns > ctx.finishBuffer + 2 &&
     !ctx.npcThreatensBoss &&
-    (initEnemyCount > 1 || ctx.sandbagSlot !== NONE);
+    (snap.initEnemyCount > 1 || ctx.sandbagSlot !== NONE);
 
   return {
-    outcome: {
-      wonTurn,
-      wonByEarlyExit,
-      wonEarlyWhileFarmable,
-      vipDead,
-      vipCrit,
-      vipMinHpRatio,
-      vipDeadEnd,
-      allyDeaths: deadAllySlots.length,
-      allyDeathsT1,
-      zeroSustainCritAllies,
-      allyHpLostRatio,
-      enemiesKilled,
-      bossDmgRatio,
-      totalEnemyDmg,
-      avgAllyHpRatio,
-      weightedExpGained,
-      itemsUsed,
-      ambushTriggered,
-      duelTriggered,
-      treasureCollected,
-      combatProgress,
-      escapeProgress,
-      anyCombatOrSupport,
-    },
+    state: sim,
+    rootIndex: parentMeta.rootIndex,
+    depth: turnNum,
+    policyChain: [...parentMeta.policyChain, policyId],
+    wonTurn,
+    wonByEarlyExit,
+    wonEarlyWhileFarmable,
+    vipDeadTurn,
+    vipMinHpRatio,
     deadAllySlots,
+    allyDeathsT1,
+    itemsUsed,
+    ambushPopped,
+    duelTriggered,
+    duelBonusExp,
+    treasureCollected,
+    enemiesKilled,
+    enemyHpBarsRemoved,
+    bossDmgRatio,
+    weightedExpGained,
+    combatProgress,
+    escapeProgress,
+    score: 0,
   };
 }
 
 // ============================================================================
-// 6. Clean Multi-Seed Portfolio Evaluator & Lexicographic Scorer
+// 6. True 3-4 Turn (6-8 Ply) Beam Search & 5-Seed Monte Carlo Verifier
 // ============================================================================
 
-function scoreRolloutOutcome(
-  r: RolloutOutcome,
-  ctx: BattleContext,
-  allowEarlyWin: boolean,
-  escapeCommitted: boolean,
-  isEscapePolicy = false,
-  isFarmPolicy = false,
-): number {
-  let sc = 0;
+/** Prunes a beam layer to width B while preserving top distinct rootIndex diversity. */
+function pruneBeamDiverse(nodes: BeamNode[], beamWidth: number): BeamNode[] {
+  const sorted = nodes.slice().sort((a, b) => b.score - a.score);
+  const picked: BeamNode[] = [];
+  const usedIdx = new Set<number>();
+  const seenRoots = new Set<number>();
 
-  // 1) VIP survival is absolute #1 priority
-  if (r.vipDead) return -2_000_000 - r.allyDeaths * 10_000;
-
-  // 2) Battle Victory
-  if (r.wonTurn > 0) {
-    const urgent = ctx.remTurns <= ctx.finishBuffer + 1 || ctx.preferredVictory === 'exit' || escapeCommitted;
-    const wantWinNow = urgent || allowEarlyWin || (!r.wonByEarlyExit && !r.wonEarlyWhileFarmable);
-    if (wantWinNow) {
-      sc += r.wonTurn === 1 ? 800_000 : 650_000;
-      sc -= r.allyDeaths * (urgent ? 6_000 : 28_000);
-      sc += r.weightedExpGained * 45 + r.enemiesKilled * 2000;
-      return sc;
-    }
-    sc -= r.wonByEarlyExit ? 55_000 : 42_000;
+  // First pass: keep the single best surviving node for up to (beamWidth - 1) distinct Turn-1 roots
+  for (let i = 0; i < sorted.length && picked.length < Math.max(1, beamWidth - 1); i++) {
+    const n = sorted[i];
+    if (seenRoots.has(n.rootIndex)) continue;
+    seenRoots.add(n.rootIndex);
+    picked.push(n);
+    usedIdx.add(i);
   }
-
-  // 3) Ally survival & VIP health
-  const urgentFinish = ctx.remTurns <= ctx.finishBuffer;
-  const timeoutImminent = ctx.remTurns <= ctx.finishBuffer + 2;
-  const zeroSustain = !ctx.hasHealTactic && ctx.totalTeamHpItems === 0;
-  sc -= r.allyDeaths * (urgentFinish ? 8_000 : 38_000);
-  sc -= r.allyDeathsT1 * (urgentFinish ? 4_000 : 14_000);
-  sc -= r.zeroSustainCritAllies * (urgentFinish ? 1_500 : 7_200);
-  if (zeroSustain && !urgentFinish) sc -= r.allyHpLostRatio * 1_600;
-  if (r.vipCrit) sc -= 26_000;
-  if (r.vipDeadEnd) sc -= 6_500;
-  sc += r.vipMinHpRatio * 3_600;
-
-  // 4) Real 2-Turn Tactical & EXP Outcomes
-  sc += r.enemiesKilled * 4_400;
-  sc += r.bossDmgRatio * (timeoutImminent ? 42_000 : ctx.bossActivelyCharging ? 11_000 : 3_200);
-  sc += r.totalEnemyDmg * 2.2;
-  sc += r.avgAllyHpRatio * 2_800;
-  sc += r.weightedExpGained * (ctx.allowFarmNow ? 58 : 24);
-  if (r.duelTriggered) sc += 2_600;
-  if (r.treasureCollected) sc += 2_200;
-  sc -= r.itemsUsed * 520;
-  if (r.ambushTriggered) sc -= 4_800;
-
-  // 5) Consistent Objective Progress & Anti-Stall / Timeout Guard
-  // ONLY award escapeProgress when genuinely committed to escaping (eliminates ESCAPE<->COMBAT ping-pong!)
-  const useEscapeProg = escapeCommitted && isEscapePolicy;
-  const effProg = useEscapeProg ? r.escapeProgress : r.combatProgress;
-  const progW = useEscapeProg ? 360 : timeoutImminent ? 460 : 165;
-  sc += effProg * progW;
-
-  const stalled =
-    r.enemiesKilled === 0 &&
-    r.totalEnemyDmg === 0 &&
-    r.weightedExpGained < 4 &&
-    effProg <= 0 &&
-    !r.anyCombatOrSupport;
-  if (stalled && !isFarmPolicy) {
-    sc -= timeoutImminent ? 60_000 : 4_800;
-  } else if (timeoutImminent && r.enemiesKilled === 0 && r.bossDmgRatio === 0 && effProg <= 0 && !useEscapeProg) {
-    sc -= 26_000;
+  // Fill remaining slots with highest overall scores
+  for (let i = 0; i < sorted.length && picked.length < beamWidth; i++) {
+    if (usedIdx.has(i)) continue;
+    picked.push(sorted[i]);
   }
-
-  return sc;
+  return picked;
 }
 
-function evaluateCandidateMultiSeed(
-  baseWork: WorkingState,
-  acts: readonly DirectAction[],
-  policy: TacticalPolicy,
+function continuationPoliciesFor(
+  node: BeamNode,
   ctx: BattleContext,
-  seeds: readonly number[],
+  isLastDepth: boolean,
+): PolicyId[] {
+  const rootPol = node.policyChain[0];
+  if (rootPol === 'ESCAPE') return isLastDepth ? ['ESCAPE'] : ['ESCAPE', 'REGROUP_HEAL'];
+  if (rootPol === 'FARM') return isLastDepth ? ['FARM', 'ASSAULT'] : ['FARM', 'TERRAIN_PHALANX', 'ASSAULT'];
+
+  const curEnemies = getAliveEnemies(node.state.ai).length;
+  const wantBoss =
+    ctx.bossSlot !== NONE &&
+    node.state.ai.units[ctx.bossSlot]?.status === Status.Field &&
+    (ctx.remTurns - node.depth <= ctx.finishBuffer + 6 || curEnemies <= 4 || ctx.bossActivelyCharging);
+
+  if (isLastDepth) {
+    const out: PolicyId[] = ['ASSAULT', 'REGROUP_HEAL'];
+    if (wantBoss) out.push('BOSS_STRIKE');
+    return out;
+  }
+  const out: PolicyId[] = ['TERRAIN_PHALANX', 'ASSAULT', 'REGROUP_HEAL'];
+  if (wantBoss) out.push('BOSS_STRIKE');
+  return out;
+}
+
+/** Runs true multi-turn (3-4 full turns = 6-8 plies) beam search from a list of Turn-1 candidates. */
+function runMultiTurnBeam(
+  baseWork: WorkingState,
+  roots: { policy: TacticalPolicy; actions: DirectAction[] }[],
+  ctx: BattleContext,
+  snap: SearchSnapshot,
+  searchDepth: number,
+  beamWidth: number,
+  seed: number,
   progressMap: Uint16Array | null,
   escapeMap: Uint16Array | null,
   allowEarlyWin: boolean,
   escapeCommitted: boolean,
-): AggregateEval {
-  let vipDead = false;
-  let vipCrit = false;
-  let vipMinHpRatio = 1;
-  let maxAllyDeaths = 0;
-  let sumAllyDeaths = 0;
-  let wonCount = 0;
-  let wonTurn1 = false;
-  let wonByEarlyExit = false;
-  let wonEarlyWhileFarmable = false;
-  let sumExp = 0;
-  let sumKills = 0;
-  let sumItems = 0;
-  let sumBossDmg = 0;
-  let sumProg = 0;
+): Map<number, BeamNode> {
+  const emptyMeta = (rootIndex: number) => ({
+    rootIndex,
+    depth: 0,
+    policyChain: [] as PolicyId[],
+    vipMinHpRatio: 1,
+    deadAllySlots: [] as number[],
+    allyDeathsT1: 0,
+    itemsUsed: 0,
+    ambushPopped: false,
+    duelTriggered: false,
+    duelBonusExp: 0,
+    treasureCollected: false,
+  });
+
+  // Depth 1: expand every unique Turn-1 root plan
+  let layer: BeamNode[] = roots.map((r, idx) => {
+    const node = stepFullTurn(
+      baseWork,
+      emptyMeta(idx),
+      r.actions,
+      r.policy.id,
+      ctx,
+      snap,
+      seed + 101,
+      progressMap,
+      escapeMap,
+    );
+    node.score = evaluateBeamNode(node, ctx, snap, allowEarlyWin, escapeCommitted);
+    return node;
+  });
+
+  // Depth 2..searchDepth: branch surviving nodes forward through exact MAIN.EXE turns
+  for (let d = 2; d <= searchDepth; d++) {
+    const isLast = d === searchDepth;
+    const pruned = d === 2 ? pruneBeamDiverse(layer, Math.min(layer.length, beamWidth + 1)) : pruneBeamDiverse(layer, beamWidth);
+    const nextLayer: BeamNode[] = [];
+
+    for (let pIdx = 0; pIdx < pruned.length; pIdx++) {
+      const parent = pruned[pIdx];
+      // Carry terminal (won or vipDead) branches straight through
+      if (parent.wonTurn > 0 || parent.vipDeadTurn > 0) {
+        nextLayer.push(parent);
+        continue;
+      }
+
+      const curOurs = getActableOurs(parent.state.ai, parent.state.controllable).length;
+      const curEnemies = getAliveEnemies(parent.state.ai).length;
+      if (curOurs === 0 || curEnemies === 0) {
+        nextLayer.push(parent);
+        continue;
+      }
+
+      const contIds = continuationPoliciesFor(parent, ctx, isLast);
+      const sharedThreat = computeEnemyThreatMaps(parent.state.ai, getAliveEnemies(parent.state.ai));
+      const seenChildSigs = new Set<string>();
+
+      for (let cIdx = 0; cIdx < contIds.length; cIdx++) {
+        const pid = contIds[cIdx];
+        const pol = makePolicyById(pid, ctx, curEnemies, curOurs);
+        const plan = generatePolicyPlan(parent.state, ctx, pol, sharedThreat);
+        if (plan.actions.length === 0) continue;
+        const sig = actionSignature(plan.actions);
+        if (seenChildSigs.has(sig)) continue;
+        seenChildSigs.add(sig);
+
+        const child = stepFullTurn(
+          parent.state,
+          parent,
+          plan.actions,
+          pid,
+          ctx,
+          snap,
+          seed + d * 997 + pIdx * 53 + cIdx * 17,
+          progressMap,
+          escapeMap,
+        );
+        child.score = evaluateBeamNode(child, ctx, snap, allowEarlyWin, escapeCommitted);
+        nextLayer.push(child);
+      }
+    }
+    if (nextLayer.length > 0) layer = nextLayer;
+  }
+
+  // Best leaf achieved by each Turn-1 rootIndex
+  const bestByRoot = new Map<number, BeamNode>();
+  for (const node of layer) {
+    const prev = bestByRoot.get(node.rootIndex);
+    if (!prev || node.score > prev.score) bestByRoot.set(node.rootIndex, node);
+  }
+  return bestByRoot;
+}
+
+/** Replays a Turn-1 action list + continuation policy chain across multiple RNG seeds for Monte Carlo safety! */
+function verifyPlanMultiSeed(
+  baseWork: WorkingState,
+  planT1: readonly DirectAction[],
+  policyChain: readonly PolicyId[],
+  ctx: BattleContext,
+  snap: SearchSnapshot,
+  seeds: readonly number[],
+  verifyTurns: number,
+  progressMap: Uint16Array | null,
+  escapeMap: Uint16Array | null,
+  allowEarlyWin: boolean,
+  escapeCommitted: boolean,
+): MultiSeedEval {
   let sumScore = 0;
   let minScore = Infinity;
+  let vipDeadCount = 0;
+  let vipMinHpRatio = 1;
+  let maxAllyDeaths = 0;
+  let wonCount = 0;
+  let sumExp = 0;
   const deadSet = new Set<number>();
+  const rootId = policyChain[0] ?? 'TERRAIN_PHALANX';
 
   for (const sd of seeds) {
-    const { outcome, deadAllySlots } = simulateTwoTurns(baseWork, acts, policy, ctx, sd, progressMap, escapeMap);
-    const sc = scoreRolloutOutcome(outcome, ctx, allowEarlyWin, escapeCommitted, policy.escapeMode, policy.farmMode);
+    let cur = stepFullTurn(
+      baseWork,
+      {
+        rootIndex: 0,
+        depth: 0,
+        policyChain: [],
+        vipMinHpRatio: 1,
+        deadAllySlots: [],
+        allyDeathsT1: 0,
+        itemsUsed: 0,
+        ambushPopped: false,
+        duelTriggered: false,
+        duelBonusExp: 0,
+        treasureCollected: false,
+      },
+      planT1,
+      rootId,
+      ctx,
+      snap,
+      sd + 101,
+      progressMap,
+      escapeMap,
+    );
+
+    for (let d = 2; d <= verifyTurns; d++) {
+      if (cur.wonTurn > 0 || cur.vipDeadTurn > 0) break;
+      const curOurs = getActableOurs(cur.state.ai, cur.state.controllable).length;
+      const curEnemies = getAliveEnemies(cur.state.ai).length;
+      if (curOurs === 0 || curEnemies === 0) break;
+      const pid = policyChain[d - 1] ?? (rootId === 'ESCAPE' ? 'ESCAPE' : rootId === 'FARM' ? 'FARM' : 'ASSAULT');
+      const pol = makePolicyById(pid, ctx, curEnemies, curOurs);
+      const nextPlan = generatePolicyPlan(cur.state, ctx, pol);
+      if (nextPlan.actions.length === 0) break;
+      cur = stepFullTurn(cur.state, cur, nextPlan.actions, pid, ctx, snap, sd + d * 997, progressMap, escapeMap);
+    }
+
+    const sc = evaluateBeamNode(cur, ctx, snap, allowEarlyWin, escapeCommitted);
     sumScore += sc;
     if (sc < minScore) minScore = sc;
-    if (outcome.vipDead) vipDead = true;
-    if (outcome.vipCrit) vipCrit = true;
-    if (outcome.vipMinHpRatio < vipMinHpRatio) vipMinHpRatio = outcome.vipMinHpRatio;
-    if (outcome.allyDeaths > maxAllyDeaths) maxAllyDeaths = outcome.allyDeaths;
-    sumAllyDeaths += outcome.allyDeaths;
-    if (outcome.wonTurn > 0) wonCount++;
-    if (outcome.wonTurn === 1) wonTurn1 = true;
-    if (outcome.wonByEarlyExit) wonByEarlyExit = true;
-    if (outcome.wonEarlyWhileFarmable) wonEarlyWhileFarmable = true;
-    sumExp += outcome.weightedExpGained;
-    sumKills += outcome.enemiesKilled;
-    sumItems += outcome.itemsUsed;
-    sumBossDmg += outcome.bossDmgRatio;
-    sumProg += outcome.combatProgress;
-    for (const d of deadAllySlots) deadSet.add(d);
+    if (cur.vipDeadTurn > 0) vipDeadCount++;
+    if (cur.vipMinHpRatio < vipMinHpRatio) vipMinHpRatio = cur.vipMinHpRatio;
+    if (cur.deadAllySlots.length > maxAllyDeaths) maxAllyDeaths = cur.deadAllySlots.length;
+    if (cur.wonTurn > 0) wonCount++;
+    sumExp += cur.weightedExpGained;
+    for (const ds of cur.deadAllySlots) deadSet.add(ds);
   }
 
   const n = Math.max(1, seeds.length);
-  let aggScore = (sumScore / n) * 0.65 + minScore * 0.35;
-  if (vipDead) aggScore = Math.min(aggScore, -2_000_000);
+  let score = (sumScore / n) * 0.55 + minScore * 0.45;
+  if (vipDeadCount > 0) {
+    score = Math.min(score, -5_000_000 - vipDeadCount * 1_000_000);
+  }
 
   return {
-    score: aggScore,
-    vipDead,
-    vipCrit,
+    score,
+    vipDeadCount,
     vipMinHpRatio,
     maxAllyDeaths,
-    avgAllyDeaths: sumAllyDeaths / n,
     wonRate: wonCount / n,
-    wonTurn1,
-    wonByEarlyExit,
-    wonEarlyWhileFarmable,
     avgWeightedExp: sumExp / n,
-    avgEnemiesKilled: sumKills / n,
-    avgItemsUsed: sumItems / n,
-    avgBossDmgRatio: sumBossDmg / n,
-    avgProgress: sumProg / n,
     deadAllySlots: [...deadSet],
   };
 }
 
 // ============================================================================
-// 7. Focused Emergency VIP / Ally Rescue Pass (only if ALL portfolio plans risk death)
+// 7. Per-Unit Multi-Seed Rescue & Hybrid Best-Response Refinement
 // ============================================================================
 
-function emergencyRescuePlan(
+function rescueOrRefinePlan(
   baseWork: WorkingState,
   acts: DirectAction[],
-  baseEval: AggregateEval,
+  baseEval: MultiSeedEval,
   policy: TacticalPolicy,
+  policyChain: readonly PolicyId[],
   ctx: BattleContext,
+  snap: SearchSnapshot,
   seeds: readonly number[],
+  verifyTurns: number,
   progressMap: Uint16Array | null,
   escapeMap: Uint16Array | null,
   allowEarlyWin: boolean,
   escapeCommitted: boolean,
-): { actions: DirectAction[]; evalRes: AggregateEval } {
+): { actions: DirectAction[]; evalRes: MultiSeedEval } {
   const { ai, cs, officerNames } = baseWork;
   const nameOf = (slot: number) => officerNames[ai.units[slot]?.officer] || `부대#${slot}`;
-  const baseThreat = computeEnemyThreatMaps(ai, getAliveEnemies(ai));
+  const aliveEnemies = getAliveEnemies(ai);
+  const baseThreat = computeEnemyThreatMaps(ai, aliveEnemies);
 
   let bestActs = acts.map((a) => ({ ...a }));
   let bestEval = baseEval;
   const fastSeed = [seeds[0]];
 
-  const tryCandidate = (trial: DirectAction[]): boolean => {
-    const quick = evaluateCandidateMultiSeed(baseWork, trial, policy, ctx, fastSeed, progressMap, escapeMap, allowEarlyWin, escapeCommitted);
-    if (quick.vipDead && !bestEval.vipDead) return false;
-    if (quick.score <= bestEval.score - 2000) return false;
-    const ev = evaluateCandidateMultiSeed(baseWork, trial, policy, ctx, seeds, progressMap, escapeMap, allowEarlyWin, escapeCommitted);
-    if (ev.score > bestEval.score) {
+  const tryCandidate = (trial: DirectAction[], minGain = 0): boolean => {
+    const quick = verifyPlanMultiSeed(
+      baseWork,
+      trial,
+      policyChain,
+      ctx,
+      snap,
+      fastSeed,
+      verifyTurns,
+      progressMap,
+      escapeMap,
+      allowEarlyWin,
+      escapeCommitted,
+    );
+    if (quick.vipDeadCount > 0 && bestEval.vipDeadCount === 0) return false;
+    if (minGain > 0 ? quick.score <= bestEval.score + minGain : quick.score <= bestEval.score - 3000) return false;
+    const ev = verifyPlanMultiSeed(
+      baseWork,
+      trial,
+      policyChain,
+      ctx,
+      snap,
+      seeds,
+      verifyTurns,
+      progressMap,
+      escapeMap,
+      allowEarlyWin,
+      escapeCommitted,
+    );
+    if (ev.score > bestEval.score + minGain) {
       bestActs = trial;
       bestEval = ev;
       return true;
@@ -2945,233 +3273,395 @@ function emergencyRescuePlan(
     return false;
   };
 
-  const targetsToFix: number[] = [];
-  for (let s = 0; s < PLAYER_SLOTS; s++) {
-    if (ctx.isVipSlot(ai, cs, s) && (bestEval.vipDead || bestEval.vipCrit)) targetsToFix.push(s);
-  }
-  for (const ds of bestEval.deadAllySlots) {
-    if (!targetsToFix.includes(ds)) targetsToFix.push(ds);
-  }
-
   const reserved = (arr: readonly DirectAction[]) => new Set(arr.map((a) => a.destY * ai.width + a.destX));
+  const isEmergency = bestEval.vipDeadCount > 0 || bestEval.vipMinHpRatio < 0.35 || bestEval.maxAllyDeaths > 0;
 
-  // Step 1: Test top 6 safest reachable tiles (+ self-heal item + VIP teammate eviction!)
-  for (const ds of targetsToFix) {
-    if (bestActs.findIndex((a) => a.slot === ds) < 0) continue;
-    const u = ai.units[ds];
-    const o = ai.officers[u.officer];
-    const vipTarget = ctx.isVipSlot(ai, cs, ds);
-
-    const tiles = reachableTiles(ai, ds);
-    const ranked: { x: number; y: number; sc: number; blockerSlot: number }[] = [];
-    const res0 = reserved(bestActs);
-    const curAct0 = bestActs.find((a) => a.slot === ds)!;
-    res0.delete(curAct0.destY * ai.width + curAct0.destX);
-
-    // Compute non-VIP escort centroid so VIP emergency retreats pull toward bodyguards, never into lonely corners!
-    let escortCx = u.x;
-    let escortCy = u.y;
-    let hasEscort = false;
-    if (vipTarget && !policy.escapeMode) {
-      let sx = 0;
-      let sy = 0;
-      let cnt = 0;
-      for (const a of bestActs) {
-        if (a.slot === ds || ctx.isVipSlot(ai, cs, a.slot)) continue;
-        sx += a.destX;
-        sy += a.destY;
-        cnt++;
-      }
-      if (cnt > 0) {
-        escortCx = Math.round(sx / cnt);
-        escortCy = Math.round(sy / cnt);
-        hasEscort = true;
+  // --- Phase A: Emergency VIP / Ally Rescue (verified across all 5 RNG seeds!) ---
+  if (isEmergency) {
+    const targetsToFix: number[] = [];
+    for (let s = 0; s < PLAYER_SLOTS; s++) {
+      if (ctx.isVipSlot(ai, cs, s) && (bestEval.vipDeadCount > 0 || bestEval.vipMinHpRatio < 0.35)) {
+        targetsToFix.push(s);
       }
     }
-
-    for (const [tx, ty] of tiles) {
-      const k = ty * ai.width + tx;
-      if (vipTarget && !policy.escapeMode && ctx.hasMultipleVictory && ctx.escapeCells.has(k)) continue;
-      let blockerSlot = NONE;
-      if (res0.has(k)) {
-        const bAct = bestActs.find((a) => a.slot !== ds && a.destX === tx && a.destY === ty);
-        if (!bAct || !vipTarget || ctx.isVipSlot(ai, cs, bAct.slot)) continue;
-        blockerSlot = bAct.slot;
-      }
-      const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach);
-      const sc =
-        -thr.totalDmg * 5 -
-        (vipTarget && thr.hasControlTactic ? 800 : 0) +
-        terrainDefence(ai.terrain[k]) * 4 +
-        (onRecoveryTerrain(ai, tx, ty) ? 180 : 0) +
-        (hasEscort ? -manhattan(tx, ty, escortCx, escortCy) * 45 : 0) +
-        (policy.escapeMode && vipTarget && ctx.escapeCells.has(k) ? 9000 : 0) -
-        (blockerSlot !== NONE ? 60 : 0);
-      ranked.push({ x: tx, y: ty, sc, blockerSlot });
-    }
-    ranked.sort((a, b) => b.sc - a.sc);
-
-    let healItemIdx = -1;
-    let bestPrio = -1;
-    for (let k = 0; k < o.items.length; k++) {
-      const hs = healingItemSpec(o.items[k]);
-      if (!hs || hs.area) continue;
-      if ((hs.kind & 1) && o.hp < maxHp(o) && hs.power > bestPrio) {
-        bestPrio = hs.power;
-        healItemIdx = k;
-      }
+    for (const ds of bestEval.deadAllySlots) {
+      if (!targetsToFix.includes(ds)) targetsToFix.push(ds);
     }
 
-    for (const t of ranked.slice(0, 6)) {
-      const cands: DirectAction[] = [
-        { slot: ds, destX: t.x, destY: t.y, kind: DirectKind.Wait, id: 0, target: NONE, text: `안전 후퇴 (${t.x},${t.y})` },
-      ];
-      if (healItemIdx >= 0) {
-        cands.push({
-          slot: ds,
-          destX: t.x,
-          destY: t.y,
-          kind: DirectKind.Item,
-          id: healItemIdx,
-          target: ds,
-          text: `안전 후퇴·회복 (${t.x},${t.y})`,
-        });
-      }
-      for (const candAct of cands) {
-        for (const putAtEnd of [false, true]) {
-          const curIdx = bestActs.findIndex((a) => a.slot === ds);
-          if (curIdx < 0) break;
-          const trial = bestActs.slice();
-          trial.splice(curIdx, 1);
-          if (putAtEnd) trial.push(candAct);
-          else trial.unshift(candAct);
+    for (const ds of targetsToFix) {
+      if (bestActs.findIndex((a) => a.slot === ds) < 0) continue;
+      const u = ai.units[ds];
+      const o = ai.officers[u.officer];
+      const vipTarget = ctx.isVipSlot(ai, cs, ds);
 
-          if (t.blockerSlot !== NONE) {
-            const bIdx = trial.findIndex((a) => a.slot === t.blockerSlot);
-            if (bIdx >= 0 && trial[bIdx].destX === t.x && trial[bIdx].destY === t.y) {
-              const bu = ai.units[t.blockerSlot];
-              const bo = ai.officers[bu.officer];
-              const taken = reserved(trial);
-              const bTiles = reachableTiles(ai, t.blockerSlot);
-              let alt: [number, number] | null = null;
-              let altSc = -1e9;
-              for (const [bx, by] of bTiles) {
-                const bk = by * ai.width + bx;
-                if (taken.has(bk)) continue;
-                const bThr = cellIncomingThreat(ai, bu, bo, bx, by, baseThreat.enemyReach);
-                const bSc = -bThr.totalDmg * 2 + terrainDefence(ai.terrain[bk]) * 3 - manhattan(bx, by, t.x, t.y) * 15;
-                if (bSc > altSc) {
-                  altSc = bSc;
-                  alt = [bx, by];
+      const tiles = reachableTiles(ai, ds);
+      const ranked: { x: number; y: number; sc: number; blockerSlot: number }[] = [];
+      const res0 = reserved(bestActs);
+      const curAct0 = bestActs.find((a) => a.slot === ds)!;
+      res0.delete(curAct0.destY * ai.width + curAct0.destX);
+
+      let escortCx = u.x;
+      let escortCy = u.y;
+      let hasEscort = false;
+      if (vipTarget && !policy.escapeMode) {
+        let sx = 0;
+        let sy = 0;
+        let cnt = 0;
+        for (const a of bestActs) {
+          if (a.slot === ds || ctx.isVipSlot(ai, cs, a.slot)) continue;
+          sx += a.destX;
+          sy += a.destY;
+          cnt++;
+        }
+        if (cnt > 0) {
+          escortCx = Math.round(sx / cnt);
+          escortCy = Math.round(sy / cnt);
+          hasEscort = true;
+        }
+      }
+
+      for (const [tx, ty] of tiles) {
+        const k = ty * ai.width + tx;
+        if (vipTarget && !policy.escapeMode && ctx.hasMultipleVictory && ctx.escapeCells.has(k)) continue;
+        let blockerSlot = NONE;
+        if (res0.has(k)) {
+          const bAct = bestActs.find((a) => a.slot !== ds && a.destX === tx && a.destY === ty);
+          if (!bAct || !vipTarget || ctx.isVipSlot(ai, cs, bAct.slot)) continue;
+          blockerSlot = bAct.slot;
+        }
+        const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach);
+        const ambushPen = ctx.ambushCells.has(k) && aliveEnemies.length >= 2 ? 3500 : 0;
+        const sc =
+          -thr.totalDmg * 5 -
+          (vipTarget && thr.hasControlTactic ? 800 : 0) -
+          ambushPen +
+          terrainDefence(ai.terrain[k]) * 5 +
+          (onRecoveryTerrain(ai, tx, ty) ? 240 : 0) +
+          (hasEscort ? -manhattan(tx, ty, escortCx, escortCy) * 80 : 0) +
+          (policy.escapeMode && vipTarget && ctx.escapeCells.has(k) ? 9000 : 0) -
+          (blockerSlot !== NONE ? 60 : 0);
+        ranked.push({ x: tx, y: ty, sc, blockerSlot });
+      }
+      ranked.sort((a, b) => b.sc - a.sc);
+
+      let healItemIdx = -1;
+      let bestPrio = -1;
+      for (let k = 0; k < o.items.length; k++) {
+        const hs = healingItemSpec(o.items[k]);
+        if (!hs || hs.area) continue;
+        if ((hs.kind & 1) && o.hp < maxHp(o) && hs.power > bestPrio) {
+          bestPrio = hs.power;
+          healItemIdx = k;
+        }
+      }
+
+      for (const t of ranked.slice(0, 6)) {
+        const cands: DirectAction[] = [
+          { slot: ds, destX: t.x, destY: t.y, kind: DirectKind.Wait, id: 0, target: NONE, text: `안전 후퇴 (${t.x},${t.y})` },
+        ];
+        if (healItemIdx >= 0) {
+          cands.push({
+            slot: ds,
+            destX: t.x,
+            destY: t.y,
+            kind: DirectKind.Item,
+            id: healItemIdx,
+            target: ds,
+            text: `안전 후퇴·회복 (${t.x},${t.y})`,
+          });
+        }
+        for (const candAct of cands) {
+          for (const putAtEnd of [false, true]) {
+            const curIdx = bestActs.findIndex((a) => a.slot === ds);
+            if (curIdx < 0) break;
+            const trial = bestActs.slice();
+            trial.splice(curIdx, 1);
+            if (putAtEnd) trial.push(candAct);
+            else trial.unshift(candAct);
+
+            if (t.blockerSlot !== NONE) {
+              const bIdx = trial.findIndex((a) => a.slot === t.blockerSlot);
+              if (bIdx >= 0 && trial[bIdx].destX === t.x && trial[bIdx].destY === t.y) {
+                const bu = ai.units[t.blockerSlot];
+                const bo = ai.officers[bu.officer];
+                const taken = reserved(trial);
+                const bTiles = reachableTiles(ai, t.blockerSlot);
+                let alt: [number, number] | null = null;
+                let altSc = -1e9;
+                for (const [bx, by] of bTiles) {
+                  const bk = by * ai.width + bx;
+                  if (taken.has(bk)) continue;
+                  const bThr = cellIncomingThreat(ai, bu, bo, bx, by, baseThreat.enemyReach);
+                  const bSc = -bThr.totalDmg * 2 + terrainDefence(ai.terrain[bk]) * 3 - manhattan(bx, by, t.x, t.y) * 15;
+                  if (bSc > altSc) {
+                    altSc = bSc;
+                    alt = [bx, by];
+                  }
                 }
+                if (!alt) continue;
+                trial[bIdx] = {
+                  slot: t.blockerSlot,
+                  destX: alt[0],
+                  destY: alt[1],
+                  kind: DirectKind.Wait,
+                  id: 0,
+                  target: NONE,
+                  text: `양보 이동 (${alt[0]},${alt[1]})`,
+                };
               }
-              if (!alt) continue;
-              trial[bIdx] = {
-                slot: t.blockerSlot,
-                destX: alt[0],
-                destY: alt[1],
-                kind: DirectKind.Wait,
-                id: 0,
-                target: NONE,
-                text: `양보 이동 (${alt[0]},${alt[1]})`,
-              };
             }
-          }
 
-          tryCandidate(trial);
-          if (!bestEval.vipDead && !bestEval.vipCrit && bestEval.maxAllyDeaths === 0) break;
+            tryCandidate(trial);
+            if (bestEval.vipDeadCount === 0 && bestEval.vipMinHpRatio >= 0.4 && bestEval.maxAllyDeaths === 0) break;
+          }
+          if (bestEval.vipDeadCount === 0 && bestEval.vipMinHpRatio >= 0.4 && bestEval.maxAllyDeaths === 0) break;
         }
-        if (!bestEval.vipDead && !bestEval.vipCrit && bestEval.maxAllyDeaths === 0) break;
+        if (bestEval.vipDeadCount === 0 && bestEval.vipMinHpRatio >= 0.4 && bestEval.maxAllyDeaths === 0) break;
       }
-      if (!bestEval.vipDead && !bestEval.vipCrit && bestEval.maxAllyDeaths === 0) break;
     }
-  }
 
-  // Step 2: If VIP is STILL dying/crit, try teammate rescue heal or ZOC bodyguard wall
-  if (bestEval.vipDead || bestEval.vipCrit) {
-    const vipAct = bestActs.find((a) => ctx.isVipSlot(ai, cs, a.slot));
-    if (vipAct) {
-      const vx = vipAct.destX;
-      const vy = vipAct.destY;
-      const helperSlots = bestActs.map((a) => a.slot).filter((s) => !ctx.isVipSlot(ai, cs, s));
-      for (const helperSlot of helperSlots) {
-        if (!bestEval.vipDead && !bestEval.vipCrit) break;
-        const hIdx = bestActs.findIndex((a) => a.slot === helperSlot);
-        if (hIdx < 0) continue;
-        const hu = ai.units[helperSlot];
-        const ho = ai.officers[hu.officer];
-        const hTiles = reachableTiles(ai, helperSlot);
-        const res = reserved(bestActs);
+    // Teammate rescue heal or ZOC bodyguard wall if VIP is still endangered
+    if (bestEval.vipDeadCount > 0 || bestEval.vipMinHpRatio < 0.35) {
+      const vipAct = bestActs.find((a) => ctx.isVipSlot(ai, cs, a.slot));
+      if (vipAct) {
+        const vx = vipAct.destX;
+        const vy = vipAct.destY;
+        const helperSlots = bestActs.map((a) => a.slot).filter((s) => !ctx.isVipSlot(ai, cs, s));
+        for (const helperSlot of helperSlots) {
+          if (bestEval.vipDeadCount === 0 && bestEval.vipMinHpRatio >= 0.4) break;
+          if (bestActs.findIndex((a) => a.slot === helperSlot) < 0) continue;
+          const hu = ai.units[helperSlot];
+          const ho = ai.officers[hu.officer];
+          const hTiles = reachableTiles(ai, helperSlot);
+          const res = reserved(bestActs);
 
-        let rKind: DirectKind | null = null;
-        let rId = 0;
-        let rShape = 0x80;
-        for (const tid of castableTactics(ho, hu.mp, ai.learn)) {
-          if (tid >= 24 && tid <= 29) {
-            rKind = DirectKind.Tactic;
-            rId = tid;
-            rShape = TACTIC_POWER[tid] | 0x80;
-            break;
-          }
-        }
-        if (rKind === null) {
-          for (let k = 0; k < ho.items.length; k++) {
-            const hs = healingItemSpec(ho.items[k]);
-            if (hs && !hs.area && (hs.kind & 1)) {
-              rKind = DirectKind.Item;
-              rId = k;
-              rShape = hs.rangeShape;
+          let rKind: DirectKind | null = null;
+          let rId = 0;
+          let rShape = 0x80;
+          for (const tid of castableTactics(ho, hu.mp, ai.learn)) {
+            if (tid >= 24 && tid <= 29) {
+              rKind = DirectKind.Tactic;
+              rId = tid;
+              rShape = TACTIC_POWER[tid] | 0x80;
               break;
             }
           }
-        }
-        if (rKind !== null) {
-          for (const [hx, hy] of hTiles) {
-            const k = hy * ai.width + hx;
-            if ((res.has(k) && !(hx === hu.x && hy === hu.y)) || (hx === vx && hy === vy)) continue;
-            if (!rangeCells(ai, hx, hy, rShape, true).some(([rx, ry]) => rx === vx && ry === vy)) continue;
-            const curH = bestActs.findIndex((a) => a.slot === helperSlot);
-            if (curH < 0) break;
-            const trial = bestActs.slice();
-            trial.splice(curH, 1);
-            const vIdx = trial.findIndex((a) => a.slot === vipAct.slot);
-            trial.splice(vIdx >= 0 ? vIdx + 1 : 0, 0, {
-              slot: helperSlot,
-              destX: hx,
-              destY: hy,
-              kind: rKind,
-              id: rId,
-              target: vipAct.slot,
-              text: `긴급 구원 → ${nameOf(vipAct.slot)}`,
-            });
-            if (tryCandidate(trial)) break;
+          if (rKind === null) {
+            for (let k = 0; k < ho.items.length; k++) {
+              const hs = healingItemSpec(ho.items[k]);
+              if (hs && !hs.area && (hs.kind & 1)) {
+                rKind = DirectKind.Item;
+                rId = k;
+                rShape = hs.rangeShape;
+                break;
+              }
+            }
           }
-        }
+          if (rKind !== null) {
+            for (const [hx, hy] of hTiles) {
+              const k = hy * ai.width + hx;
+              if ((res.has(k) && !(hx === hu.x && hy === hu.y)) || (hx === vx && hy === vy)) continue;
+              if (!rangeCells(ai, hx, hy, rShape, true).some(([rx, ry]) => rx === vx && ry === vy)) continue;
+              const curH = bestActs.findIndex((a) => a.slot === helperSlot);
+              if (curH < 0) break;
+              const trial = bestActs.slice();
+              trial.splice(curH, 1);
+              const vIdx = trial.findIndex((a) => a.slot === vipAct.slot);
+              trial.splice(vIdx >= 0 ? vIdx + 1 : 0, 0, {
+                slot: helperSlot,
+                destX: hx,
+                destY: hy,
+                kind: rKind,
+                id: rId,
+                target: vipAct.slot,
+                text: `긴급 구원 → ${nameOf(vipAct.slot)}`,
+              });
+              if (tryCandidate(trial)) break;
+            }
+          }
 
-        if (bestEval.vipDead || bestEval.vipCrit) {
-          const hSet = new Set(hTiles.map(([x, y]) => y * ai.width + x));
-          for (let d = 0; d < 4; d++) {
-            const nb = neighbour(ai, vx, vy, d);
-            if (!nb) continue;
-            const k = nb[1] * ai.width + nb[0];
-            const resNow = reserved(bestActs);
-            if (!hSet.has(k) || (resNow.has(k) && !(nb[0] === hu.x && nb[1] === hu.y))) continue;
-            const curH = bestActs.findIndex((a) => a.slot === helperSlot);
-            if (curH < 0) break;
-            const trial = bestActs.slice();
-            trial[curH] = {
-              slot: helperSlot,
-              destX: nb[0],
-              destY: nb[1],
-              kind: DirectKind.Wait,
-              id: 0,
-              target: NONE,
-              text: `유비 호위 (${nb[0]},${nb[1]})`,
-            };
-            if (tryCandidate(trial) && !bestEval.vipDead && !bestEval.vipCrit) break;
+          if (bestEval.vipDeadCount > 0 || bestEval.vipMinHpRatio < 0.35) {
+            const hSet = new Set(hTiles.map(([x, y]) => y * ai.width + x));
+            for (let d = 0; d < 4; d++) {
+              const nb = neighbour(ai, vx, vy, d);
+              if (!nb) continue;
+              const k = nb[1] * ai.width + nb[0];
+              const resNow = reserved(bestActs);
+              if (!hSet.has(k) || (resNow.has(k) && !(nb[0] === hu.x && nb[1] === hu.y))) continue;
+              const curH = bestActs.findIndex((a) => a.slot === helperSlot);
+              if (curH < 0) break;
+              const trial = bestActs.slice();
+              trial[curH] = {
+                slot: helperSlot,
+                destX: nb[0],
+                destY: nb[1],
+                kind: DirectKind.Wait,
+                id: 0,
+                target: NONE,
+                text: `유비 호위 (${nb[0]},${nb[1]})`,
+              };
+              if (tryCandidate(trial) && bestEval.vipDeadCount === 0 && bestEval.vipMinHpRatio >= 0.4) break;
+            }
           }
         }
       }
+    }
+    return { actions: bestActs, evalRes: bestEval };
+  }
+
+  // --- Phase B: Lightweight 1-Pass Per-Unit Best-Response Refinement ---
+  if (bestEval.wonRate >= 1 || policy.escapeMode || policy.farmMode || aliveEnemies.length === 0) {
+    return { actions: bestActs, evalRes: bestEval };
+  }
+
+  const slotPriority = bestActs
+    .map((a) => {
+      const u = ai.units[a.slot];
+      const o = ai.officers[u.officer];
+      const hpR = maxHp(o) > 0 ? o.hp / maxHp(o) : 1;
+      const hasDuel = ctx.activeDuels.some(
+        (d) =>
+          d.allySlot === a.slot &&
+          !d.endsBattle &&
+          d.givesDuelExp &&
+          ai.units[d.enemySlot]?.status === Status.Field &&
+          manhattan(u.x, u.y, ai.units[d.enemySlot].x, ai.units[d.enemySlot].y) <= movePoints(o, ai.items) + 2,
+      );
+      let prio = 0;
+      if (hasDuel) prio += 300;
+      if (hpR < 0.65) prio += 200;
+      if (ctx.isVipSlot(ai, cs, a.slot)) prio += 140;
+      if (a.kind === DirectKind.Wait) prio += 80;
+      return { slot: a.slot, prio };
+    })
+    .sort((a, b) => b.prio - a.prio)
+    .slice(0, 3);
+
+  for (const { slot: ds } of slotPriority) {
+    const curIdx0 = bestActs.findIndex((a) => a.slot === ds);
+    if (curIdx0 < 0) continue;
+    const curAct = bestActs[curIdx0];
+    const u = ai.units[ds];
+    const o = ai.officers[u.officer];
+    const vipTarget = ctx.isVipSlot(ai, cs, ds);
+    const hpR = maxHp(o) > 0 ? o.hp / maxHp(o) : 1;
+    const atkRange = CLASS_RANGE[o.cls];
+    const tiles = reachableTiles(ai, ds);
+    const taken = reserved(bestActs);
+    taken.delete(curAct.destY * ai.width + curAct.destX);
+
+    const alts: DirectAction[] = [];
+
+    // Alt 1: Safest high-defense / recovery tile hold
+    let bestHold: DirectAction | null = null;
+    let bestHoldSc = -1e9;
+    for (const [tx, ty] of tiles) {
+      const k = ty * ai.width + tx;
+      if (taken.has(k)) continue;
+      if (vipTarget && ctx.hasMultipleVictory && ctx.escapeCells.has(k)) continue;
+      const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach);
+      if (thr.totalDmg >= o.hp * (vipTarget ? 0.55 : 0.85)) continue;
+      const recBonus = onRecoveryTerrain(ai, tx, ty) && hpR < 0.85 ? 420 : 0;
+      const sc = -thr.totalDmg * 4.5 + terrainDefence(ai.terrain[k]) * 7 + recBonus;
+      if (sc > bestHoldSc) {
+        bestHoldSc = sc;
+        bestHold = {
+          slot: ds,
+          destX: tx,
+          destY: ty,
+          kind: DirectKind.Wait,
+          id: 0,
+          target: NONE,
+          text: tx === u.x && ty === u.y ? '현위치 사수' : `유리 지형 이동 (${tx},${ty})`,
+        };
+      }
+    }
+    if (bestHold && (bestHold.destX !== curAct.destX || bestHold.destY !== curAct.destY || curAct.kind !== DirectKind.Wait)) {
+      alts.push(bestHold);
+    }
+
+    // Alt 2: Best focus-fire kill / duel strike
+    const duelTarget = ctx.activeDuels.find(
+      (d) =>
+        d.allySlot === ds &&
+        !d.endsBattle &&
+        d.givesDuelExp &&
+        ai.units[d.enemySlot]?.status === Status.Field,
+    );
+    if (duelTarget) {
+      const eu = ai.units[duelTarget.enemySlot];
+      for (const [tx, ty] of tiles) {
+        const k = ty * ai.width + tx;
+        if (taken.has(k) || manhattan(tx, ty, eu.x, eu.y) !== 1) continue;
+        if (tx === curAct.destX && ty === curAct.destY && curAct.kind === DirectKind.Wait) continue;
+        alts.push({
+          slot: ds,
+          destX: tx,
+          destY: ty,
+          kind: DirectKind.Wait,
+          id: 0,
+          target: NONE,
+          text: `일기토 유도 (${tx},${ty})`,
+        });
+        break;
+      }
+    } else if (!vipTarget && atkRange !== NONE && o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY) {
+      const atk = attackPower(o, u.morale, ai.items);
+      let bestAtk: DirectAction | null = null;
+      let bestAtkSc = -1e9;
+      for (const [tx, ty] of tiles) {
+        const k = ty * ai.width + tx;
+        if (taken.has(k)) continue;
+        const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach);
+        const tDef = terrainDefence(ai.terrain[k]);
+        for (const es of unitsInRange(ai, u, atkRange, tx, ty, false)) {
+          if (policy.protectBoss && es === ctx.bossSlot) continue;
+          const eu = ai.units[es];
+          const eo = ai.officers[eu.officer];
+          const dmg = physicalDamage({
+            attack: atk,
+            defence: defencePower(eo, eu.morale, ai.items),
+            attackerClass: o.cls,
+            defenderClass: eo.cls,
+            defenderTerrain: terrainAt(ai, eu.x, eu.y),
+            defenderHp: eo.hp,
+            counter: false,
+          });
+          const kills = dmg >= eo.hp;
+          const effThr = kills ? Math.max(0, thr.totalDmg - 180) : thr.totalDmg;
+          if (effThr >= o.hp * 0.88) continue;
+          const sc = (kills ? 2500 : 0) + dmg * 2.2 - eo.hp * 0.4 - effThr * 2.5 + tDef * 5;
+          if (sc > bestAtkSc) {
+            bestAtkSc = sc;
+            bestAtk = {
+              slot: ds,
+              destX: tx,
+              destY: ty,
+              kind: DirectKind.Attack,
+              id: 0,
+              target: es,
+              text: `${nameOf(es)} 집중공격${kills ? '(격파)' : ''}`,
+            };
+          }
+        }
+      }
+      if (
+        bestAtk &&
+        (bestAtk.destX !== curAct.destX ||
+          bestAtk.destY !== curAct.destY ||
+          bestAtk.kind !== curAct.kind ||
+          bestAtk.target !== curAct.target)
+      ) {
+        alts.push(bestAtk);
+      }
+    }
+
+    for (const alt of alts.slice(0, 2)) {
+      const curIdx = bestActs.findIndex((a) => a.slot === ds);
+      if (curIdx < 0) break;
+      const trial = bestActs.slice();
+      trial[curIdx] = alt;
+      tryCandidate(trial, 600);
     }
   }
 
@@ -3179,7 +3669,7 @@ function emergencyRescuePlan(
 }
 
 // ============================================================================
-// 8. Main Entry Point: 2-Turn Real-Engine Rollout Portfolio Planner
+// 8. Main Entry Point: 3-4 Turn (6-8 Ply) Beam Search + 5-Seed Verification
 // ============================================================================
 
 export function planDirectTurn(
@@ -3208,7 +3698,7 @@ export function planDirectTurn(
 
   const ctx = buildBattleContext(bs, baseWork, options);
 
-  // Compute exact exit reachability BEFORE building portfolio so unreachable exits NEVER hijack turns!
+  // Compute exact exit reachability
   let escapeMap: Uint16Array | null = null;
   let leaderDistToEscape = 0xffff;
   let escapeTurnsNeeded = 999;
@@ -3221,10 +3711,10 @@ export function planDirectTurn(
   }
   const escapeReachable = leaderDistToEscape < 0xffff && escapeTurnsNeeded <= Math.max(1, ctx.remTurns);
 
-  const policies = buildPortfolioPolicies(ctx, enemySlots.length, ourSlots.length, escapeReachable);
+  const policies = buildPortfolioPolicies(ctx, enemySlots.length, ourSlots.length);
   const baseThreat = computeEnemyThreatMaps(ai, enemySlots);
 
-  // Precompute shared combat progress distance map
+  // Shared objective progress distance map
   let progressMap: Uint16Array | null = null;
   if (ctx.bossSlot !== NONE && ai.units[ctx.bossSlot]?.status === Status.Field) {
     const bu = ai.units[ctx.bossSlot];
@@ -3237,19 +3727,26 @@ export function planDirectTurn(
     if (progressMap[ai.units[ourSlots[0]].y * ai.width + ai.units[ourSlots[0]].x] === 0xffff) {
       progressMap = distanceMapTo(ai, goals, mt, true);
     }
+  } else if (enemySlots.length > 0) {
+    const mt = CLASS_MOVE_TYPE[ai.officers[ai.units[ourSlots[0]].officer]?.cls ?? 0] ?? 0;
+    const goals: [number, number][] = enemySlots.map((es) => [ai.units[es].x, ai.units[es].y]);
+    progressMap = distanceMapTo(ai, goals, mt, false);
+    if (progressMap[ai.units[ourSlots[0]].y * ai.width + ai.units[ourSlots[0]].x] === 0xffff) {
+      progressMap = distanceMapTo(ai, goals, mt, true);
+    }
   }
 
-  interface PortfolioEntry {
+  interface RootEntry {
     policy: TacticalPolicy;
     actions: DirectAction[];
     expectedExp: number;
     sandbagSlot: number;
-    stage1Eval?: AggregateEval;
-    finalEval?: AggregateEval;
+    beamLeaf?: BeamNode;
+    finalEval?: MultiSeedEval;
   }
 
   const seenSigs = new Set<string>();
-  const entries: PortfolioEntry[] = [];
+  const entries: RootEntry[] = [];
   for (const pol of policies) {
     const plan = generatePolicyPlan(baseWork, ctx, pol, baseThreat);
     if (plan.actions.length === 0) continue;
@@ -3275,6 +3772,19 @@ export function planDirectTurn(
   }
 
   if (!verifySafety || enemySlots.length === 0) {
+    if (ctx.preferredVictory === 'exit' && escapeReachable) {
+      const escPol = makePolicyById('ESCAPE', ctx, enemySlots.length, ourSlots.length);
+      const escPlan = generatePolicyPlan(baseWork, ctx, escPol, baseThreat);
+      if (escPlan.actions.length > 0) {
+        return {
+          actions: escPlan.actions,
+          phase: escPol.phase,
+          expectedExp: Math.round(escPlan.expectedExp),
+          sandbagSlot: NONE,
+          summary: `[직접지휘·${escPol.label}] ${escPlan.actions.length}부대 · 예상 +${Math.round(escPlan.expectedExp)} EXP`,
+        };
+      }
+    }
     const chosen = entries[0];
     return {
       actions: chosen.actions,
@@ -3285,116 +3795,186 @@ export function planDirectTurn(
     };
   }
 
+  const snap = createSearchSnapshot(baseWork, ctx, progressMap, escapeMap);
   const fullSeeds = [
     98765 + bs.turn * 31,
     424242 + bs.turn * 131,
     77777 + bs.turn * 59,
+    314159 + bs.turn * 89,
+    271828 + bs.turn * 173,
   ];
+  const totalUnits = ourSlots.length + enemySlots.length;
+  const searchDepth = Math.min(totalUnits <= 22 ? 4 : 3, Math.max(2, ctx.remTurns));
+  const beamWidth = 4;
 
-  // Stage 2: 1-Seed 2-Turn (4-Ply) Real-Engine Rollout for EVERY unique portfolio candidate
-  const rawOutcomes1 = entries.map((e) => {
-    const simRes = simulateTwoTurns(baseWork, e.actions, e.policy, ctx, fullSeeds[0], progressMap, escapeMap);
-    return { entry: e, ...simRes };
-  });
-
-  const nonEscapeOutcomes = rawOutcomes1.filter(({ entry }) => !entry.policy.escapeMode);
-  const allCombatKillsVip =
-    nonEscapeOutcomes.length > 0 && nonEscapeOutcomes.every(({ outcome }) => outcome.vipDead);
-  const anyCombatWins = nonEscapeOutcomes.some(({ outcome }) => outcome.wonTurn > 0 && !outcome.vipDead);
-  const anySafeProductiveNonWin = nonEscapeOutcomes.some(
-    ({ outcome }) =>
-      outcome.wonTurn === 0 &&
-      !outcome.vipDead &&
-      !outcome.vipCrit &&
-      outcome.allyDeaths === 0 &&
-      (outcome.enemiesKilled > 0 ||
-        outcome.totalEnemyDmg > 0 ||
-        outcome.weightedExpGained >= 4 ||
-        outcome.combatProgress > 0),
+  // Stage 1: True 3-4 Turn (6-8 Ply) Real-Engine Beam Search on all combat roots
+  const combatBeam = runMultiTurnBeam(
+    baseWork,
+    entries,
+    ctx,
+    snap,
+    searchDepth,
+    beamWidth,
+    fullSeeds[0],
+    progressMap,
+    escapeMap,
+    false,
+    false,
   );
 
-  // Only commit to ESCAPE when exit is preferred, VIP dies in ALL combat plans, squad is crippled vs horde,
-  // or clock is at the last escape window while boss cannot be killed!
+  const combatLeaves = [...combatBeam.values()];
+  const allCombatKillsVip = combatLeaves.length > 0 && combatLeaves.every((n) => n.vipDeadTurn > 0);
+  const anyCombatWins = combatLeaves.some((n) => n.wonTurn > 0 && n.vipDeadTurn === 0);
+  const anySafeProductiveNonWin = combatLeaves.some(
+    (n) =>
+      n.wonTurn === 0 &&
+      n.vipDeadTurn === 0 &&
+      n.deadAllySlots.length === 0 &&
+      (n.enemiesKilled > 0 || n.enemyHpBarsRemoved > 0.05 || n.weightedExpGained >= 4 || n.combatProgress > 0),
+  );
+
   const bossHpLeft =
     ctx.bossSlot !== NONE && ai.units[ctx.bossSlot]?.status === Status.Field
       ? ai.officers[ai.units[ctx.bossSlot].officer].hp
       : 0;
+  const bossHardToKill = ctx.bossSlot === NONE || bossHpLeft > 420;
   const escapeCommitted =
     escapeReachable &&
     (ctx.preferredVictory === 'exit' ||
       allCombatKillsVip ||
-      (ourSlots.length <= 2 && enemySlots.length >= 3 && !anyCombatWins && bossHpLeft > 420) ||
+      (ourSlots.length === 1 && enemySlots.length >= 1 && !anyCombatWins) ||
+      (ourSlots.length <= 2 && enemySlots.length >= 3 && !anyCombatWins && bossHardToKill) ||
       (!anyCombatWins &&
         ourSlots.length <= 3 &&
         ctx.remTurns <= escapeTurnsNeeded + 2 &&
-        bossHpLeft > 420));
+        bossHardToKill));
 
   const allowEarlyWin =
     !anySafeProductiveNonWin || ctx.remTurns <= ctx.finishBuffer + 1 || ctx.preferredVictory === 'exit' || escapeCommitted;
 
-  for (const { entry, outcome, deadAllySlots } of rawOutcomes1) {
-    const sc = scoreRolloutOutcome(outcome, ctx, allowEarlyWin, escapeCommitted, entry.policy.escapeMode, entry.policy.farmMode);
-    entry.stage1Eval = {
-      score: sc,
-      vipDead: outcome.vipDead,
-      vipCrit: outcome.vipCrit,
-      vipMinHpRatio: outcome.vipMinHpRatio,
-      maxAllyDeaths: outcome.allyDeaths,
-      avgAllyDeaths: outcome.allyDeaths,
-      wonRate: outcome.wonTurn > 0 ? 1 : 0,
-      wonTurn1: outcome.wonTurn === 1,
-      wonByEarlyExit: outcome.wonByEarlyExit,
-      wonEarlyWhileFarmable: outcome.wonEarlyWhileFarmable,
-      avgWeightedExp: outcome.weightedExpGained,
-      avgEnemiesKilled: outcome.enemiesKilled,
-      avgItemsUsed: outcome.itemsUsed,
-      avgBossDmgRatio: outcome.bossDmgRatio,
-      avgProgress: outcome.combatProgress,
-      deadAllySlots,
-    };
+  for (let i = 0; i < entries.length; i++) {
+    const leaf = combatBeam.get(i);
+    if (leaf) {
+      leaf.score = evaluateBeamNode(leaf, ctx, snap, allowEarlyWin, escapeCommitted);
+      entries[i].beamLeaf = leaf;
+    }
   }
 
-  // Stage 3: Verify Top 3 candidates across 3 diverse RNG seeds
-  entries.sort((a, b) => (b.stage1Eval?.score ?? -1e9) - (a.stage1Eval?.score ?? -1e9));
+  // Only add & search ESCAPE branch when genuinely committed to escaping!
+  if (escapeCommitted && ctx.escapeCoords.length > 0) {
+    const escPol = makePolicyById('ESCAPE', ctx, enemySlots.length, ourSlots.length);
+    const escPlan = generatePolicyPlan(baseWork, ctx, escPol, baseThreat);
+    if (escPlan.actions.length > 0) {
+      const escEntry: RootEntry = {
+        policy: escPol,
+        actions: escPlan.actions,
+        expectedExp: escPlan.expectedExp,
+        sandbagSlot: NONE,
+      };
+      const escBeam = runMultiTurnBeam(
+        baseWork,
+        [escEntry],
+        ctx,
+        snap,
+        searchDepth,
+        2,
+        fullSeeds[0],
+        progressMap,
+        escapeMap,
+        allowEarlyWin,
+        true,
+      );
+      escEntry.beamLeaf = escBeam.get(0);
+      entries.push(escEntry);
+    }
+  }
+
+  // Stage 2: 5-Seed Monte Carlo Verification on Top 3 Turn-1 finalists
+  // (+4 adaptive extra seeds whenever VIP dips <45% HP to catch rare crit/variance Game Overs!)
+  entries.sort((a, b) => (b.beamLeaf?.score ?? -1e12) - (a.beamLeaf?.score ?? -1e12));
   const finalists = entries.slice(0, Math.min(3, entries.length));
+  const verifyTurns = Math.min(2, searchDepth);
+  const cliffSeeds = [
+    ...fullSeeds,
+    161803 + bs.turn * 47,
+    577215 + bs.turn * 107,
+    867530 + bs.turn * 71,
+    919191 + bs.turn * 193,
+  ];
+
   for (const f of finalists) {
-    f.finalEval = evaluateCandidateMultiSeed(
+    const chain = f.beamLeaf?.policyChain ?? [f.policy.id];
+    let mc = verifyPlanMultiSeed(
       baseWork,
       f.actions,
-      f.policy,
+      chain,
       ctx,
+      snap,
       fullSeeds,
+      verifyTurns,
       progressMap,
       escapeMap,
       allowEarlyWin,
       escapeCommitted,
     );
+    if (mc.vipDeadCount === 0 && mc.vipMinHpRatio < 0.45) {
+      mc = verifyPlanMultiSeed(
+        baseWork,
+        f.actions,
+        chain,
+        ctx,
+        snap,
+        cliffSeeds,
+        verifyTurns,
+        progressMap,
+        escapeMap,
+        allowEarlyWin,
+        escapeCommitted,
+      );
+    }
+    // Blend 4-turn strategic beam score with Monte Carlo worst-case safety!
+    const beamSc = f.beamLeaf?.score ?? mc.score;
+    const blended =
+      mc.vipDeadCount > 0
+        ? mc.score
+        : (f.beamLeaf?.vipDeadTurn ?? 0) > 0
+          ? mc.score - 2_000_000
+          : beamSc * 0.55 + mc.score * 0.45;
+    f.finalEval = { ...mc, score: blended };
   }
-  finalists.sort((a, b) => (b.finalEval?.score ?? -1e9) - (a.finalEval?.score ?? -1e9));
+  finalists.sort((a, b) => (b.finalEval?.score ?? -1e12) - (a.finalEval?.score ?? -1e12));
   let winner = finalists[0];
 
-  // Stage 4: Emergency VIP / Ally Rescue ONLY if even the best portfolio plan still risks VIP/ally death
+  // Stage 3: Per-Unit 5-Seed Rescue or Hybrid Best-Response Refinement
   const wEval = winner.finalEval!;
-  const needsRescue =
-    wEval.vipDead || wEval.vipCrit || (wEval.maxAllyDeaths > 0 && wEval.wonRate < 1 && !winner.policy.allowRiskyFinish);
-  if (needsRescue) {
-    const rescued = emergencyRescuePlan(
+  const winChain = winner.beamLeaf?.policyChain ?? [winner.policy.id];
+  const needsRescueOrRefine =
+    wEval.vipDeadCount > 0 ||
+    wEval.vipMinHpRatio < 0.35 ||
+    (wEval.maxAllyDeaths > 0 && wEval.wonRate < 1 && !winner.policy.allowRiskyFinish) ||
+    (wEval.wonRate < 1 && !winner.policy.escapeMode && !winner.policy.farmMode);
+  if (needsRescueOrRefine) {
+    const rescueSeeds = wEval.vipDeadCount > 0 || wEval.vipMinHpRatio < 0.45 ? cliffSeeds : fullSeeds;
+    const refined = rescueOrRefinePlan(
       baseWork,
       winner.actions,
       wEval,
       winner.policy,
+      winChain,
       ctx,
-      fullSeeds,
+      snap,
+      rescueSeeds,
+      verifyTurns,
       progressMap,
       escapeMap,
       allowEarlyWin,
       escapeCommitted,
     );
-    if (rescued.evalRes.score > wEval.score) {
+    if (refined.evalRes.score > wEval.score) {
       winner = {
         ...winner,
-        actions: rescued.actions,
-        finalEval: rescued.evalRes,
+        actions: refined.actions,
+        finalEval: refined.evalRes,
       };
     }
   }
@@ -3405,6 +3985,6 @@ export function planDirectTurn(
     phase: winner.policy.phase,
     expectedExp: finalExp,
     sandbagSlot: winner.sandbagSlot,
-    summary: `[직접지휘·${winner.policy.label}] ${winner.actions.length}부대 · 2턴수읽기(${entries.length}안·${fullSeeds.length}시드) · 예상 +${finalExp} EXP`,
+    summary: `[직접지휘·${winner.policy.label}] ${winner.actions.length}부대 · ${searchDepth}턴빔탐색(${entries.length}안·${fullSeeds.length}시드) · 예상 +${finalExp} EXP`,
   };
 }

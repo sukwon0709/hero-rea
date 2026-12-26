@@ -463,5 +463,188 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(new Set(slots).size).toBe(slots.length);
     // Squad must engage the charging boss directly instead of protecting it and fleeing
     expect(plan.actions.some((a) => a.kind === DirectKind.Attack && a.target === PLAYER_SLOTS)).toBe(true);
+    expect(plan.summary).toContain('4턴빔탐색');
+    expect(plan.summary).toContain('5시드');
+  });
+
+  it('4-turn beam search + multi-seed verifier saves low-HP VIP and emits valid Format v3 packets', async () => {
+    const { planDirectTurn } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const bySlot = new Map();
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 4,
+      y: 5,
+      target: NONE,
+      tx: 4,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 80,
+      troops: 180,
+      maxTroops: 800,
+      cls: 0,
+      level: 5,
+      exp: 0,
+      lead: 75,
+      force: 70,
+      intel: 75,
+      mp: 10,
+      flags: 0,
+      items: [0x1e, NONE, NONE, NONE, NONE, NONE, NONE, NONE],
+    };
+    const guard = {
+      slot: 1,
+      officer: 1,
+      name: '관우',
+      x: 5,
+      y: 4,
+      target: NONE,
+      tx: 5,
+      ty: 4,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1100,
+      maxTroops: 1100,
+      cls: 6,
+      level: 10,
+      exp: 0,
+      lead: 95,
+      force: 98,
+      intel: 80,
+      mp: 15,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const killer = {
+      slot: PLAYER_SLOTS,
+      officer: 20,
+      name: '적장',
+      x: 5,
+      y: 5,
+      target: NONE,
+      tx: 5,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1200,
+      maxTroops: 1200,
+      cls: 6,
+      level: 12,
+      exp: 0,
+      lead: 90,
+      force: 95,
+      intel: 60,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    bySlot.set(0, vip);
+    bySlot.set(1, guard);
+    bySlot.set(PLAYER_SLOTS, killer);
+    const bs = {
+      seq: 12,
+      map: 0,
+      turn: 4,
+      turnLimit: 30,
+      width: 10,
+      height: 10,
+      ours: [vip, guard],
+      enemies: [killer],
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+      scriptContext: {
+        chapter: 1,
+        stage: 0,
+        block: 0,
+        group: 0,
+        flags: new Uint8Array(16),
+        victoryEnabled: true,
+        victoryOfficer: 20,
+        defeatEnabled: true,
+        defeatOfficer: 0,
+      },
+    };
+    const plan = planDirectTurn(bs, new Uint8Array(100), { allowFarm: false, verifySafety: true });
+    expect(plan.summary).toContain('4턴빔탐색');
+    const vipAct = plan.actions.find((a) => a.slot === 0);
+    expect(vipAct).toBeDefined();
+    // VIP must either retreat away from the lethal enemy or heal
+    const movedAway = Math.abs(vipAct!.destX - killer.x) + Math.abs(vipAct!.destY - killer.y) > 1;
+    const healed = vipAct!.kind === DirectKind.Item;
+    expect(movedAway || healed).toBe(true);
+    // Packet must conform to Classic DOS Format v3 (<= 93 bytes, unique slots)
+    const pkt = directOrderFile(bs.seq, plan.actions);
+    expect(pkt.length).toBeLessThanOrEqual(93);
+    const parsed = parseDirectOrderFile(pkt)!;
+    expect(parsed.actions.length).toBe(plan.actions.length);
+  });
+
+  it('marches toward untriggered ambush zone when 0 enemies remain on field', async () => {
+    const { planDirectTurn } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const bySlot = new Map();
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 1,
+      y: 1,
+      target: NONE,
+      tx: 1,
+      ty: 1,
+      mode: AiMode.AttackNearest,
+      morale: 80,
+      troops: 800,
+      maxTroops: 800,
+      cls: 0,
+      level: 8,
+      exp: 0,
+      lead: 80,
+      force: 75,
+      intel: 80,
+      mp: 10,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    bySlot.set(0, vip);
+    const bs = {
+      seq: 15,
+      map: 0,
+      turn: 12,
+      turnLimit: 30,
+      width: 10,
+      height: 10,
+      ours: [vip],
+      enemies: [],
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const plan = planDirectTurn(bs, new Uint8Array(100), {
+      verifySafety: true,
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [],
+        ambushes: [{ kind: 'area', x1: 7, y1: 7, x2: 9, y2: 9, count: 4 }],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: 8,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+      } as never,
+    });
+    const act = plan.actions.find((a) => a.slot === 0);
+    expect(act).toBeDefined();
+    expect(act!.destX + act!.destY).toBeGreaterThan(vip.x + vip.y);
   });
 });
