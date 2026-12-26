@@ -9,7 +9,6 @@ import {
   ORDERS_OFF,
   parseState,
   STATE_FILE,
-  STATE_SIZE,
   STATE_SIZE_WITH_TERRAIN,
   type BattleState,
 } from './commander';
@@ -353,12 +352,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     busy = true;
     try {
       const data = await read(ci);
-      if (
-        !data ||
-        (data.length !== STATE_SIZE && data.length !== STATE_SIZE_WITH_TERRAIN) ||
-        data[0] === lastSeq ||
-        !on
-      ) {
+      if (!data || data.length !== STATE_SIZE_WITH_TERRAIN || data[0] === lastSeq || !on) {
         return;
       }
       const s = parseState(data);

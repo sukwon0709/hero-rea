@@ -117,6 +117,9 @@ start:
 .wait:
     sti
     hlt
+    mov ah, 1                      ; peek BIOS key buffer: abort wait immediately on keypress
+    int 0x16                       ; (leaves key queued for MAIN.EXE 1cb6:3fab exit check)
+    jnz .done
     call read_orders               ; CX = bytes read (0 on error)
     jc .next
     mov al, [cs:buf]
@@ -240,7 +243,7 @@ direct_exec:
     jb .fb0
     cmp si, PLAYER_END
     jae .fb0
-    test byte [si + 0x0a], 0x04    ; scripted unit -> original ce50
+    test byte [si + 0x0a], 0x04    ; confused unit (flag 0x04) -> original ce50
     jnz .fb0
 
     mov al, [si + 2]               ; unit.slot (0..14)
@@ -370,6 +373,7 @@ direct_exec:
     jc .do_wait
 .tac_set:
     mov byte [si + 0x0b], 1
+    mov byte [si + 5], 0xff        ; clear stale target from prior turns
     mov [0xe520], bl
     mov [0xe51c], al
     jmp short .ret1
@@ -377,38 +381,38 @@ direct_exec:
 .do_item:
     call user_item_ptr             ; BX = &user.items[id], DL = itemId, CF=1 if invalid/empty
     jc .do_wait
-    call walk_and_focus            ; native c3f4 walk + 8e82 focus (preserves BX, DX, DI, SI)
 
     cmp dl, 0x1b
-    jb .ret2
+    jb .do_wait
     cmp dl, 0x20
     jbe .item_sheal
     cmp dl, 0x34
     jb .chk_area
     cmp dl, 0x36
     jbe .item_sheal
-    jmp short .ret2
+    jmp .do_wait
 .chk_area:
     cmp dl, 0x2e
     jb .chk_bomb
     cmp dl, 0x33
     jbe .item_aheal
-    jmp short .ret2
+    jmp .do_wait
 .chk_bomb:
     cmp dl, 0x22
-    jb .ret2
+    jb .do_wait
     cmp dl, 0x2a
     jbe .item_bomb
-.ret2:
-    mov ax, 2
-    jmp .dx_out
+    jmp .do_wait
 
 .item_sheal:
     mov al, [cs:di + 5]
     cmp al, 15
-    jae .ret2
-    call chk_field_cx              ; CX = &units[AL], preserves DI
-    jc .ret2
+    jae .do_wait
+    call chk_field_cx              ; CX = &units[AL], preserves DI, AL, BX, DX, SI
+    jc .do_wait
+    push cx                        ; walk_and_focus preserves BX, DX, DI, SI (not CX)
+    call walk_and_focus
+    pop cx
     mov dh, 3                      ; kind
     cmp dl, 0x34
     jae .sh_sub34
@@ -438,6 +442,7 @@ direct_exec:
     jmp .item_consume
 
 .item_aheal:
+    call walk_and_focus
     push bx
     mov al, dl
     sub al, 0x2e
@@ -464,9 +469,12 @@ direct_exec:
 .item_bomb:
     mov al, [cs:di + 5]
     cmp al, 15
-    jb .ret2
-    call chk_field_cx
-    jc .ret2
+    jb .do_wait
+    call chk_field_cx              ; verify enemy target is alive on field (preserves DI, AL, BX, DX, SI)
+    jc .do_wait
+    push ax                        ; preserve targetSlot across walk_and_focus
+    call walk_and_focus
+    pop ax
     push bx
     push ax                        ; save targetSlot
     mov al, dl
@@ -494,8 +502,10 @@ direct_exec:
 
 .item_consume:
     mov byte [bx], 0xff
-    or byte [si + 0x0a], 0x80
-    jmp .ret2
+.ret2:
+    or byte [si + 0x0a], 0x80      ; guarantee acted flag so 1cb6:d0b6 always runs 8ad2 + 5e0e
+    mov ax, 2
+    jmp .dx_out
 
 .do_pass:
     call user_item_ptr             ; BX = &user.items[id], DL = itemId
