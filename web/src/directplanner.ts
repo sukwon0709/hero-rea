@@ -966,7 +966,7 @@ export function planDirectTurn(
     bossSlot !== NONE &&
     !bossNearSquad &&
     !(enemySlots.length <= 2 && ourSlots.length >= 3) &&
-    remTurns <= finishBuffer &&
+    remTurns <= Math.min(6, finishBuffer) &&
     leaderDistToEscape <= remTurns * Math.max(2, leaderMove - 1) &&
     (ourSlots.length <= 3 || finishBuffer >= remTurns + 3);
 
@@ -1545,12 +1545,21 @@ export function planDirectTurn(
       leaderSlot !== NONE &&
       ai.units[leaderSlot].status === Status.Field &&
       manhattan(ai.units[leaderSlot].x, ai.units[leaderSlot].y, ai.units[aliveEnemies[0]].x, ai.units[aliveEnemies[0]].y) <= 7;
+    const vipUnderPressure =
+      !vip &&
+      leaderSlot !== NONE &&
+      ai.units[leaderSlot].status === Status.Field &&
+      (threatState.cellEnemyCount[ai.units[leaderSlot].y * ai.width + ai.units[leaderSlot].x] > 0 ||
+        aliveEnemies.some(
+          (es) => manhattan(ai.units[leaderSlot].x, ai.units[leaderSlot].y, ai.units[es].x, ai.units[es].y) <= 4,
+        ));
     const needsRecTileHeal =
       phase === 'COMBAT' &&
       !hasOwnHpItem &&
       !hasHealTactic &&
       allRecCoords.length > 0 &&
       !vipFacingLastEnemy &&
+      !(vipUnderPressure && !onRecNow && unitHpRatio >= 0.35) &&
       (unitHpRatio < (vip ? 0.65 : 0.55) || (onRecNow && unitHpRatio < 0.85));
     let recDistMap: Uint16Array | null = null;
     let myRecDist = 0xffff;
@@ -1690,6 +1699,21 @@ export function planDirectTurn(
       }
       if (phase === 'ESCAPE' && !vip && escapeCells.has(tidx)) {
         posScore -= 6000; // Never let a non-VIP ally occupy/block the VIP's escape exit tile!
+      }
+      // VIP dead-end / peninsula trap guard: avoid water/mountain/edge pockets with <=1..2 passable exits!
+      if (vip && aliveEnemies.length >= 2 && !(phase === 'ESCAPE' && escapeCells.has(tidx))) {
+        const vipMt = CLASS_MOVE_TYPE[o.cls] ?? 0;
+        let openExits = 0;
+        for (let d = 0; d < 4; d++) {
+          const nb = neighbour(ai, tx, ty, d);
+          if (!nb) continue;
+          const nIdx = nb[1] * ai.width + nb[0];
+          if (moveCost(vipMt, ai.terrain[nIdx]) >= 100) continue;
+          const occ = unitAt(ai, nb[0], nb[1]);
+          if (occ >= PLAYER_SLOTS && occ !== NONE) continue;
+          openExits++;
+        }
+        if (openExits <= 1) posScore -= 480;
       }
 
       // Team cohesion: stay near controllable allies in COMBAT so units don't get picked off solo
@@ -1956,8 +1980,8 @@ export function planDirectTurn(
             });
             counterDmg = rawC * cProb;
             if (rawC >= o.hp * (vip ? 0.62 : phase === 'FINISH' ? 1.05 : 0.96)) continue;
-            // Combined counterattack + enemy-turn follow-up lethality check!
-            if (vip && phase !== 'FINISH' && rawC + effThreat >= o.hp * 0.86) continue;
+            // Combined counterattack + enemy-turn follow-up lethality check (VIP dying is ALWAYS a loss, even in FINISH!)
+            if (vip && rawC + effThreat >= o.hp * 0.86) continue;
             if (!vip && phase === 'COMBAT' && !hasOwnHpItem && !hasHealTactic && rawC + effThreat >= o.hp * 0.92) {
               continue;
             }
@@ -2792,6 +2816,21 @@ export function planDirectTurn(
           const thr = cellIncomingThreat(base.ai, u, o, tx, ty, baseThreat.enemyReach);
           const onEdge = tx === 0 || ty === 0 || tx === base.ai.width - 1 || ty === base.ai.height - 1;
           const onCorner = (tx === 0 || tx === base.ai.width - 1) && (ty === 0 || ty === base.ai.height - 1);
+          let pocketPen = 0;
+          if (vipTarget && !(phase === 'ESCAPE' && escapeCells.has(key))) {
+            const vMt = CLASS_MOVE_TYPE[o.cls] ?? 0;
+            let exits = 0;
+            for (let d = 0; d < 4; d++) {
+              const nb = neighbour(base.ai, tx, ty, d);
+              if (!nb) continue;
+              const nIdx = nb[1] * base.ai.width + nb[0];
+              if (moveCost(vMt, base.ai.terrain[nIdx]) >= 100) continue;
+              const occ = unitAt(base.ai, nb[0], nb[1]);
+              if (occ >= PLAYER_SLOTS && occ !== NONE) continue;
+              exits++;
+            }
+            if (exits <= 1) pocketPen = 650;
+          }
           const escortBonus = escortRef ? -manhattan(tx, ty, escortRef.cx, escortRef.cy) * 35 : 0;
           const escProgBonus =
             vipEscDist && vipEscCur < 0xffff && vipEscDist[key] < 0xffff
@@ -2808,6 +2847,7 @@ export function planDirectTurn(
             escortBonus +
             escProgBonus -
             ambPen -
+            pocketPen -
             (onCorner ? 320 : onEdge ? 120 : 0) -
             (blockerSlot !== NONE ? 40 : 0);
           rankedTiles.push({ x: tx, y: ty, sc, thr: thr.totalDmg, blockerSlot });
