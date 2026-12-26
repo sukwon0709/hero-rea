@@ -1325,4 +1325,212 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(vipAct.destX).toBe(5);
     expect(vipAct.destY).toBe(5);
   });
+
+  it('keeps non-VIP allies off escape exit tiles even during combat and clears 1-tile escape corridors front-to-back', async () => {
+    const { planDirectTurn } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    // 10x5 map: rows 0,1,3,4 are impassable river (terrain=9), row 2 is a 1-tile bridge to exit (0,2)!
+    const width = 10;
+    const height = 5;
+    const terrain = new Uint8Array(width * height).fill(9);
+    for (let x = 0; x < width; x++) terrain[2 * width + x] = 0;
+
+    const makeUnit = (slot: number, officer: number, name: string, x: number, y: number, cls = 0) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: 1000,
+      maxTroops: 1000,
+      cls,
+      level: 10,
+      exp: 0,
+      lead: 80,
+      force: 80,
+      intel: 70,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+
+    // Vanguard ally at (3,2) is ahead of VIP at (5,2) on the 1-tile bridge toward exit (0,2).
+    const vip = makeUnit(0, 0, '유비', 5, 2);
+    const vanguard = makeUnit(1, 2, '미방', 3, 2);
+    const chaser = makeUnit(PLAYER_SLOTS, 60, '추격병', 8, 2);
+    const bySlot = new Map([
+      [0, vip],
+      [1, vanguard],
+      [PLAYER_SLOTS, chaser],
+    ]);
+    const bs = {
+      seq: 41,
+      map: 13,
+      turn: 5,
+      turnLimit: 30,
+      width,
+      height,
+      ours: [vip, vanguard],
+      enemies: [chaser],
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+
+    const plan = planDirectTurn(bs, terrain, {
+      verifySafety: false,
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [{ officer: 0, x1: 0, y1: 2, x2: 0, y2: 2, teamBonusExp: 50 }],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: null,
+        hasCombatVictory: false,
+        routVictoryOnly: true,
+        preferredVictory: 'exit',
+      } as never,
+    });
+
+    const vanIdx = plan.actions.findIndex((a) => a.slot === 1);
+    const vipIdx = plan.actions.findIndex((a) => a.slot === 0);
+    const vanAct = plan.actions[vanIdx];
+    const vipAct = plan.actions[vipIdx];
+    // Vanguard moves FIRST to clear the 1-tile bridge ahead of VIP, and NEVER blocks the exit (0,2)
+    expect(vanIdx).toBeGreaterThanOrEqual(0);
+    expect(vipIdx).toBeGreaterThan(vanIdx);
+    expect(vanAct.destX === 0 && vanAct.destY === 2).toBe(false);
+    // VIP advances west along the newly cleared bridge
+    expect(vipAct.destX).toBeLessThan(5);
+  });
+
+  it('aligns evaluateBeamNode with escapeCommitted so VIP exit progress beats myopic pawn-kill greed', async () => {
+    const { buildBattleContext, buildWorkingState } = await import('../src/planner/context');
+    const { createSearchSnapshot, evaluateBeamNode } = await import('../src/planner/search');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 12;
+    const height = 8;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: 1000,
+      maxTroops: 1000,
+      cls: 0,
+      level: 10,
+      exp: 0,
+      lead: 80,
+      force: 80,
+      intel: 70,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+    const vip = mk(0, 0, '유비', 6, 4);
+    const escort = mk(1, 2, '관우', 7, 4);
+    const foe = mk(PLAYER_SLOTS, 60, '적병', 9, 4);
+    const bs = {
+      seq: 42,
+      map: 16,
+      turn: 8,
+      turnLimit: 45,
+      width,
+      height,
+      ours: [vip, escort],
+      enemies: [foe],
+      bySlot: new Map([
+        [0, vip],
+        [1, escort],
+        [PLAYER_SLOTS, foe],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const baseWork = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, baseWork, {
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [{ officer: 0, x1: 0, y1: 4, x2: 0, y2: 4, teamBonusExp: 50 }],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: 60,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+        preferredVictory: 'combat-team-exp',
+      } as never,
+    });
+    const snap = createSearchSnapshot(baseWork, ctx, null, null);
+    const baseNode = {
+      state: baseWork,
+      rootIndex: 0,
+      depth: 3,
+      wonTurn: 0,
+      wonByEarlyExit: false,
+      wonEarlyWhileFarmable: false,
+      vipDeadTurn: 0,
+      vipMinHpRatio: 0.9,
+      deadAllySlots: [] as number[],
+      allyDeathsT1: 0,
+      itemsUsed: 0,
+      ambushPopped: false,
+      duelTriggered: false,
+      defectTriggered: false,
+      duelBonusExp: 0,
+      treasureCollected: false,
+      bossDmgRatio: 0,
+      weightedExpGained: 0,
+      combatProgress: 0,
+      score: 0,
+    };
+    // Node A: ESCAPE advances VIP 4 tiles closer to exit (escapeProgress=16), loses 1 rearguard escort
+    const escapeNode = {
+      ...baseNode,
+      policyChain: ['ESCAPE' as const],
+      deadAllySlots: [1],
+      enemiesKilled: 0,
+      enemyHpBarsRemoved: 0,
+      escapeProgress: 16,
+    };
+    // Node B: COMBAT kills 1 pawn and keeps escort alive, but makes 0 escape progress
+    const combatNode = {
+      ...baseNode,
+      policyChain: ['ASSAULT' as const],
+      deadAllySlots: [] as number[],
+      enemiesKilled: 1,
+      enemyHpBarsRemoved: 1,
+      escapeProgress: 0,
+    };
+    // When escapeCommitted=true, advancing VIP toward exit must beat stalling for 1 pawn kill
+    expect(evaluateBeamNode(escapeNode, ctx, snap, true, true)).toBeGreaterThan(
+      evaluateBeamNode(combatNode, ctx, snap, true, true),
+    );
+    // When escapeCommitted=false, killing an enemy with 0 deaths still cleanly beats sacrificing an escort
+    expect(evaluateBeamNode(combatNode, ctx, snap, false, false)).toBeGreaterThan(
+      evaluateBeamNode(escapeNode, ctx, snap, false, false),
+    );
+  });
 });
+

@@ -864,7 +864,7 @@ export function generatePolicyPlan(
           const activeWave = ctx.nearbyChargingEnemies >= 1;
           posScore -= policy.escapeMode ? (vip ? 60 : 2400) : vip ? 2800 : activeWave ? 1800 : 320;
         }
-        if (policy.escapeMode && !vip && ctx.escapeCells.has(tidx)) posScore -= 6000;
+        if (!vip && ctx.escapeCells.has(tidx)) posScore -= 6000;
         if (
           ctx.treasures.some(
             (tr) => tr.isSwitch && tr.whoOfficer !== null && tr.whoOfficer !== myOfficer && tr.x === tx && tr.y === ty,
@@ -1550,12 +1550,30 @@ export function generatePolicyPlan(
         if (candidates[i].score > best.score) best = candidates[i];
       }
 
-      // Clean action execution order: emergency heals -> threatened VIP escape -> chippers -> highest-EXP finishers -> wait
+      // Clean action execution order: emergency heals -> corridor-clearing escape vanguard -> threatened VIP escape -> chippers -> highest-EXP finishers -> wait
       let orderPrio = best.score;
       const vipThreatenedNow = vip && threatState.cellEnemyCount[u.y * ai.width + u.x] > 0;
-      if (best.action.kind === DirectKind.Item && best.score >= 1200) orderPrio += 5000;
+      const leaderNow = ctx.leaderSlot !== NONE ? ai.units[ctx.leaderSlot] : null;
+      const vipDistNow =
+        policy.escapeMode && leaderNow?.status === Status.Field && unitGoalDist
+          ? unitGoalDist[leaderNow.y * ai.width + leaderNow.x]
+          : 0xffff;
+      const destGoalDist = unitGoalDist ? unitGoalDist[best.action.destY * ai.width + best.action.destX] : 0xffff;
+      const vipImmediateExit =
+        vip && policy.escapeMode && ctx.escapeCells.has(best.action.destY * ai.width + best.action.destX);
+      if (vipImmediateExit) orderPrio += 35_000;
+      else if (best.action.kind === DirectKind.Item && best.score >= 1200) orderPrio += 5000;
       else if (best.action.kind === DirectKind.Tactic && best.action.id >= 21 && best.score >= 1400) orderPrio += 4800;
-      else if (vipThreatenedNow && best.action.kind === DirectKind.Wait) orderPrio += 3800;
+      else if (
+        policy.escapeMode &&
+        !vip &&
+        myDistGoal < 0xffff &&
+        vipDistNow < 0xffff &&
+        myDistGoal < vipDistNow &&
+        destGoalDist < myDistGoal
+      ) {
+        orderPrio = 20_000 - Math.min(4000, myDistGoal * 30);
+      } else if (vipThreatenedNow && best.action.kind === DirectKind.Wait) orderPrio += 3800;
       else if (policy.farmMode && best.action.kind === DirectKind.Tactic && (best.action.id === 21 || best.action.id === 24)) orderPrio += 1500;
       else if (best.isChipSetup && !policy.focusBoss) orderPrio += 1200;
       else if (best.killsTarget) orderPrio += 650 + Math.round(wExp * 260);
