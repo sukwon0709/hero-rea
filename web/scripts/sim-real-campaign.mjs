@@ -11,7 +11,7 @@
 //     --seed=12345        Campaign RNG seed (default 12345)
 //     --max-battles=48    Stop after N battles (default 60 = full campaign)
 //     --route=default|lv99 Story branch policy (default lv99)
-//     --prep=none|smart   Formation & promotion/item prep (default none)
+//     --prep=none|casual|smart Formation & promotion/item prep (default none)
 //     --continue-on-fail  Record AI failures and force-advance to profile all remaining battles
 //     --verbose           Log turn-by-turn diagnostics on failures
 
@@ -510,6 +510,33 @@ try {
     };
   }
 
+  /** Realistic casual-player pre-battle prep: ~6-8 beans total early (1-2 per hero), no scroll/book spam, default formation. */
+  function runCasualPrep(state) {
+    const roster = m.rosterOfficers(state);
+    const beanPrice = state.items[0x1e]?.price || 10;
+    const barleyPrice = state.items[0x1f]?.price || 20;
+    const sorted = [...roster].sort((a, b) => (a.index === 0 ? -1 : b.index === 0 ? 1 : b.dyn.level - a.dyn.level));
+    const maxSquadHeals = Math.min(12, Math.max(6, Math.min(sorted.length, 6) + 2));
+    let totalHeals = 0;
+    for (const o of sorted) {
+      totalHeals += o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
+    }
+    for (const o of sorted.slice(0, 8)) {
+      if (totalHeals >= maxSquadHeals) break;
+      const wantHealId = o.dyn.level >= 22 && state.progress.money >= barleyPrice + 80 ? 0x1f : 0x1e;
+      const wantPrice = wantHealId === 0x1f ? barleyPrice : beanPrice;
+      const ownHeals = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
+      const cap = o.index <= 2 ? 2 : 1;
+      for (let k = ownHeals; k < cap && totalHeals < maxSquadHeals && state.progress.money >= wantPrice + 40; k++) {
+        const free = o.dyn.items.indexOf(0xff);
+        if (free < 0) break;
+        o.dyn.items[free] = wantHealId;
+        state.progress.money -= wantPrice;
+        totalHeals++;
+      }
+    }
+  }
+
   // Hook EVERY real battle to execute our EXACT Classic DOS AI pipeline!
   const g = p.game;
   const gx = g;
@@ -517,8 +544,9 @@ try {
     const rec = p.battles[p.battles.length - 1];
     if (!rec) return;
     rec.attempts++;
-    if (prepMode === 'smart') {
-      runSmartPrep(g.state);
+    if (prepMode === 'smart' || prepMode === 'casual') {
+      if (prepMode === 'smart') runSmartPrep(g.state);
+      else runCasualPrep(g.state);
       for (let i = 0; i < m.PLAYER_SLOTS; i++) {
         const u = sc.units[i];
         if (u.status === m.Status.Field && u.officer !== 0xffff) {
