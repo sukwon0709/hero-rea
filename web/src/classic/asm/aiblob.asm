@@ -1,369 +1,624 @@
-; The custom-AI bridge, loaded by hook.asm from the file AI to image 0000:a9a0 (at most 0x7c0 bytes).
-; Assemble: nasm -f bin aiblob.asm -o aiblob.bin
+; Custom-AI bridge routine for Classic mode (loaded from file AI to image 0000:a9a0 by hook.asm).
+; Assemble: nasm -f bin aiblob.asm -o aiblob.bin  (total size incl. buf MUST be <= 0x7c0 = 1984 B)
 ;
-; Far-called at the start of every computer pass of 1cb6:3f32, with DS = DGROUP and BP = that
-; function's frame ([bp-3] = pass: 0 player side, 1 enemy). It only acts in pass 0 while the
-; zero-player mode is on (DS:0x3a3c bit 0), and only when the page has turned the custom AI on:
-;
-;   AIORDER.BIN  written by the page:
-;     legacy:   byte 0 = seq (0xff = off), bytes 1..210 = 15 player unit records (DS:0xe2a2)
-;     extended: + tacticCount (0..15), tacticCount * 12 bytes (pure DGROUP, no unverified far calls):
-;                 { u8 casterSlot (0..14, or 0xfe = area continuation),
-;                   u8 mpCost, u8 expAdd, u8 targetSlot (0..44),
-;                   u16 hpAdd, u16 maxHp, u8 moraleAdd, u8 moraleSub, u8 flagSet, u8 flagClr }
-;               + optional itemCount (0..15), itemCount * 10 bytes:
-;                 { u8 userSlot (0..14, or 0xfe = area continuation),
-;                   u8 itemIdx (0..7), u8 itemId, u8 targetSlot (0..14),
-;                   u16 hpAdd, u16 maxHp, u8 moraleAdd, u8 flags (bit 0 = cure confuse) }
-;   AISTATE.BIN  written here: byte 0 = sequence number (1..127), then DGROUP:0000..fff0.
-;
-; Execution order after copying the 15 player unit records into DGROUP:
-;   NOTE: Unit movement is ALWAYS left to MAIN.EXE's native path-walk & sprite redraw engine so
-;   VRAM sprite layers and mapSeg:unitAt never desync (no ghost afterimages or invisible units!).
-;   1) Direct tactics: validate caster MP/status/flags, deduct MP, mark Acted (0x80), add EXP with
-;      level-up carry (<99), and apply ally-only heals/cures (target<15) or enemy-only debuffs
-;      (target>=15) directly in DGROUP — hardware-enforcing zero friendly-fire!
-;   2) Direct healing items: validate inventory slot == itemId, consume (0xff), mark Acted (0x80),
-;      and apply clamped HP/morale/confusion recovery directly in DGROUP.
+; Two entry points dispatched via AL:
+;   AL == 0 (from 1cb6:3f8e via stub at 1cb6:418f, right after 1cb6:3e12 actionOrder):
+;     - Installs INT 66h + GRPDRV AH=1Ah AI turbo speed-up hooks once and reads 1-byte AISPEED.
+;     - On pass 0 ([bp-3]==0) with DS:0x3a3c bit 0 set: writes AISTATE.BIN (seq + DGROUP:0000..fff0)
+;       and polls AIORDER.BIN (up to ~36s) until seq matches.
+;     - Supports TWO AIORDER.BIN formats:
+;         Format v3 Direct Action Queue (3 + count*6 B, max 93 B):
+;           [seq, 0xfe, count(0..15)] + count * [slot, destX, destY, kind, id, targetSlot]
+;           Overrides unit[slot].order (+0x08) to AI-chosen order 0..count-1 (unlisted allied NPCs
+;           keep sequential orders after count) and activates direct_exec for pass 0.
+;         Format v1 Legacy (1 + 210 B):
+;           [seq] + 15 * 14-byte player unit records copied to DS:0xe2a2 (direct_exec off).
+;   AL == 1 (from 1cb6:cedf inside 1cb6:ce50 via stub2 at 1cb6:41b0):
+;     - Runs for player units in pass 0 when direct_on == 1 (enemies/scripted/NPCs return AX=0).
+;     - Validates legal destination via MAIN.EXE's own 1cb6:bd7e (occupancy), 1cb6:c9bc (ZOC BFS,
+;       flags=0, exact move points [bp-1]), and 1cb6:c772 (path reachability).
+;     - Executes 100% natively via MAIN.EXE routines (ZERO sprite ghosting, ZERO DGROUP hacks):
+;         kind 0 (WAIT):   sets mode=4, tx=0xff, dest -> AX=1 (c3f4 walk + events, no attack)
+;         kind 1 (ATTACK): validates enemy target -> sets e520=0xff, e51c=target -> AX=1 (c3f4 + cd4a)
+;         kind 2 (TACTIC): validates MP & target side -> sets e520=id, e51c=target -> AX=1 (c3f4 + b2d6)
+;         kind 3 (ITEM):   runs c3f4 walk + native b8c0/baf6/e91a + consumes item -> AX=2 (events + redraw)
+;         kind 4 (PASS):   runs c3f4 walk + transfers item to adjacent ally -> AX=2 (events + redraw)
+;         kind 5 (AUTO):   returns AX=0 (fallback to original ce50 AI)
 
 bits 16
 org 0
 
-UNITS       equ 0xe2a2
-UNITBYTES   equ 14 * 15
-OFFICERS    equ 0x7a94
+UNITS       equ 0xe2a2          ; 45 * 14-byte battle unit records in DGROUP
+UNIT_SIZE   equ 14
+PLAYER_END  equ 0xe2a2 + 15 * 14
+OFFICERS    equ 0x7a94          ; 384 * 0x2c-byte officer records in DGROUP
 OFF_SIZE    equ 0x2c
 OFF_CNT     equ 384
-BOPT        equ 0x7a84             ; battleOptions word: bits 0..3 speed (4=5속), 0x10 closeup off, 0x1000 skip enemy walk
-ACT_OFF     equ 1 + UNITBYTES      ; offset 211 in buf
-MAX_ACT     equ 15
-ACT_REC     equ 12
-ACT_MAXB    equ 1 + MAX_ACT * ACT_REC   ; 181 bytes max
-MAX_ITEM    equ 15
-ITEM_REC    equ 10
-ITEM_MAXB   equ 1 + MAX_ITEM * ITEM_REC ; 151 bytes max
-MAX_PKT     equ 1 + UNITBYTES + ACT_MAXB + ITEM_MAXB
-TIMEOUT     equ 655                ; timer ticks (18.2/s -> ~36s, supports up to 30s lookahead)
+TACTIC_MP   equ 0x44ec          ; DS:0x44ec[0..35] tactic MP cost table
+BOPT        equ 0x7a84          ; battleOptions word in DGROUP
+SEG_DELTA   equ 0x313a - 0x1cb6 ; DGROUP - 1cb6 segment delta (0x1484)
+DIR_REC     equ 6               ; [slot, destX, destY, kind, id, target]
+MAX_PKT     equ 211             ; exact size of legacy v1 packet (1 + 15*14); v3 is <= 93 B
+DIRECT_TBL  equ buf + 112       ; 90 B (buf+112..201): disjoint from v3 packet (buf+0..92)
 
-entry:
+start:
+    test al, al
+    jnz direct_exec
+
     mov [cs:dgroup_seg], ds
-    test byte [0x3a3c], 1
-    jnz .ai_on
-    call restore_bopt              ; manual play: immediately restore original DS:0x7a84
+    mov ax, ds
+    sub ax, SEG_DELTA
+    mov [cs:seg1cb6], ax
+    mov byte [cs:direct_on], 0
+
+    test byte [0x3a3c], 1          ; 0인 플레이 (자동전투) active?
+    jnz .ai_active
+    call restore_bopt
     retf
-.ai_on:
+
+.ai_active:
     call init_speed
     call apply_bopt
-    cmp byte [bp-3], 0
-    jne .ret
+    cmp byte [bp-3], 0             ; pass 0 = player side; pass 1 = enemy side
+    je .player_pass
+    retf
+
+.player_pass:
     push si
     push di
     push es
     push ds
+
     push cs
     pop es
-    call read_orders               ; page off -> nothing to do
+    call read_orders               ; quick check: 0xff means custom AI is off
     cmp byte [cs:buf], 0xff
     je .done
-    inc byte [cs:seq]
+
+    inc byte [cs:seq]              ; next sequence number, 1..127
     jns .seqok
     mov byte [cs:seq], 1
 .seqok:
-    ; AISTATE.BIN
     push cs
     pop ds
-    mov ah, 0x3c
+    mov ah, 0x3c                   ; create/truncate AISTATE.BIN
     xor cx, cx
     mov dx, sname
     int 0x21
     jc .done
     xchg bx, ax
-    mov ah, 0x40
+    mov ah, 0x40                   ; write 1-byte seq
     mov cx, 1
     mov dx, seq
     int 0x21
-    pop ds
+    pop ds                         ; restore DGROUP
     push ds
-    mov ah, 0x40
+    mov ah, 0x40                   ; write DGROUP:0000..fff0
     mov cx, 0xfff0
     xor dx, dx
     int 0x21
-    mov ah, 0x3e
+    mov ah, 0x3e                   ; close AISTATE.BIN
     int 0x21
-    ; wait for the answer
-    mov si, TIMEOUT
+
+    mov si, 655                    ; wait up to ~36s (18.2 ticks/s) for AIORDER.BIN
 .wait:
     sti
-    hlt                            ; until the next interrupt (the timer at the latest)
-    call read_orders
+    hlt
+    call read_orders               ; CX = bytes read (0 on error)
     jc .next
     mov al, [cs:buf]
     cmp al, [cs:seq]
     jne .next
-    ; accept legacy length (1 + UNITBYTES)
-    cmp cx, 1 + UNITBYTES
-    je .copy_legacy
-    ; extended: 1 + UNITBYTES + (1 + act*12) [+ (1 + item*10)]
-    cmp cx, 1 + UNITBYTES + 1
+
+    ; --- Format v3: [seq, 0xfe, count(<=15)] + count * 6 bytes ---
+    cmp cx, 3
     jb .next
+    cmp byte [cs:buf + 1], 0xfe
+    jne .chk_legacy
     xor ax, ax
-    mov al, [cs:buf + ACT_OFF]
-    cmp al, MAX_ACT
+    mov al, [cs:buf + 2]           ; count
+    cmp al, 15
     ja .next
-    mov dl, ACT_REC
-    mul dl                         ; AX = actCount * 12
-    add ax, 1 + UNITBYTES + 1      ; AX = end of tactic queue
-    cmp cx, ax
-    je .copy_tactics_only
-    ; parse item queue
-    mov bx, ax                     ; BX = item_off
-    inc ax
-    cmp cx, ax
-    jb .next
-    xor dx, dx
-    mov dl, [cs:buf + bx]          ; DL = itemCount
-    cmp dl, MAX_ITEM
-    ja .next
-    push ax                        ; save BX + 1
-    mov al, dl
-    mov ah, ITEM_REC
-    mul ah                         ; AX = itemCount * 10
-    pop dx                         ; DX = BX + 1
-    add ax, dx                     ; AX = expected total length
+    mov dl, DIR_REC
+    mul dl
+    add ax, 3
     cmp cx, ax
     jne .next
-    mov [cs:item_off], bx
-    jmp short .copy_ext
-.copy_legacy:
-    mov byte [cs:buf + ACT_OFF], 0
-.copy_tactics_only:
-    mov word [cs:item_off], 0
-.copy_ext:
-    pop es                         ; ES = DGROUP
-    push es
+
+    ; Clear DIRECT_TBL (90 B -> 0xff) and player unit orders (+8 -> 0xff)
+    mov di, DIRECT_TBL
+    mov cx, 15 * DIR_REC
+    mov al, 0xff
+    cld
+    rep stosb                      ; ES = CS
+    mov bx, UNITS + 8
+    mov cx, 15
+.clr_ord:
+    mov byte [bx], 0xff
+    add bx, UNIT_SIZE
+    loop .clr_ord
+
+    ; Load queued direct actions in exact AI-chosen order 0..count-1
+    xor cx, cx
+    mov cl, [cs:buf + 2]
+    mov si, buf + 3
+    xor dl, dl
+    jcxz .fill_rest
+.load_dir:
+    mov al, [cs:si]
+    cmp al, 15
+    jae .ld_next
+    push ax
+    mov ah, UNIT_SIZE
+    mul ah
+    mov bx, ax
+    mov [UNITS + bx + 8], dl
+    inc dl
+    pop ax
+    mov ah, DIR_REC
+    mul ah
+    mov di, DIRECT_TBL
+    add di, ax
+    push ds
     push cs
     pop ds
+    push cx
+    mov cx, DIR_REC
+    rep movsb                      ; advances SI by 6
+    pop cx
+    pop ds
+    jmp short .ld_loop
+.ld_next:
+    add si, DIR_REC
+.ld_loop:
+    loop .load_dir
+
+.fill_rest:
+    mov bx, UNITS + 8
+    mov cx, 15
+.fr_loop:
+    cmp byte [bx], 0xff
+    jne .fr_skip
+    mov [bx], dl
+    inc dl
+.fr_skip:
+    add bx, UNIT_SIZE
+    loop .fr_loop
+    mov byte [cs:direct_on], 1
+    jmp short .done
+
+.chk_legacy:
+    cmp cx, MAX_PKT
+    jb .next
+    push ds
+    pop es                         ; ES = DGROUP
+    push cs
+    pop ds                         ; DS = CS
     mov si, buf + 1
     mov di, UNITS
-    mov cx, UNITBYTES
+    mov cx, 15 * UNIT_SIZE
     cld
     rep movsb
-
-    ; 1) Execute direct tactic effects purely in DGROUP (NO unverified far calls, NO silent RAM moves!)
-.exec_tactics:
-    xor cx, cx
-    mov cl, [cs:buf + ACT_OFF]     ; tacticCount
-    or cx, cx
-    jz .exec_items
-    mov si, buf + ACT_OFF + 1
-    mov byte [cs:act_ok], 0
-    push es
-    pop ds                         ; DS = DGROUP
-.act_loop:
-    push cx
-    push si
-    xor ax, ax
-    mov al, [cs:si]                ; casterSlot (0..14) or 0xfe (area continuation)
-    cmp al, 0xfe
-    je .act_cont
-    mov byte [cs:act_ok], 0
-    cmp al, 15
-    jae .skip_act
-    ; verify targetSlot < 45 and target status == Field before spending MP
-    mov al, [cs:si + 3]            ; targetSlot
-    call chk_field
-    jc .skip_act
-    ; verify caster status == Field, not Confused/Acted, and MP >= mpCost
-    mov al, [cs:si]                ; casterSlot
-    call chk_field
-    jc .skip_act
-    test byte [di + 0x0a], 0x82
-    jnz .skip_act
-    mov bl, [cs:si + 1]            ; mpCost
-    cmp byte [di + 0x0d], bl
-    jb .skip_act
-    ; deduct MP and mark caster Acted (0x80)
-    sub byte [di + 0x0d], bl
-    or byte [di + 0x0a], 0x80
-    mov byte [cs:act_ok], 1
-    ; add expAdd with level-up carry (<99) to officers[caster]
-    mov dl, [cs:si + 2]            ; expAdd
-    call add_exp
-    jmp short .apply_act
-.act_cont:
-    cmp byte [cs:act_ok], 1
-    jne .skip_act
-.apply_act:
-    mov al, [cs:si + 3]            ; targetSlot
-    mov dl, al                     ; DL = targetSlot
-    call chk_field
-    jc .skip_act
-    cmp dl, 15
-    jae .act_enemy_only
-    ; --- Ally target (slot < 15): ONLY positive heals/cures allowed (zero friendly-fire!) ---
-    call apply_hp_morale
-    mov al, [cs:si + 11]           ; flagClr (e.g. 0x02 = cure Confused)
-    or al, al
-    jz .skip_act
-    not al
-    and [di + 0x0a], al
-    jmp short .skip_act
-.act_enemy_only:
-    ; --- Enemy target (slot 15..44): ONLY debuffs (moraleSub, flagSet) allowed ---
-    mov al, [cs:si + 9]            ; moraleSub
-    or al, al
-    jz .act_enemy_flag
-    mov bl, [di + 0x0c]
-    sub bl, al
-    jnc .act_em_store
-    xor bl, bl
-.act_em_store:
-    mov [di + 0x0c], bl
-.act_enemy_flag:
-    mov al, [cs:si + 10]           ; flagSet (e.g. 0x02 = Confused)
-    or al, al
-    jz .skip_act
-    or [di + 0x0a], al
-.skip_act:
-    pop si
-    pop cx
-    add si, ACT_REC
-    dec cx
-    jnz .act_loop
-
-    ; 3) Execute direct items purely in DGROUP (ally heals OR hardware-clamped non-lethal enemy tactic books)
-.exec_items:
-    mov bx, [cs:item_off]
-    or bx, bx
-    jz .done
-    xor cx, cx
-    mov cl, [cs:buf + bx]          ; itemCount
-    or cx, cx
-    jz .done
-    lea si, [buf + bx + 1]
-    mov byte [cs:item_ok], 0
-    push es
-    pop ds                         ; DS = DGROUP
-.item_loop:
-    push cx
-    push si
-    mov al, [cs:si]                ; userSlot (0..14) or 0xfe (area continuation)
-    cmp al, 0xfe
-    je .item_cont
-    mov byte [cs:item_ok], 0
-    cmp al, 15
-    jae .skip_item
-    ; verify targetSlot < 45 & status == Field, and direction matches flags bit 1 (0=ally <15, 2=enemy 15..44)
-    mov al, [cs:si + 3]            ; targetSlot
-    call chk_field
-    jc .skip_item
-    test byte [cs:si + 9], 2
-    jnz .ic_en
-    cmp al, 15
-    jae .skip_item
-    jmp short .ic_usr
-.ic_en:
-    cmp al, 15
-    jb .skip_item
-.ic_usr:
-    ; check user status == Field (2) and neither Confused (0x02) nor Acted (0x80)
-    mov al, [cs:si]                ; userSlot
-    call chk_field
-    jc .skip_item
-    test byte [di + 0x0a], 0x82
-    jnz .skip_item
-    ; check itemIdx < 8 and verify DS[userOff + 0x23 + itemIdx] == itemId
-    xor dx, dx
-    mov dl, [cs:si + 1]            ; itemIdx
-    cmp dl, 8
-    jae .skip_item
-    call off_ptr
-    jc .skip_item
-    add bx, 0x23
-    add bx, dx                     ; BX = &officers[user].items[itemIdx]
-    mov al, [cs:si + 2]            ; expected itemId
-    cmp byte [bx], al
-    jne .skip_item
-    ; consume item and mark user Acted (0x80)
-    mov byte [bx], 0xff
-    or byte [di + 0x0a], 0x80
-    mov byte [cs:item_ok], 1
-    ; if enemy book chip (flags bit 1), award expAdd ([cs:si+6]) to user
-    test byte [cs:si + 9], 2
-    jz .apply_item
-    mov dl, [cs:si + 6]            ; expAdd
-    call add_exp
-    jmp short .apply_item
-.item_cont:
-    cmp byte [cs:item_ok], 1
-    jne .skip_item
-.apply_item:
-    mov al, [cs:si + 3]            ; targetSlot
-    call chk_field
-    jc .skip_item
-    test byte [cs:si + 9], 2
-    jnz .apply_book
-    cmp al, 15
-    jae .skip_item
-    call apply_hp_morale
-    test byte [cs:si + 9], 1       ; bit 0 = clear Confused
-    jz .skip_item
-    and byte [di + 0x0a], 0xfd
-    jmp short .skip_item
-.apply_book:
-    ; --- Enemy target (slot 15..44): hardware-clamped non-lethal HP/morale chip (>= 1) ---
-    cmp al, 15
-    jb .skip_item
-    call off_ptr
-    jc .ab_mor
-    mov ax, [bx + 0x1e]
-    sub ax, [cs:si + 4]            ; hpSub
-    ja .ab_hsto
-    mov ax, 1                      ; clamp >= 1 (never kills in DGROUP!)
-.ab_hsto:
-    mov [bx + 0x1e], ax
-.ab_mor:
-    mov al, [cs:si + 8]            ; moraleSub
-    or al, al
-    jz .skip_item
-    mov bl, [di + 0x0c]
-    sub bl, al
-    ja .ab_msto
-    mov bl, 1                      ; clamp >= 1 (never routs in DGROUP!)
-.ab_msto:
-    mov [di + 0x0c], bl
-.skip_item:
-    pop si
-    pop cx
-    add si, ITEM_REC
-    dec cx
-    jnz .item_loop
     jmp short .done
+
 .next:
     push ds
     xor ax, ax
     mov ds, ax
-    mov ax, [0x46c]                ; BIOS tick count
+    mov ax, [0x46c]
     pop ds
     cmp ax, [cs:tick]
     je .wait
     mov [cs:tick], ax
     dec si
     jnz .wait
+
 .done:
     pop ds
     pop es
     pop di
     pop si
-.ret:
     retf
+
+; ============================================================================
+; Per-unit direct_exec (called from 1cb6:cedf via stub2 with AL=1):
+;   In:  DS = SS = DGROUP, SI = &units[slot], BP = ce50 frame ([bp-1] = mp)
+;   Out: AX = 0 -> fallback to original ce50 switch(mode)
+;        AX = 1 -> jump to 1cb6:d073 (c3f4 walk + 8a6e + cd4a/b2d6 + 8ad2 + 4abc + 5e0e)
+;        AX = 2 -> jump to 1cb6:d0b6 (already walked + item/pass done -> 8ad2 + 4abc + 5e0e)
+; ============================================================================
+direct_exec:
+    push si
+    push di
+    push es
+    push ds
+
+    cmp byte [cs:direct_on], 1
+    jne .fb0
+    test byte [0x3a3c], 1
+    jz .fb0
+    cmp si, UNITS
+    jb .fb0
+    cmp si, PLAYER_END
+    jae .fb0
+    test byte [si + 0x0a], 0x04    ; scripted unit -> original ce50
+    jnz .fb0
+
+    mov al, [si + 2]               ; unit.slot (0..14)
+    cmp al, 15
+    jae .fb0
+    mov ah, DIR_REC
+    mul ah
+    mov di, DIRECT_TBL
+    add di, ax                     ; CS:DI = [slot, destX, destY, kind, id, target]
+    mov al, [cs:di + 3]            ; kind
+    cmp al, 5
+    jae .fb0
+    mov byte [cs:di + 3], 0xff     ; consume once
+
+    ; --- Step 1: Validate & prepare move to (destX, destY) ---
+    mov bl, [cs:di + 1]
+    mov bh, [cs:di + 2]
+    mov [0xe51e], bl
+    mov [0xe51f], bh
+    cmp bl, [si + 3]
+    jne .need_move
+    cmp bh, [si + 4]
+    je .move_ok
+
+.need_move:
+    push ax
+    push di
+    mov bx, 0xe51e
+    mov ax, 0xbd7e                 ; occupancy check
+    call call_1cb6
+    pop di
+    cmp al, 0xff
+    pop ax
+    jne .fb0
+
+    push ax
+    push di
+    lea bx, [si + 3]
+    push bx                        ; start-pos ptr
+    xor bh, bh
+    mov bl, [bp - 1]               ; exact DOS move points
+    push bx
+    push word 0x0000               ; flags = 0 (ZOC respected, ZERO RNG!)
+    push word 0x00ff
+    push word 0x00ff
+    push si
+    mov ax, 0xc9bc                 ; legal BFS grid
+    call call_1cb6
+
+    lea bx, [si + 3]
+    push bx
+    push word 0xe51e
+    push word 0x00ff
+    push word 0x0000
+    push si
+    mov ax, 0xc772                 ; path reachability check
+    call call_1cb6
+    mov es, dx
+    mov bx, ax
+    mov cl, [es:bx]
+    pop di
+    pop ax
+    cmp cl, 0xff
+    je .fb0
+
+.move_ok:
+    cmp al, 0
+    je .do_wait
+    cmp al, 1
+    je .do_attack
+    cmp al, 2
+    je .do_tactic
+    cmp al, 3
+    je .do_item
+    cmp al, 4
+    je .do_pass
+.fb0:
+    xor ax, ax
+    jmp .dx_out
+
+.do_wait:
+    mov byte [si + 0x0b], 4        ; mode 4 -> skip cd4a/b2d6
+    mov byte [si + 5], 0xff
+    mov byte [si + 6], 0xff        ; prevent 8a6e flipping mode to 3
+    mov ax, [0xe51e]
+    cmp ax, [si + 3]
+    jne .ret1
+    or byte [si + 0x0a], 0x80      ; waited in place -> still trigger 8ad2 events
+.ret1:
+    mov ax, 1
+    jmp .dx_out
+
+.do_attack:
+    mov al, [cs:di + 5]
+    cmp al, 15
+    jb .do_wait                    ; NEVER attack an ally
+    call chk_field
+    jc .do_wait
+    mov byte [si + 0x0b], 1
+    mov [si + 5], al
+    mov byte [0xe520], 0xff
+    mov [0xe51c], al
+    jmp short .ret1
+
+.do_tactic:
+    mov bl, [cs:di + 4]
+    cmp bl, 36
+    jae .do_wait
+    xor bh, bh
+    mov al, [TACTIC_MP + bx]
+    cmp [si + 0x0d], al
+    jb .do_wait
+    mov al, [cs:di + 5]
+    cmp bl, 30
+    jae .tac_set
+    cmp bl, 21
+    jae .tac_ally
+    cmp al, 15
+    jb .do_wait
+    call chk_field
+    jc .do_wait
+    jmp short .tac_set
+.tac_ally:
+    cmp al, 15
+    jae .do_wait
+    call chk_field
+    jc .do_wait
+.tac_set:
+    mov byte [si + 0x0b], 1
+    mov [0xe520], bl
+    mov [0xe51c], al
+    jmp short .ret1
+
+.do_item:
+    call user_item_ptr             ; BX = &user.items[id], DL = itemId, CF=1 if invalid/empty
+    jc .do_wait
+    call walk_and_focus            ; native c3f4 walk + 8e82 focus (preserves BX, DX, DI, SI)
+
+    cmp dl, 0x1b
+    jb .ret2
+    cmp dl, 0x20
+    jbe .item_sheal
+    cmp dl, 0x34
+    jb .chk_area
+    cmp dl, 0x36
+    jbe .item_sheal
+    jmp short .ret2
+.chk_area:
+    cmp dl, 0x2e
+    jb .chk_bomb
+    cmp dl, 0x33
+    jbe .item_aheal
+    jmp short .ret2
+.chk_bomb:
+    cmp dl, 0x22
+    jb .ret2
+    cmp dl, 0x2a
+    jbe .item_bomb
+.ret2:
+    mov ax, 2
+    jmp .dx_out
+
+.item_sheal:
+    mov al, [cs:di + 5]
+    cmp al, 15
+    jae .ret2
+    call chk_field_cx              ; CX = &units[AL], preserves DI
+    jc .ret2
+    mov dh, 3                      ; kind
+    cmp dl, 0x34
+    jae .sh_sub34
+    mov dh, 1
+    cmp dl, 0x1e
+    jae .sh_sub1e
+    mov dh, 2
+    sub dl, 0x1b
+    jmp short .sh_go
+.sh_sub34:
+    sub dl, 0x34
+    jmp short .sh_go
+.sh_sub1e:
+    sub dl, 0x1e
+.sh_go:
+    shl dl, 4
+    or dl, dh
+    xor dh, dh
+    push bx
+    push dx                        ; (power<<4)|kind
+    push word 0x00ff               ; no caster bonus
+    push word 0x0000
+    push cx                        ; target unit ptr
+    mov ax, 0xb8c0                 ; native single heal
+    call call_1cb6
+    pop bx
+    jmp .item_consume
+
+.item_aheal:
+    push bx
+    mov al, dl
+    sub al, 0x2e
+    xor ah, ah
+    mov cl, 3
+    div cl                         ; AH = areaSub
+    mov cl, 1
+    cmp dl, 0x31
+    jb .ah_go
+    inc cx                         ; kind = 2 (morale)
+.ah_go:
+    mov al, ah
+    xor ah, ah
+    push ax                        ; areaSub
+    xor ch, ch
+    push cx                        ; kind
+    push word 0x0000
+    push si
+    mov ax, 0xbaf6                 ; native area heal
+    call call_1cb6
+    pop bx
+    jmp short .item_consume
+
+.item_bomb:
+    mov al, [cs:di + 5]
+    cmp al, 15
+    jb .ret2
+    call chk_field_cx
+    jc .ret2
+    push bx
+    push ax                        ; save targetSlot
+    mov al, dl
+    sub al, 0x22
+    xor ah, ah
+    mov cl, 3
+    div cl                         ; AL = 0..2, AH = power
+    mov dl, 2
+    sub dl, al
+    shl dl, 4
+    or dl, ah
+    pop ax                         ; AL = targetSlot
+    xor cx, cx
+    mov cl, [si + 2]
+    push cx                        ; user slot
+    xor ah, ah
+    push ax                        ; targetSlot
+    push word 0x0003               ; kind = 3 (bomb)
+    xor dh, dh
+    push dx
+    push word 0xe52e
+    mov ax, 0xe91a                 ; native bomb attack
+    call call_1cb6
+    pop bx
+
+.item_consume:
+    mov byte [bx], 0xff
+    or byte [si + 0x0a], 0x80
+    jmp .ret2
+
+.do_pass:
+    call user_item_ptr             ; BX = &user.items[id], DL = itemId
+    jc .fb0
+    mov al, [cs:di + 5]
+    cmp al, 15
+    jae .fb0
+    cmp al, [si + 2]
+    je .fb0
+    call chk_field_cx              ; CX = &units[target]
+    jc .fb0
+    push bx
+    push di
+    mov di, cx
+    call off_ptr
+    pop di
+    jc .pass_fail
+    add bx, 0x23
+    mov dx, 8
+.find_free:
+    cmp byte [bx], 0xff
+    je .have_free
+    inc bx
+    dec dx
+    jnz .find_free
+.pass_fail:
+    pop bx
+    jmp .do_wait
+.have_free:
+    mov dx, bx                     ; DX = &target.items[free]
+    pop bx                         ; BX = &user.items[id]
+    push cx
+    call walk_and_focus            ; native c3f4 walk (preserves BX, DX, DI, SI)
+    pop di                         ; DI = &units[target]
+    mov al, [si + 3]
+    sub al, [di + 3]
+    jns .dx_pos
+    neg al
+.dx_pos:
+    mov ah, [si + 4]
+    sub ah, [di + 4]
+    jns .dy_pos
+    neg ah
+.dy_pos:
+    add al, ah
+    cmp al, 1
+    jne .ret2
+    mov al, [bx]
+    mov di, dx
+    mov [di], al
+    jmp short .item_consume
+
+.dx_out:
+    pop ds
+    pop es
+    pop di
+    pop si
+    retf
+
+; Helper: far-calls 1cb6:AX preserving exact Pascal stack frame.
+call_1cb6:
+    pop word [cs:tmp_ret]
+    mov [cs:fn_off], ax
+    push cs
+    push word [cs:tmp_ret]
+    jmp far [cs:fn_off]
+
+; Helper: runs native 1cb6:c3f4(si) walk + 1cb6:8e82(si, 2) focus, preserving BX, DX, DI, SI.
+walk_and_focus:
+    push bx
+    push dx
+    push di
+    push si
+    mov ax, 0xc3f4
+    call call_1cb6
+    push word 0x0002
+    push si
+    mov ax, 0x8e82
+    call call_1cb6
+    pop di
+    pop dx
+    pop bx
+    ret
+
+; Helper: looks up &officers[si].items[cs:di+4] -> BX, DL=itemId, CF=1 if bad/empty. Preserves DI, SI.
+user_item_ptr:
+    xor ax, ax
+    mov al, [cs:di + 4]
+    cmp al, 8
+    jae .uip_bad
+    push ax
+    push di
+    mov di, si
+    call off_ptr
+    pop di
+    pop ax
+    jc .uip_bad
+    add bx, 0x23
+    add bx, ax
+    mov dl, [bx]
+    cmp dl, 0xff
+    je .uip_bad
+    clc
+    ret
+.uip_bad:
+    stc
+    ret
+
+; Helper: chk_field into CX, preserving DI and AL.
+chk_field_cx:
+    push di
+    call chk_field
+    mov cx, di
+    pop di
+    ret
 
 ; Helper: AL = unit slot (<45) -> DI = &units[AL], CF=0 if status == Field (2), else CF=1. Preserves AL, CX, DX, SI, DS, ES.
 chk_field:
     cmp al, 45
     jae .cf_bad
     push ax
-    mov ah, 14
+    mov ah, UNIT_SIZE
     mul ah
     add ax, UNITS
     mov di, ax
@@ -376,8 +631,7 @@ chk_field:
     stc
     ret
 
-; Helper: DI = &units[slot], DS = DGROUP -> BX = &officers[id] (CF=1 if id >= OFF_CNT).
-; Preserves CX, DX, SI, DI, DS, ES.
+; Helper: DI = &units[slot], DS = DGROUP -> BX = &officers[id] (CF=1 if id >= OFF_CNT). Preserves CX, DX, SI, DI, DS, ES.
 off_ptr:
     mov ax, [di]
     cmp ax, OFF_CNT
@@ -394,71 +648,19 @@ off_ptr:
     stc
     ret
 
-; Helper: adds DL expAdd to officers[DI] with <99 level-up carry. Preserves CX, SI, DI, DS, ES.
-add_exp:
-    or dl, dl
-    jz .ae_ret
-    call off_ptr
-    jc .ae_ret
-    cmp byte [bx + 0x21], 99       ; level >= 99 -> no EXP
-    jae .ae_ret
-    mov al, [bx + 0x22]            ; curExp
-    add al, dl
-    cmp al, 100
-    jb .ae_sto
-    sub al, 100
-    inc byte [bx + 0x21]           ; level++
-.ae_sto:
-    mov [bx + 0x22], al
-.ae_ret:
-    ret
-
-; Helper: applies clamped u16 hpAdd ([cs:si+4]/[cs:si+6]) and u8 moraleAdd ([cs:si+8]) to target DI.
-apply_hp_morale:
-    call off_ptr
-    jc .ahm_mor
-    mov dx, [cs:si + 4]            ; hpAdd
-    or dx, dx
-    jz .ahm_mor
-    mov cx, [cs:si + 6]            ; maxHp
-    mov ax, [bx + 0x1e]
-    add ax, dx
-    jc .ahm_hcap
-    cmp ax, cx
-    jbe .ahm_hsto
-.ahm_hcap:
-    mov ax, cx
-.ahm_hsto:
-    mov [bx + 0x1e], ax
-.ahm_mor:
-    mov al, [cs:si + 8]            ; moraleAdd
-    or al, al
-    jz .ahm_ret
-    add al, [di + 0x0c]
-    jc .ahm_mcap
-    cmp al, 100
-    jbe .ahm_msto
-.ahm_mcap:
-    mov al, 100
-.ahm_msto:
-    mov [di + 0x0c], al
-.ahm_ret:
-    ret
-
 ; Reads AIORDER.BIN into buf. CF set (and buf = 0xff) when it cannot be opened, else CX = bytes read.
-; Keeps DS; uses AX, BX, DX.
 read_orders:
     push ds
     push cs
     pop ds
-    mov byte [buf], 0xff           ; "off" when the file is missing
+    mov byte [buf], 0xff
     mov ax, 0x3d00
     mov dx, oname
     int 0x21
     jc .out
     xchg bx, ax
     mov ah, 0x3f
-    mov cx, MAX_PKT + 1
+    mov cx, MAX_PKT
     mov dx, buf
     int 0x21
     mov cx, ax
@@ -472,39 +674,38 @@ read_orders:
     pop ds
     ret
 
-; Installs INT 66h F0h/F1h + GRPDRV AH=1Ah speed-up wrappers once and reads 1-byte AISPEED (1..10; 1 = normal).
-; Keeps DS, SI, DI, ES; uses AX, BX, CX, DX.
+; Installs INT 66h F0h/F1h + GRPDRV AH=1Ah speed-up wrappers once and reads 1-byte AISPEED (1..10).
 init_speed:
     mov [cs:dgroup_seg], ds
     cmp byte [cs:hooked], 0
     jne .read_spd
     mov byte [cs:hooked], 1
     push es
-    mov ax, 0x3566                 ; DOS get INT 66h vector -> ES:BX
+    mov ax, 0x3566
     int 0x21
     mov ax, es
     or ax, bx
-    jz .try_grp                    ; no sound/timer driver installed
+    jz .try_grp
     mov [cs:orig66_off], bx
     mov [cs:orig66_seg], es
     push ds
     push cs
     pop ds
-    mov ax, 0x2566                 ; DOS set INT 66h vector -> CS:int66_hook
+    mov ax, 0x2566
     mov dx, int66_hook
     int 0x21
     pop ds
 .try_grp:
-    mov ax, 0x3518                 ; DOS get INT 18h vector (GRPDRV base) -> ES:BX
+    mov ax, 0x3518
     int 0x21
     mov ax, es
     or ax, bx
     jz .no_grp
-    cmp byte [es:bx + 5], 0xea     ; vector + 5 must be jmp far <off>:<seg>
+    cmp byte [es:bx + 5], 0xea
     jne .no_grp
-    cmp word [es:bx + 10], 0x5247  ; 'GR' of "GRAPHIC DRIVER"
+    cmp word [es:bx + 10], 0x5247
     jne .no_grp
-    cmp word [es:bx + 12], 0x5041  ; 'AP' of "GRAPHIC DRIVER"
+    cmp word [es:bx + 12], 0x5041
     jne .no_grp
     cli
     mov [cs:grp_vec_off], bx
@@ -543,10 +744,6 @@ init_speed:
     pop ds
     ret
 
-; Boosts in-game battleOptions (DS:0x7a84) during AI turbo and restores original options on 1x or manual play:
-;   speed_mul >= 2 -> move speed 5속 (low nibble = 4)
-;   speed_mul >= 3 -> closeup scenes OFF (bits 4..7 = 0x10)
-;   speed_mul >= 5 -> skip enemy walking animation (bit 12 = 0x1000)
 apply_bopt:
     cmp byte [cs:speed_mul], 1
     jbe restore_bopt
@@ -558,14 +755,14 @@ apply_bopt:
 .have_orig:
     mov ax, [cs:orig_bopt]
     and al, 0xf0
-    or al, 0x04                    ; 5속 (2 sub-steps/tile)
+    or al, 0x04
     cmp byte [cs:speed_mul], 3
     jb .store_bopt
     and al, 0x0f
-    or al, 0x10                    ; 전투 화면 안 본다
+    or al, 0x10
     cmp byte [cs:speed_mul], 5
     jb .store_bopt
-    or ah, 0x10                    ; 적의 이동 안 본다
+    or ah, 0x10
 .store_bopt:
     mov [BOPT], ax
     ret
@@ -579,7 +776,6 @@ restore_bopt:
 .rb_ret:
     ret
 
-; Scales BX by [cs:speed_mul] using fractional remainder word at [cs:si] ONLY while AI auto-battle is on.
 scale_bx:
     test bx, bx
     jz .sb_ret
@@ -599,7 +795,7 @@ scale_bx:
     mov ax, bx
     add ax, [cs:si]
     adc dx, 0
-    div cx                         ; AX = (BX + rem) / speed_mul, DX = new rem
+    div cx
     mov [cs:si], dx
     mov bx, ax
     pop dx
@@ -608,8 +804,6 @@ scale_bx:
 .sb_ret:
     ret
 
-; INT 66h wrapper: divides game wait countdowns (AH=F0h/F1h, AL!=0, BX=ticks) by speed_mul
-; ONLY while AI auto-battle (DS:0x3a3c bit 0) is active, and immediately restores DS:0x7a84 on exit.
 int66_hook:
     cmp byte [cs:bopt_saved], 0
     je .chk_timer
@@ -628,7 +822,7 @@ int66_hook:
     cmp ah, 0xf1
     jne .chain
 .is_timer:
-    test al, al                    ; AL == 0 reads remaining countdown; AL != 0 sets BX ticks
+    test al, al
     jz .chain
     push si
     mov si, spd_rem
@@ -637,10 +831,6 @@ int66_hook:
 .chain:
     jmp far [cs:orig66_off]
 
-; GRPDRV wrapper (patched at INT 18h vector + 5):
-;   - AH = 01h (MAIN.EXE terminate): cleanly unhooks GRPDRV + INT 66h & restores DS:0x7a84!
-;   - AH = 1Ah (wait BX vertical retraces): scales BX by speed_mul during AI auto-battle,
-;     skipping vblank completely (retf) when quotient is 0 so unit movement runs at true 3x..10x speed!
 grp_hook:
     cmp ah, 0x01
     je .grp_term
@@ -654,7 +844,7 @@ grp_hook:
     pop si
     test bx, bx
     jnz .grp_chain
-    retf                           ; skip vertical retrace wait completely!
+    retf
 .grp_term:
     push ax
     push bx
@@ -687,25 +877,26 @@ grp_hook:
 .grp_chain:
     jmp far [cs:orig_grp_off]
 
-seq:         db 0
-tick:        dw 0
-item_off:    dw 0
-act_ok:      db 0
-item_ok:     db 0
-hooked:      db 0
-speed_mul:   db 1
-bopt_saved:  db 0
-orig_bopt:   dw 0
-dgroup_seg:  dw 0
-orig66_off:  dw 0
-orig66_seg:  dw 0
-spd_rem:     dw 0
-grp_vec_off: dw 0
-grp_vec_seg: dw 0
+seq:          db 0
+tick:         dw 0
+direct_on:    db 0
+hooked:       db 0
+speed_mul:    db 1
+bopt_saved:   db 0
+orig_bopt:    dw 0
+dgroup_seg:   dw 0
+fn_off:       dw 0
+seg1cb6:      dw 0
+tmp_ret:      dw 0
+orig66_off:   dw 0
+orig66_seg:   dw 0
+spd_rem:      dw 0
+grp_vec_off:  dw 0
+grp_vec_seg:  dw 0
 orig_grp_off: dw 0
 orig_grp_seg: dw 0
-grp_rem:     dw 0
-sname:       db 'AISTATE.BIN', 0
-oname:       db 'AIORDER.BIN', 0
-spname:      db 'AISPEED', 0
-buf:         times MAX_PKT + 1 db 0
+grp_rem:      dw 0
+sname:        db 'AISTATE.BIN', 0
+oname:        db 'AIORDER.BIN', 0
+spname:       db 'AISPEED', 0
+buf:          times MAX_PKT db 0

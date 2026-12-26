@@ -40,6 +40,7 @@ const seed = Number(args.seed ?? 12345);
 const maxBattles = Number(args['max-battles'] ?? 60);
 const routeMode = args.route ?? 'lv99';
 const prepMode = args.prep ?? 'none';
+const aiMode = args.mode ?? 'direct';
 const continueOnFail = args['continue-on-fail'] !== undefined;
 const verbose = args.verbose !== undefined;
 const trace = args.trace !== undefined;
@@ -60,6 +61,8 @@ try {
         export { Playthrough } from './src/native/dev/playthrough.ts';
         export { EVOLVED_STRATEGY } from './src/commander.ts';
         export { planTurn, BATTLE_PHASE_LABEL } from './src/planner.ts';
+        export { planDirectTurn } from './src/directplanner.ts';
+        export { executeDirectUnit, DirectKind } from './src/direct.ts';
         export { analyzeStageIntel } from './src/stageintel.ts';
         export { castTactic, useHealingItem, useTacticBookItem } from './src/engine/battle/combat.ts';
         export { maxHp, maxMp, tryCure } from './src/engine/battle/rules.ts';
@@ -267,7 +270,7 @@ try {
     };
   }
 
-  /** Legal human-player pre-battle prep using ONLY real game gold & owned items (promotions, 고취구 band, beans). */
+  /** Legal human-player pre-battle prep using ONLY real game gold & owned items (promotions, 3-4 군악대, 수송대, 술, 초열서, beans). */
   function runSmartPrep(state) {
     const roster = m.rosterOfficers(state);
     // 1) Legal class promotions at Lv.15 (tier 1->2) and Lv.30 (tier 2->3) paying exact BAKDATA shop prices
@@ -288,77 +291,152 @@ try {
         o.dyn.cls = pr.next;
       }
     }
-    // 2) If any roster officer holds 고취구 (0x02) and we have < 2 군악대, legally convert a low-attack officer into a 군악대!
-    while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 2) {
-      let holder = null;
-      let itemPos = -1;
+    const consumeOwnedItem = (itemId) => {
       for (const o of roster) {
-        const idx = o.dyn.items.indexOf(0x02);
+        const idx = o.dyn.items.indexOf(itemId);
         if (idx >= 0) {
-          holder = o;
-          itemPos = idx;
-          break;
+          o.dyn.items[idx] = 0xff;
+          return true;
         }
       }
-      if (!holder) break;
+      return false;
+    };
+    // 2) Convert up to 4 군악대 using owned 고취구 (0x02) — powers multi-cross infinite MP factory (+12 EXP/turn)!
+    while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 4) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 78 && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 82 && o.dyn.level < 90)
         .sort((a, b) => a.strength - b.strength)[0];
-      if (!candidate) break;
-      holder.dyn.items[itemPos] = 0xff;
+      if (!candidate || !consumeOwnedItem(0x02)) break;
       candidate.dyn.cls = m.CLASS_BAND;
     }
-    // 2b) If holding 청랑서 (0x01) and < 2 수송대, legally convert a low-attack officer into a 수송대!
-    while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < 2) {
-      let holder = null;
-      let itemPos = -1;
-      for (const o of roster) {
-        const idx = o.dyn.items.indexOf(0x01);
-        if (idx >= 0) {
-          holder = o;
-          itemPos = idx;
-          break;
-        }
-      }
-      if (!holder) break;
+    // 2b) Convert up to 3 수송대 using owned 청랑서 (0x01) (+12 EXP/turn heal factory & #33@24)!
+    while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < 3) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 78 && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 82 && o.dyn.level < 90)
         .sort((a, b) => a.strength - b.strength)[0];
-      if (!candidate) break;
-      holder.dyn.items[itemPos] = 0xff;
+      if (!candidate || !consumeOwnedItem(0x01)) break;
       candidate.dyn.cls = m.CLASS_SUPPLY;
     }
-    // 3) Legally buy 콩 (0x1e, 10g) / 보리 (0x1f, 20g) / 쌀 (0x20, 40g for Lv.40+ VIPs) while maintaining gold reserve
+    // 2c) Convert high-intel non-caster into 요술사 (cls 15) using owned 둔갑천서 (0x00) for AoE & #30@18/#33@20!
+    while (roster.filter((o) => o.dyn.cls === 15).length < 4) {
+      const candidate = roster
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intel >= 72 && o.dyn.level < 90)
+        .sort((a, b) => b.intel - a.intel)[0];
+      if (!candidate || !consumeOwnedItem(0x00)) break;
+      candidate.dyn.cls = 15;
+    }
+    // 2d) Convert 0-tactic classes (cls 14/16/17; NEVER cls 13 전차 which has #15/#18 at Lv.1!) into +8 tactic classes!
+    const manualConv = [
+      [0x10, 3], // 궁술지침서 -> 궁병
+      [0x12, 0], // 검술지침서 -> 보병
+      [0x11, 6], // 마술지침서 -> 기병
+    ];
+    for (const [itemId, nextCls] of manualConv) {
+      const cand = roster
+        .filter((o) => o.index !== 0 && (o.dyn.cls === 16 || o.dyn.cls === 17) && o.dyn.level < 90)
+        .sort((a, b) => b.dyn.level - a.dyn.level)[0];
+      if (cand && consumeOwnedItem(itemId)) {
+        cand.dyn.cls = nextCls;
+      }
+    }
+    // 3) Legally buy 콩 (0x1e, 10g) / 보리 (0x1f, 20g) / 쌀 (0x20, 40g) + 술 (0x1b, 5g confusion cure) + 초열서 (0x28, 5g)!
     const beanPrice = state.items[0x1e]?.price || 10;
     const barleyPrice = state.items[0x1f]?.price || 20;
     const ricePrice = state.items[0x20]?.price || 40;
+    const liquorPrice = state.items[0x1b]?.price || 5;
+    const fireBookPrice = state.items[0x28]?.price || 5;
     const vipIds = new Set([0, 1, 2, 13]); // 유비, 관우, 장비, 조운 (frequent mandatory VIPs/frontliners)
     for (const o of roster) {
       if (!vipIds.has(o.index)) continue;
-      const wantHealId = o.dyn.level >= 40 ? 0x20 : o.dyn.level >= 20 ? 0x1f : 0x1e;
+      const wantHealId = o.dyn.level >= 32 ? 0x20 : o.dyn.level >= 16 ? 0x1f : 0x1e;
       const wantPrice = wantHealId === 0x20 ? ricePrice : wantHealId === 0x1f ? barleyPrice : beanPrice;
       const targetCount = 4;
       const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
+      for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 40; k++) {
+        const free = o.dyn.items.indexOf(0xff);
+        if (free < 0) break;
+        o.dyn.items[free] = wantHealId;
+        state.progress.money -= wantPrice;
+      }
+      // Carry 1 술 (5g) on VIPs for emergency confusion/morale-rout recovery!
+      if (!o.dyn.items.includes(0x1b) && state.progress.money >= liquorPrice + 30) {
+        const free = o.dyn.items.indexOf(0xff);
+        if (free >= 0) {
+          o.dyn.items[free] = 0x1b;
+          state.progress.money -= liquorPrice;
+        }
+      }
+    }
+    const sortedForBeans = [...roster].sort((a, b) => b.dyn.level - a.dyn.level);
+    for (let rank = 0; rank < sortedForBeans.length; rank++) {
+      const o = sortedForBeans[rank];
+      if (vipIds.has(o.index)) continue;
+      const wantHealId =
+        o.dyn.level >= 32 && state.progress.money >= 220
+          ? 0x20
+          : o.dyn.level >= 16 && state.progress.money >= 140
+            ? 0x1f
+            : 0x1e;
+      const wantPrice = wantHealId === 0x20 ? ricePrice : wantHealId === 0x1f ? barleyPrice : beanPrice;
+      const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
+      const targetCount = rank < 16 ? 3 : 2;
       for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 50; k++) {
         const free = o.dyn.items.indexOf(0xff);
         if (free < 0) break;
         o.dyn.items[free] = wantHealId;
         state.progress.money -= wantPrice;
       }
-    }
-    const sortedForBeans = [...roster].sort((a, b) => b.dyn.level - a.dyn.level);
-    for (const o of sortedForBeans) {
-      if (vipIds.has(o.index)) continue;
-      const wantHealId = o.dyn.level >= 22 && state.progress.money >= 280 ? 0x1f : 0x1e;
-      const wantPrice = wantHealId === 0x1f ? barleyPrice : beanPrice;
-      const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
-      for (let k = healCount; k < 3 && state.progress.money >= wantPrice + 60; k++) {
+      if (rank < 12 && !o.dyn.items.includes(0x1b) && state.progress.money >= liquorPrice + 120) {
         const free = o.dyn.items.indexOf(0xff);
-        if (free < 0) break;
-        o.dyn.items[free] = wantHealId;
-        state.progress.money -= wantPrice;
+        if (free >= 0) {
+          o.dyn.items[free] = 0x1b;
+          state.progress.money -= liquorPrice;
+        }
       }
     }
+    // Equip leader (<Lv.35) and low-level officers with cheap 초열서 (5g) for safe range-2 EXP catch-up!
+    for (const o of sortedForBeans) {
+      if (o.dyn.cls === m.CLASS_BAND || o.dyn.cls === m.CLASS_SUPPLY) continue;
+      const isLeader = o.index === 0;
+      if (!isLeader && o.dyn.level >= 16) continue;
+      if (isLeader && o.dyn.level >= 35) continue;
+      const wantBooks = isLeader ? 2 : 1;
+      const books = o.dyn.items.filter((id) => id >= 0x22 && id <= 0x2a).length;
+      const reserveGold = isLeader ? 50 : 240;
+      for (let b = books; b < wantBooks && state.progress.money >= fireBookPrice + reserveGold; b++) {
+        const free = o.dyn.items.indexOf(0xff);
+        if (free < 0) break;
+        o.dyn.items[free] = 0x28;
+        state.progress.money -= fireBookPrice;
+      }
+    }
+  }
+
+  /** Dynamic 16-officer Lv.99 cohort selector: pushes highest <Lv.99 officers over the finish line and rotates Lv.99 out! */
+  function selectLv99Cohort(state) {
+    const roster = m.rosterOfficers(state);
+    const eligible = roster
+      .filter((o) => o.dyn.level < 99 && !(o.intel === 94 && o.dyn.level >= 98))
+      .sort((a, b) => {
+        const aSup = a.dyn.cls === m.CLASS_BAND || a.dyn.cls === m.CLASS_SUPPLY ? 28 : 0;
+        const bSup = b.dyn.cls === m.CLASS_BAND || b.dyn.cls === m.CLASS_SUPPLY ? 28 : 0;
+        const aSorc = a.dyn.cls === 15 ? 16 : 0;
+        const bSorc = b.dyn.cls === 15 ? 16 : 0;
+        const sa =
+          a.dyn.level * 2.0 +
+          aSup +
+          aSorc +
+          (a.dyn.level >= 35 ? (a.dyn.level - 34) * 1.8 : 0) +
+          (a.dyn.level >= 55 ? (a.dyn.level - 54) * 3.0 : 0);
+        const sb =
+          b.dyn.level * 2.0 +
+          bSup +
+          bSorc +
+          (b.dyn.level >= 35 ? (b.dyn.level - 34) * 1.8 : 0) +
+          (b.dyn.level >= 55 ? (b.dyn.level - 54) * 3.0 : 0);
+        return sb - sa || b.strength + b.intel - (a.strength + a.intel) || a.index - b.index;
+      });
+    return new Set(eligible.slice(0, 16).map((o) => o.index));
   }
 
   // Optional smart Lv.99 pre-battle formation & promotion/bean prep
@@ -368,9 +446,8 @@ try {
     const origFormation = host.formation.bind(host);
     host.formation = async () => {
       runSmartPrep(g.state);
-      // Concentrated 1599+ Lv.99 deployment: at most 2 군악대 (infinite mutual MP battery on 8+ slot stages) + 1 수송대,
-      // plus our highest-level <Lv.99 core fighters & casters with a steep finish-line ramp so core officers
-      // rocket straight to Lv.99 and immediately rotate out for the next cohort!
+      // Concentrated 18-20 Lv.99 deployment: up to 3 군악대 on large stages (multi-cross infinite MP factory!)
+      // + 1-2 수송대 + highest-level <Lv.99 cohort officers, immediately rotating Lv.99 officers out!
       const units = g.script.units;
       const fixedOfficers = [];
       let totalSlots = 0;
@@ -393,19 +470,19 @@ try {
           const aCap = a.dyn.level >= 99 || (a.intel === 94 && a.dyn.level >= 98) ? 1 : 0;
           const bCap = b.dyn.level >= 99 || (b.intel === 94 && b.dyn.level >= 98) ? 1 : 0;
           if (aCap !== bCap) return aCap - bCap;
-          // Steep concentration curve: push highest-level <Lv.99 officers + Lv.18+ 책략가 (#30/#33) over Lv.99
-          // without letting freshly joined mid-game officers displace core candidates already racing to Lv.99!
           const scoreOf = (o) =>
-            o.dyn.level * 1.35 +
-            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 14 : 0) +
-            (o.dyn.level >= 35 ? (o.dyn.level - 34) * 1.1 : 0) +
-            (o.dyn.level >= 55 ? (o.dyn.level - 54) * 1.5 : 0);
+            o.dyn.level * 2.0 +
+            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 18 : 0) +
+            (o.dyn.level >= 35 ? (o.dyn.level - 34) * 1.8 : 0) +
+            (o.dyn.level >= 55 ? (o.dyn.level - 54) * 3.0 : 0);
           const diff = scoreOf(b) - scoreOf(a);
           if (diff !== 0) return diff;
           return (b.strength + b.intel) - (a.strength + a.intel) || a.index - b.index;
         };
-        const bands = pool.filter((o) => o.dyn.cls === m.CLASS_BAND).sort(byLv99);
-        const supplies = pool.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).sort(byLv99);
+        const bandsUnmaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level < 99).sort(byLv99);
+        const bandsMaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level >= 99).sort(byLv99);
+        const bands = bandsUnmaxed.length > 0 ? bandsUnmaxed : bandsMaxed.slice(0, 1);
+        const supplies = pool.filter((o) => o.dyn.cls === m.CLASS_SUPPLY && o.dyn.level < 99).sort(byLv99);
         const fighters = pool.filter((o) => o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY).sort(byLv99);
 
         const picked = [];
@@ -424,7 +501,7 @@ try {
         take(supplies, Math.max(0, maxSupplies - fixedSupplies));
         take(fighters, needPicks - picked.length);
         // If slots still remain, fill from leftover supports
-        take([...bands, ...supplies], needPicks - picked.length);
+        take([...bands, ...supplies, ...bandsMaxed], needPicks - picked.length);
 
         const chosen = [...fixedOfficers, ...picked];
         if (g.script.hexFlag & 1) {
@@ -567,78 +644,124 @@ try {
           })
           .slice(0, 4)
           .map((u) => u.officer);
-        const plan = m.planTurn(bs, sc.b.map.terrain, m.EVOLVED_STRATEGY, {
-          maxEvaluations: maxEvals,
-          maxDepth,
-          stageIntel: intel,
-          items: sc.b.s.items,
-          priorityOfficers,
-          skipFinalShootout: true,
-        });
+        if (aiMode === 'direct') {
+          const cohortOfficers = prepMode === 'smart' ? selectLv99Cohort(g.state) : undefined;
+          const dPlan = m.planDirectTurn(bs, sc.b.map.terrain, {
+            stageIntel: intel,
+            items: sc.b.s.items,
+            priorityOfficers,
+            cohortOfficers,
+            allowFarm: true,
+            verifySafety: true,
+          });
+          const ph = dPlan.phase;
+          phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
 
-        const ph = plan.phase ?? 'NONE';
-        phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
-
-        const curBattleIdx = battleReports.length + 1;
-        const doTrace = trace || traceBattles.has(curBattleIdx);
-        if (verbose || doTrace) {
-          const extra = doTrace
-            ? ` | dead=${plan.best.avgAllyDeaths ?? 0} | acts=[${plan.actions.map((a) => `${a.slot}:#${a.tactic}->${a.target}`).join(',')}] | ord=[${plan.orders.map((o) => `${o.slot}:${o.text}`).slice(0, 6).join('; ')}] | ours=[${bs.ours.map((u) => `${u.name}(s${u.slot},lv${u.level},mp${u.mp})@(${u.x},${u.y})hp${Math.round((u.troops * 100) / Math.max(1, u.maxTroops))}%`).join(' ')}] | foes=[${bs.enemies.slice(0, 4).map((e) => `${e.name}@(${e.x},${e.y})hp${Math.round((e.troops * 100) / Math.max(1, e.maxTroops))}%m${e.mode}`).join(' ')}]`
-            : '';
-          const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${m.BATTLE_PHASE_LABEL[ph] ?? ph}] ours=${bs.ours.length} foes=${bs.enemies.length} act=${plan.actions.length} itm=${plan.itemActions.length} lhp=${Math.round((plan.best.worstLeaderMinHpRatio ?? 0) * 100)}% exp+${Math.round(plan.best.avgExp ?? 0)}${extra}`;
-          turnLogs.push(tLine);
-          console.log(tLine);
-        }
-
-        // 1) Apply Classic DOS direct itemActions
-        for (const ia of plan.itemActions) {
-          if (sc.b.info.result) break;
-          const u = sc.units[ia.slot];
-          if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
-          const res = m.tacticBookSpec(ia.itemId)
-            ? m.useTacticBookItem(sc.b.s, ia.slot, ia.itemIdx, ia.target)
-            : m.useHealingItem(sc.b.s, ia.slot, ia.itemIdx, ia.target);
-          if (res.ok) {
-            directItems++;
-            u.flags |= m.UnitFlag.Acted;
-            if (res.left.length) await sc.leaveAll(res.left);
-            await sc.victoryCheck();
+          const curBattleIdx = battleReports.length + 1;
+          const doTrace = trace || traceBattles.has(curBattleIdx);
+          if (verbose || doTrace) {
+            const extra = doTrace
+              ? ` | acts=[${dPlan.actions.map((a) => `s${a.slot}@(${a.destX},${a.destY}):${a.text}`).join('; ')}] | foes=[${bs.enemies.slice(0, 5).map((e) => `${e.name}(s${e.slot},lv${e.level})@(${e.x},${e.y})hp${e.troops}/${e.maxTroops}`).join(' ')}]`
+              : '';
+            const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${ph}] ours=${bs.ours.length} foes=${bs.enemies.length} exp+${dPlan.expectedExp} sb=${dPlan.sandbagSlot}${extra}`;
+            turnLogs.push(tLine);
+            console.log(tLine);
           }
-        }
 
-        // 2) Apply Classic DOS direct tactic actions (exact aiblob.asm morale >= 1 clamp parity)
-        for (const a of plan.actions) {
-          if (sc.b.info.result) break;
-          const u = sc.units[a.slot];
-          if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
-          const isMoraleDrop = a.tactic >= 18 && a.tactic <= 20;
-          const tgt = a.target !== m.NONE && a.target < m.UNIT_SLOTS ? sc.units[a.target] : null;
-          const savedMorale = tgt ? tgt.morale : 0;
-          const wasConfused = tgt ? (tgt.flags & m.UnitFlag.Confused) !== 0 : false;
-          const res = m.castTactic(sc.b.s, a.slot, a.tactic, a.target);
-          if (res.ok) {
-            directTactics++;
-            let leftSlots = res.left;
-            if (tgt && isMoraleDrop && savedMorale > 0 && !wasConfused) {
-              if (tgt.morale < 1) tgt.morale = 1;
-              tgt.flags &= ~m.UnitFlag.Confused;
-              leftSlots = leftSlots.filter((ls) => ls !== a.target);
-            }
-            u.flags |= m.UnitFlag.Acted;
-            if (leftSlots.length) await sc.leaveAll(leftSlots);
-            await sc.victoryCheck();
-          }
-        }
-
-        // 3) Apply orders to remaining player units
-        if (!sc.b.info.result) {
-          for (const ord of plan.orders) {
-            const u = sc.units[ord.slot];
+          // Execute EVERY planned unit in EXACT AI-chosen action order (100% parity with aiblob.asm v3 + 1cb6:3f32!)
+          for (const act of dPlan.actions) {
+            if (sc.b.info.result) break;
+            const u = sc.units[act.slot];
             if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
-            u.mode = ord.mode;
-            u.target = ord.target;
-            u.tx = ord.tx;
-            u.ty = ord.ty;
+            const leftSlots = [];
+            const handled = m.executeDirectUnit(sc.b.s, sc.b.s, act, (ls) => {
+              leftSlots.push(ls);
+            });
+            if (handled) {
+              if (act.kind === m.DirectKind.Tactic) directTactics++;
+              if (act.kind === m.DirectKind.Item) directItems++;
+              u.flags |= m.UnitFlag.Acted;
+              if (leftSlots.length) await sc.leaveAll(leftSlots);
+              if (!sc.b.info.result && sc.units[act.slot].status === m.Status.Field) {
+                await sc.unitEvents(act.slot);
+              }
+              await sc.victoryCheck();
+            }
+          }
+        } else {
+          const plan = m.planTurn(bs, sc.b.map.terrain, m.EVOLVED_STRATEGY, {
+            maxEvaluations: maxEvals,
+            maxDepth,
+            stageIntel: intel,
+            items: sc.b.s.items,
+            priorityOfficers,
+            skipFinalShootout: true,
+          });
+
+          const ph = plan.phase ?? 'NONE';
+          phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
+
+          const curBattleIdx = battleReports.length + 1;
+          const doTrace = trace || traceBattles.has(curBattleIdx);
+          if (verbose || doTrace) {
+            const extra = doTrace
+              ? ` | dead=${plan.best.avgAllyDeaths ?? 0} | acts=[${plan.actions.map((a) => `${a.slot}:#${a.tactic}->${a.target}`).join(',')}] | ord=[${plan.orders.map((o) => `${o.slot}:${o.text}`).slice(0, 6).join('; ')}] | ours=[${bs.ours.map((u) => `${u.name}(s${u.slot},lv${u.level},mp${u.mp})@(${u.x},${u.y})hp${Math.round((u.troops * 100) / Math.max(1, u.maxTroops))}%`).join(' ')}] | foes=[${bs.enemies.slice(0, 4).map((e) => `${e.name}@(${e.x},${e.y})hp${Math.round((e.troops * 100) / Math.max(1, e.maxTroops))}%m${e.mode}`).join(' ')}]`
+              : '';
+            const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${m.BATTLE_PHASE_LABEL[ph] ?? ph}] ours=${bs.ours.length} foes=${bs.enemies.length} act=${plan.actions.length} itm=${plan.itemActions.length} lhp=${Math.round((plan.best.worstLeaderMinHpRatio ?? 0) * 100)}% exp+${Math.round(plan.best.avgExp ?? 0)}${extra}`;
+            turnLogs.push(tLine);
+            console.log(tLine);
+          }
+
+          // 1) Apply Classic DOS direct itemActions
+          for (const ia of plan.itemActions) {
+            if (sc.b.info.result) break;
+            const u = sc.units[ia.slot];
+            if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
+            const res = m.tacticBookSpec(ia.itemId)
+              ? m.useTacticBookItem(sc.b.s, ia.slot, ia.itemIdx, ia.target)
+              : m.useHealingItem(sc.b.s, ia.slot, ia.itemIdx, ia.target);
+            if (res.ok) {
+              directItems++;
+              u.flags |= m.UnitFlag.Acted;
+              if (res.left.length) await sc.leaveAll(res.left);
+              await sc.victoryCheck();
+            }
+          }
+
+          // 2) Apply Classic DOS direct tactic actions (exact aiblob.asm morale >= 1 clamp parity)
+          for (const a of plan.actions) {
+            if (sc.b.info.result) break;
+            const u = sc.units[a.slot];
+            if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
+            const isMoraleDrop = a.tactic >= 18 && a.tactic <= 20;
+            const tgt = a.target !== m.NONE && a.target < m.UNIT_SLOTS ? sc.units[a.target] : null;
+            const savedMorale = tgt ? tgt.morale : 0;
+            const wasConfused = tgt ? (tgt.flags & m.UnitFlag.Confused) !== 0 : false;
+            const res = m.castTactic(sc.b.s, a.slot, a.tactic, a.target);
+            if (res.ok) {
+              directTactics++;
+              let leftSlots = res.left;
+              if (tgt && isMoraleDrop && savedMorale > 0 && !wasConfused) {
+                if (tgt.morale < 1) tgt.morale = 1;
+                tgt.flags &= ~m.UnitFlag.Confused;
+                leftSlots = leftSlots.filter((ls) => ls !== a.target);
+              }
+              u.flags |= m.UnitFlag.Acted;
+              if (leftSlots.length) await sc.leaveAll(leftSlots);
+              await sc.victoryCheck();
+            }
+          }
+
+          // 3) Apply orders to remaining player units
+          if (!sc.b.info.result) {
+            for (const ord of plan.orders) {
+              const u = sc.units[ord.slot];
+              if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
+              u.mode = ord.mode;
+              u.target = ord.target;
+              u.tx = ord.tx;
+              u.ty = ord.ty;
+            }
           }
         }
       }

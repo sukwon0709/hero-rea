@@ -49,6 +49,8 @@ import {
   type PlanResult,
   type RolloutSummary,
 } from './planner';
+import { directOrderFile } from './direct';
+import { planDirectTurn, type DirectPlanResult } from './directplanner';
 import type { PlannerWorkerRequest, PlannerWorkerResponse } from './planner.worker';
 import { analyzeCampaignCoach, CAMPAIGN_2099_BRANCHES, tacticBookSpec } from './level99';
 import { analyzeStageIntel, describeStageIntel, parseChapterStages, type StageIntel } from './stageintel';
@@ -974,6 +976,70 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       if (adapted.notes.length) save(STRATEGY_KEY, JSON.stringify(strategy));
       const mapTerrain = terrain(s.map);
       const stageIntel = getStageIntel(s);
+      const useDirectV3 = lookaheadOn && strategy.rules.length === 0;
+      if (useDirectV3) {
+        const tDirect0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (statusEl) statusEl.textContent = `${s.turn + 1}턴 직접지휘 수읽기 중...`;
+        if (liveEl) {
+          liveEl.textContent = `${s.turn + 1}턴 직접지휘 계산 중…`;
+          liveEl.classList.add('is-busy');
+        }
+        const items = s.itemTable ?? getFallbackItems();
+        const priorityList = priorityOfficers.size ? [...priorityOfficers] : undefined;
+        const pool = ensureWorkerPool(Math.min(1, desiredWorkers()));
+        let directPlan: DirectPlanResult | null = null;
+        if (pool.length > 0) {
+          const resp = await callWorker(
+            pool[0],
+            {
+              kind: 'direct',
+              id: ++workerReqId,
+              state: s,
+              terrain: mapTerrain,
+              itemTable: items,
+              stageIntel,
+              priorityOfficers: priorityList,
+              allowFarm: true,
+            },
+            Math.max(4000, Math.min(budgetMs, 15000)),
+          );
+          directPlan = resp?.directResult ?? null;
+        }
+        if (!directPlan) {
+          const lookup = items ? (id: number) => items[id] : undefined;
+          directPlan = planDirectTurn(s, mapTerrain, {
+            items: lookup,
+            stageIntel,
+            priorityOfficers: priorityList,
+            allowFarm: true,
+            verifySafety: true,
+          });
+        }
+        if (liveEl) liveEl.classList.remove('is-busy');
+        if (!on) {
+          if (liveEl) liveEl.textContent = '';
+          return;
+        }
+        const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tDirect0);
+        await ci.fsWriteFile(ORDER_FILE, directOrderFile(s.seq, directPlan.actions));
+        lastSeq = s.seq;
+        const mpWarnings = s.ours.filter(hasMpOverflowRisk).map((u) => `  [주의] ${u.name}: 지력94·Lv.${u.level} (Lv.99 시 maxMp=0 버그 방지)`);
+        const intelLines = describeStageIntel(stageIntel, s).map((l) => `  [전장] ${l}`);
+        const turnInfo = s.turnLimit > 0 ? `${s.turn + 1}/${s.turnLimit}턴` : `${s.turn + 1}턴`;
+        const summaryLine = `${directPlan.summary} · ${elapsedMs}ms`;
+        if (statusEl) statusEl.textContent = summaryLine;
+        if (liveEl) liveEl.textContent = `${s.turn + 1}턴 완료 · ${elapsedMs}ms`;
+        const nameBySlot = new Map(s.ours.map((u) => [u.slot, u.name || `부대#${u.slot}`]));
+        write(
+          turnInfo,
+          `  ${summaryLine}`,
+          ...intelLines,
+          ...mpWarnings,
+          ...directPlan.actions.map((a) => `  ${nameBySlot.get(a.slot) ?? `부대#${a.slot}`}: ${a.text} (${a.destX},${a.destY})`),
+        );
+        return;
+      }
+
       const vipSlot =
         stageIntel?.defeatOfficer !== null && stageIntel?.defeatOfficer !== undefined
           ? ([...s.bySlot.values()].find((u) => u.slot < 15 && u.slot !== s.leader && u.officer === stageIntel.defeatOfficer)?.slot ??

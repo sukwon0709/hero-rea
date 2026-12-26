@@ -83,9 +83,18 @@ describe('custom-AI bridge code', () => {
 
   it.skipIf(!nasm)('matches asm/hook.asm', () => {
     const bin = assemble('hook.asm');
-    const stub = put('custom-AI stub');
-    expect([...bin.subarray(0, stub.length)]).toEqual(stub);
-    expect([...bin.subarray(stub.length)]).toEqual(put('custom-AI loader'));
+    const stub = put('custom-AI stub:');
+    const stub2 = put('custom-AI stub2:');
+    const stub2Tail = put('custom-AI stub2_tail:');
+    const loader = put('custom-AI loader');
+    let off = 0;
+    expect([...bin.subarray(off, off + stub.length)]).toEqual(stub);
+    off += stub.length;
+    expect([...bin.subarray(off, off + stub2.length)]).toEqual(stub2);
+    off += stub2.length;
+    expect([...bin.subarray(off, off + stub2Tail.length)]).toEqual(stub2Tail);
+    off += stub2Tail.length;
+    expect([...bin.subarray(off)]).toEqual(loader);
   });
 
   it.skipIf(!nasm)('matches asm/aiblob.asm', () => {
