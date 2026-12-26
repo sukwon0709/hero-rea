@@ -3,7 +3,7 @@ import { getGameFiles, saveCached, clearCached, exportSaves, importSaves, isSave
 import { canPatchAutoBattle, patchAutoBattle } from './autobattle';
 import { bridgeFiles, startBridge, type BridgeCI } from './aibridge';
 import { ESAVE_SIZE, MSAVE_SIZE } from './formats/save';
-import { setupMobileControls, typeDigitsToDos, type MobileCI } from './mobile';
+import { setupMobileControls, type MobileCI } from './mobile';
 
 declare global {
   interface Window {
@@ -109,90 +109,6 @@ async function persistSaves(ci: CommandInterface, files: GameFiles) {
   }
 }
 
-// The Korean release asks for a manual code at startup ("INPUT CODE [火地金]").
-// MAIN.EXE picks r = rand() % 1000, shows its three decimal digits as characters from
-// DIGITS (hundreds, tens, ones) and expects the decimal value of a 1000-entry word table.
-// The table sits at image offset 0xA997 of MAIN.EXE (see docs/ENGINE.md, "Copy protection").
-const DIGITS = '金木水火土日月天地人';
-
-function codeTable(main: Uint8Array): Uint16Array | null {
-  const hdr = (main[8] | (main[9] << 8)) * 16;
-  const off = hdr + 0xa997;
-  if (off + 2000 > main.length) return null;
-  const t = new Uint16Array(1000);
-  for (let i = 0; i < 1000; i++) t[i] = main[off + 2 * i] | (main[off + 2 * i + 1] << 8);
-  return t;
-}
-
-function setupCodeHelper(files: GameFiles, getCI: () => MobileCI | null) {
-  const panel = document.getElementById('codehelp')!;
-  const table = codeTable(files.get('MAIN.EXE')!);
-  if (!table) return;
-  const picked: number[] = [];
-  const shown = panel.querySelector<HTMLElement>('.picked')!;
-  const result = panel.querySelector<HTMLElement>('.code')!;
-  const keys = panel.querySelector<HTMLElement>('.keys')!;
-  const autoBtn = panel.querySelector<HTMLButtonElement>('.codeauto');
-  const currentCode = () =>
-    picked.length === 3 ? String(table[picked[0] * 100 + picked[1] * 10 + picked[2]]) : '';
-  const render = () => {
-    const code = currentCode();
-    shown.textContent = picked.map((d) => DIGITS[d]).join('') || '···';
-    result.textContent = code;
-    if (autoBtn) {
-      autoBtn.disabled = !code;
-      autoBtn.textContent = '자동 입력';
-    }
-  };
-  [...DIGITS].forEach((ch, d) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = ch;
-    b.onclick = () => {
-      if (picked.length === 3) picked.length = 0;
-      picked.push(d);
-      render();
-    };
-    keys.appendChild(b);
-  });
-  panel.querySelector<HTMLButtonElement>('.reset')!.onclick = () => {
-    picked.length = 0;
-    render();
-  };
-  const toggleBtn = document.getElementById('codetoggle') as HTMLButtonElement | null;
-  const closeBtn = panel.querySelector<HTMLButtonElement>('.codeclose');
-  const setOpen = (open: boolean) => {
-    panel.hidden = !open;
-    if (toggleBtn) {
-      toggleBtn.hidden = false;
-      toggleBtn.setAttribute('aria-pressed', String(open));
-      toggleBtn.classList.toggle('is-active', open);
-    }
-  };
-  if (autoBtn) {
-    autoBtn.onclick = async () => {
-      const code = currentCode();
-      if (!code) return;
-      const ci = getCI();
-      if (!ci) return;
-      autoBtn.disabled = true;
-      autoBtn.textContent = '입력 중…';
-      const ok = await typeDigitsToDos(ci, code, true);
-      if (ok) {
-        autoBtn.textContent = '입력 완료';
-        window.setTimeout(() => setOpen(false), 450);
-      } else {
-        autoBtn.disabled = false;
-        autoBtn.textContent = '자동 입력';
-      }
-    };
-  }
-  if (toggleBtn) toggleBtn.onclick = () => setOpen(panel.hidden);
-  if (closeBtn) closeBtn.onclick = () => setOpen(false);
-  setOpen(true);
-  render();
-}
-
 function initMobile(getCI: () => MobileCI | null) {
   const dosEl = document.getElementById('dos');
   const dockEl = document.getElementById('mobile-dock');
@@ -218,15 +134,7 @@ async function main() {
     css.rel = 'stylesheet';
     css.href = `${base}js-dos/js-dos.css`;
     document.head.insertBefore(css, document.head.firstChild);
-    // Synthetic MAIN.EXE header with a valid 1000-entry code table at 0xA997 so setupCodeHelper runs identically.
-    const fakeMain = new Uint8Array(0xa997 + 2000);
-    for (let i = 0; i < 1000; i++) {
-      const code = (i * 7 + 123) % 1000;
-      fakeMain[0xa997 + 2 * i] = code & 0xff;
-      fakeMain[0xa997 + 2 * i + 1] = code >> 8;
-    }
-    const fakeFiles: GameFiles = new Map([['MAIN.EXE', fakeMain]]);
-    setupCodeHelper(fakeFiles, () => null);
+    const fakeFiles: GameFiles = new Map([['MAIN.EXE', new Uint8Array(64)]]);
     startBridge(document.getElementById('customai')!, fakeFiles, () => null);
     document.getElementById('dos')!.hidden = false;
     initMobile(() => null);
@@ -242,7 +150,6 @@ async function main() {
   await loadScript(`${base}js-dos/js-dos.js`);
 
   let ci: CommandInterface | null = null;
-  setupCodeHelper(files, () => ci);
   const patched = canPatchAutoBattle(files.get('MAIN.EXE')!);
   const el = document.getElementById('dos')!;
   el.hidden = false;

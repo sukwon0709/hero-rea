@@ -21,7 +21,6 @@
     <div class="header-actions">
       <button id="docktoggle" class="ui-btn" type="button" aria-pressed="false" title="모바일 터치 컨트롤 바 표시/숨기기">터치패드</button>
       <button id="fullscreenbtn" class="ui-btn" type="button" aria-pressed="false" title="상단바를 접고 전체화면(가로 모드)으로 전환">전체화면</button>
-      <button id="codetoggle" class="ui-btn" type="button" hidden title="시작 코드 도우미 열기/닫기">시작 코드</button>
       <button id="export" class="ui-btn" type="button" title="모든 세이브 슬롯을 zip 파일로 백업합니다">세이브 백업</button>
       <label class="ui-btn" title="백업해 둔 세이브 zip 또는 .R3S 파일을 불러옵니다">세이브 복원<input id="import" type="file" accept=".zip,.R3S,.r3s,.R3M,.r3m,.R3,.r3" multiple hidden /></label>
       <button id="forget" class="ui-btn ui-btn-ghost" type="button" title="브라우저에 캐시된 게임 파일만 제거합니다 (세이브는 유지)">파일 초기화</button>
@@ -36,21 +35,6 @@
     <p class="error"></p>
   </section>
 
-  <aside id="codehelp" class="codehelp" hidden>
-    <span class="codehelp-label">시작 코드 <b>INPUT CODE [ ]</b></span>
-    <span class="keys"></span>
-    <span class="codehelp-out">
-      <span class="picked">···</span>
-      <span class="arrow">→</span>
-      <b class="code"></b>
-    </span>
-    <button type="button" class="ui-btn ui-btn-sm ui-btn-primary codeauto" disabled title="계산된 3자리 숫자와 Enter를 게임에 바로 입력합니다 (모바일 키보드 불필요)">자동 입력</button>
-    <button type="button" class="ui-btn ui-btn-sm reset">초기화</button>
-    <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost codeclose" title="코드 입력이 끝나면 숨길 수 있습니다 (상단 '시작 코드'로 다시 열기)">닫기</button>
-  </aside>
-
-  <aside id="autohelp" class="autohelp" hidden></aside>
-
   <aside id="customai" class="customai" hidden>
     <div class="ai-toolbar">
       <div class="ai-primary">
@@ -61,22 +45,6 @@
         </label>
 
         <div class="ai-subcontrols">
-          <label class="ai-chip" title="실제 전투 엔진으로 1~4턴(2~8수) 앞을 미리 시뮬레이션해 유비·전원 생존, 일기토 유도, 팀 경험치 최대 승리조건, 회복 도구를 최적화합니다">
-            <input type="checkbox" class="ailookahead" checked />
-            <span>선견 수읽기</span>
-          </label>
-
-          <label class="ai-field">
-            <span class="ai-field-label">수읽기</span>
-            <select class="aibudget ui-select" aria-label="턴당 수읽기 시간">
-              <option value="1500">1.5초/턴</option>
-              <option value="4600">5초/턴</option>
-              <option value="10000">10초/턴</option>
-              <option value="20000">20초/턴</option>
-              <option value="29000" selected>30초/턴 (최강)</option>
-            </select>
-          </label>
-
           <label class="ai-field">
             <span class="ai-field-label">속도</span>
             <select class="aispeed ui-select" aria-label="AI 전투 속도" title="AI 자동전투 중에만 적용 (2x: 5속, 3x: 클로즈업 생략, 5x/10x: 적 이동 생략 + 수직귀선 가속 · 수동/스토리/BGM 1배속 유지)">
@@ -93,84 +61,12 @@
       <span class="ailive" aria-live="polite"></span>
 
       <div class="ai-tabs">
-        <button type="button" class="ui-tab" data-drawer="strategy" aria-expanded="false">
-          <span>전략</span>
-          <span class="aistrategy-pill">진화 챔피언</span>
-        </button>
-        <button type="button" class="ui-tab" data-drawer="coach" aria-expanded="false">
-          <span>2099+ 육성</span>
-          <span class="aicoach-pill" hidden>0/0</span>
-        </button>
         <button type="button" class="ui-tab" data-drawer="log" aria-expanded="false">
           <span>명령 기록</span>
           <span class="ailog-count" hidden>0</span>
         </button>
         <button type="button" class="ui-tab ui-tab-icon" data-drawer="help" aria-expanded="false" title="자동전투 사용법" aria-label="자동전투 사용법">?</button>
       </div>
-    </div>
-
-    <div class="ai-drawer aiprompts" data-panel="strategy" hidden>
-      <div class="drawer-section">
-        <div class="drawer-head">
-          <span class="drawer-title">전략 프리셋 &amp; 자동 진화</span>
-          <span class="aistrategy drawer-summary"></span>
-        </div>
-        <div class="airow">
-          <button type="button" class="ui-btn ui-btn-sm aichamp">진화 챔피언</button>
-          <button type="button" class="ui-btn ui-btn-sm aifarm">Lv.99 파밍</button>
-          <button type="button" class="ui-btn ui-btn-sm aireset">기본 전략</button>
-          <span class="ai-divider" aria-hidden="true"></span>
-          <select class="aigens ui-select ui-select-sm" aria-label="진화 최대 세대">
-            <option value="64">64세대</option>
-            <option value="512" selected>512세대</option>
-            <option value="2048">2048세대</option>
-            <option value="8192">8192세대</option>
-          </select>
-          <button type="button" class="ui-btn ui-btn-sm aievolve">자동 진화</button>
-          <button type="button" class="ui-btn ui-btn-sm ui-btn-danger aistop" hidden>중지</button>
-        </div>
-      </div>
-
-      <div class="drawer-section">
-        <div class="drawer-head">
-          <span class="drawer-title">자연어 전술 지시 (Claude)</span>
-        </div>
-        <textarea class="aiprompt" rows="2" placeholder="예: 관우와 장비는 적 대장만 노리고, 조운은 유비 곁을 지켜. 병력이 30% 아래면 후퇴."></textarea>
-        <div class="airow">
-          <input class="aikey" type="password" autocomplete="off" placeholder="Anthropic API 키 (이 브라우저에만 저장)" />
-          <button type="button" class="ui-btn ui-btn-primary ui-btn-sm aiapply">전략 적용</button>
-        </div>
-      </div>
-
-      <div class="aistatus"></div>
-
-      <details class="aidetails">
-        <summary>상세 설정 · JSON 보기</summary>
-        <pre class="aisettings"></pre>
-        <details class="aidetails-sub">
-          <summary>원본 JSON</summary>
-          <pre class="aijson"></pre>
-        </details>
-      </details>
-    </div>
-
-    <div class="ai-drawer ai-coach-drawer" data-panel="coach" hidden>
-      <div class="drawer-section">
-        <div class="drawer-head">
-          <span class="drawer-title">극한 Lv.99 육성 코치 (목표 19~23명 99 · 2099+)</span>
-          <div class="drawer-actions">
-            <span class="coach-meta drawer-summary">전투 시작 대기 중</span>
-            <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost coach-clear-pins" hidden>핀 초기화</button>
-          </div>
-        </div>
-        <div class="coach-metrics"></div>
-        <div class="coach-roster"></div>
-      </div>
-      <div class="coach-tips"></div>
-      <details class="aidetails coach-branches-wrap">
-        <summary>최다 전투(48~51전) 분기 가이드</summary>
-        <div class="coach-branches"></div>
-      </details>
     </div>
 
     <div class="ai-drawer" data-panel="log" hidden>
@@ -189,8 +85,7 @@
         <li><b>자동전투 시작</b>: 전투 중 게임 메뉴 맨 아래 <b>자동전투</b>를 고르면 커스텀 AI가 아군을 지휘합니다. (커스텀 AI를 끄면 게임 원래 AI로 동작)</li>
         <li><b>수동 조작 복귀</b>: 컴퓨터가 움직이는 동안 아무 키나 누르면 다음 턴부터 직접 조작할 수 있습니다. 전투 종료 시 자동 해제됩니다.</li>
         <li><b>AI 전투 속도</b>: 2x~10x 배속은 AI 자동전투 중에만 적용됩니다 (2x: 5속, 3x: 전투 화면 생략, 5x/10x: 적 이동 생략 + 수직귀선 가속). 수동 조작·스토리·배경음은 원래 설정과 정상 1배속을 자동 유지합니다.</li>
-        <li><b>2099+ 극한 육성</b>: <b>2099+ 육성</b> 탭에서 장수의 <b>★</b> 버튼을 누르면 해당 장수에게 보스 막타·경험치 가중치가 집중되고, 유비·고레벨은 자동으로 막타를 양보합니다. 군악대 2~3기 십자(+) 진형과 초열서·소용돌이서 비살상 파밍도 자동 지원합니다.</li>
-        <li><b>안드로이드 / 모바일 조작</b>: 화면을 <b>두 손가락 탭</b>하면 바로 우클릭(취소/메뉴 닫기)됩니다. 하단 바의 <b>직접터치 / 트랙패드</b>로 정밀 커서 조작을 전환하고, <b>우클 탭</b>으로 적·지형 정보 확인, <b>시작 코드 → 자동 입력</b>으로 키보드 없이 암호를 입력할 수 있습니다. 가로 화면에서는 <b>전체화면</b> 버튼으로 상단바를 접어 화면을 넓히세요.</li>
+        <li><b>안드로이드 / 모바일 조작</b>: 화면을 <b>두 손가락 탭</b>하면 바로 우클릭(취소/메뉴 닫기)됩니다. 하단 바의 <b>직접터치 / 트랙패드</b>로 정밀 커서 조작을 전환하고, <b>우클 탭</b>으로 적·지형 정보를 확인할 수 있습니다. 가로 화면에서는 <b>전체화면</b> 버튼으로 상단바를 접어 화면을 넓히세요.</li>
       </ul>
     </div>
   </aside>

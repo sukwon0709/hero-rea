@@ -7,9 +7,7 @@
     "prebuild": "node scripts/copy-jsdos.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "vitest run",
-    "evolve": "node scripts/evolve.mjs",
-    "bench-planner": "node scripts/bench-planner.mjs"
+    "test": "vitest run"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

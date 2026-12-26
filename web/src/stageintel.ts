@@ -85,6 +85,8 @@ export interface AmbushWarning {
   turn: number;
   /** Estimated number of enemy units reinforced or woken up. */
   spawnCount: number;
+  /** Optional spawn coordinates parsed from PLACE / BATTLE_UNITS commands. */
+  spawnCoords?: [number, number][];
 }
 
 export interface MapSwitchObjective {
@@ -213,20 +215,44 @@ function activeGroupRecords(stage: Stage, ctx: ScriptContextInfo): EventRecord[]
 }
 
 /** Counts enemy reinforcements / ambush spawns / garrison wake-ups triggered by a command list. */
-function countEnemySpawns(cmds: Command[], ourOfficers: Set<number>): number {
+function extractEnemySpawns(
+  cmds: Command[],
+  ourOfficers: Set<number>,
+  reserveCoords?: ReadonlyMap<number, [number, number][]>,
+): { count: number; spawnCoords: [number, number][] } {
   let count = 0;
+  const spawnCoords: [number, number][] = [];
+  const usedIdx = new Map<number, number>();
   for (const c of cmds) {
-    if (c.name === 'REINFORCE' || c.name === 'PLACE') {
-      if (!ourOfficers.has(c.officer)) count++;
+    if (c.name === 'PLACE') {
+      if (!ourOfficers.has(c.officer)) {
+        count++;
+        spawnCoords.push([c.x, c.y]);
+      }
+    } else if (c.name === 'REINFORCE') {
+      if (!ourOfficers.has(c.officer)) {
+        count++;
+        const list = reserveCoords?.get(c.officer);
+        if (list && list.length > 0) {
+          const idx = usedIdx.get(c.officer) ?? 0;
+          spawnCoords.push(list[idx % list.length]);
+          usedIdx.set(c.officer, idx + 1);
+        }
+      }
     } else if (c.name === 'BATTLE_UNITS' && c.side === 0) {
-      count += c.units.filter((u) => u.officer !== 0xffff).length;
+      for (const u of c.units) {
+        if (u.officer !== 0xffff) {
+          count++;
+          spawnCoords.push([u.x, u.y]);
+        }
+      }
     } else if (c.name === 'SET_AI') {
       // algo 1 = AttackNearest, 3/4 = MoveTo (ORDER_TO_MODE): waking a sleeping enemy garrison!
       const wakesAggressive = c.algo === 1 || c.algo === 3 || c.algo === 4;
       if (wakesAggressive && !ourOfficers.has(c.officer)) count++;
     }
   }
-  return count;
+  return { count, spawnCoords };
 }
 
 /** Checks whether a command list directly ends the battle, unlocks map tiles (MAP_CHIP), or removes/routs enemies. */
@@ -534,6 +560,27 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     inferredVictoryOfficer ?? (routVictoryOnly ? null : s.enemies.find((e) => e.slot === ENEMY_COMMANDER)?.officer ?? null);
 
   if (stage && ctx) {
+    const reserveCoords = new Map<number, [number, number][]>();
+    const addReserve = (officer: number, x: number, y: number) => {
+      let arr = reserveCoords.get(officer);
+      if (!arr) {
+        arr = [];
+        reserveCoords.set(officer, arr);
+      }
+      arr.push([x, y]);
+    };
+    for (const c of stage.commands.values()) {
+      if (c.name === 'BATTLE_SETUP') {
+        for (const u of c.units) {
+          if (u.officer !== 0xffff && (u.flags & 1) !== 0) addReserve(u.officer, u.x, u.y);
+        }
+      } else if (c.name === 'BATTLE_UNITS' && c.side === 0) {
+        for (const u of c.units) {
+          if (u.officer !== 0xffff) addReserve(u.officer, u.x, u.y);
+        }
+      }
+    }
+
     const seenDuels = new Set<string>();
     const seenAdj = new Set<string>();
     const seenTreasures = new Set<string>();
@@ -610,20 +657,40 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       const isVictory = directVictory || leaveRes.isVictory;
 
       // 2) Turn-based (trigger 9, p1 = 1-based battle turn) or defeat/area-triggered enemy reinforcements & garrison wake-ups
-      const enemySpawns = countEnemySpawns(cmds, ourOfficers);
+      const { count: enemySpawns, spawnCoords } = extractEnemySpawns(cmds, ourOfficers, reserveCoords);
       const currentTurn1Based = s.turn + 1;
       if (enemySpawns > 0 && !isVictory && !hasGameOver) {
         if (r.trigger === 9 && r.p1 > currentTurn1Based) {
           const key = `turn:${r.p1}`;
           if (!seenAmbushes.has(key)) {
             seenAmbushes.add(key);
-            ambushes.push({ kind: 'turn', officer: -1, x1: 0, y1: 0, x2: 0, y2: 0, turn: r.p1, spawnCount: enemySpawns });
+            ambushes.push({
+              kind: 'turn',
+              officer: -1,
+              x1: 0,
+              y1: 0,
+              x2: 0,
+              y2: 0,
+              turn: r.p1,
+              spawnCount: enemySpawns,
+              ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
+            });
           }
         } else if (r.trigger === 12 && enemyOfficers.has(r.p1)) {
           const key = `defeat:${r.p1}`;
           if (!seenAmbushes.has(key)) {
             seenAmbushes.add(key);
-            ambushes.push({ kind: 'defeat', officer: r.p1, x1: 0, y1: 0, x2: 0, y2: 0, turn: 0, spawnCount: enemySpawns });
+            ambushes.push({
+              kind: 'defeat',
+              officer: r.p1,
+              x1: 0,
+              y1: 0,
+              x2: 0,
+              y2: 0,
+              turn: 0,
+              spawnCount: enemySpawns,
+              ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
+            });
           }
         } else if ((r.trigger === 6 || r.trigger === 11) && !cmds.some((c) => c.name === 'MAP_CHIP')) {
           const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
@@ -648,6 +715,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                 y2: ay2,
                 turn: 0,
                 spawnCount: enemySpawns,
+                ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
               });
             }
           }
