@@ -304,4 +304,164 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(parsed?.seq).toBe(7);
     expect(parsed?.actions.length).toBe(2);
   });
+
+  it('2-turn rollout portfolio engages charging boss instead of fleeing and emits unique slots', async () => {
+    const { planDirectTurn } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const bySlot = new Map();
+    const u0 = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 4,
+      y: 5,
+      target: NONE,
+      tx: 4,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: 600,
+      maxTroops: 600,
+      cls: 0,
+      level: 8,
+      exp: 0,
+      lead: 80,
+      force: 75,
+      intel: 80,
+      mp: 10,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const u1 = {
+      slot: 1,
+      officer: 1,
+      name: '선봉1',
+      x: 5,
+      y: 4,
+      target: NONE,
+      tx: 5,
+      ty: 4,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 800,
+      maxTroops: 800,
+      cls: 6,
+      level: 10,
+      exp: 0,
+      lead: 90,
+      force: 96,
+      intel: 75,
+      mp: 10,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const u2 = {
+      slot: 2,
+      officer: 2,
+      name: '선봉2',
+      x: 6,
+      y: 5,
+      target: NONE,
+      tx: 6,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 800,
+      maxTroops: 800,
+      cls: 6,
+      level: 10,
+      exp: 0,
+      lead: 85,
+      force: 98,
+      intel: 50,
+      mp: 10,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    // Charging victory boss adjacent to our squad + distant second enemy
+    const boss = {
+      slot: PLAYER_SLOTS,
+      officer: 102,
+      name: '적총대장',
+      x: 5,
+      y: 5,
+      target: NONE,
+      tx: 5,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: 260,
+      maxTroops: 900,
+      cls: 6,
+      level: 10,
+      exp: 0,
+      lead: 85,
+      force: 88,
+      intel: 60,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const farEnemy = {
+      slot: PLAYER_SLOTS + 1,
+      officer: 103,
+      name: '후방적',
+      x: 9,
+      y: 9,
+      target: NONE,
+      tx: 9,
+      ty: 9,
+      mode: AiMode.Hold,
+      morale: 80,
+      troops: 700,
+      maxTroops: 700,
+      cls: 0,
+      level: 7,
+      exp: 0,
+      lead: 70,
+      force: 70,
+      intel: 60,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    bySlot.set(0, u0);
+    bySlot.set(1, u1);
+    bySlot.set(2, u2);
+    bySlot.set(PLAYER_SLOTS, boss);
+    bySlot.set(PLAYER_SLOTS + 1, farEnemy);
+    const bs = {
+      seq: 8,
+      map: 0,
+      turn: 10,
+      turnLimit: 30,
+      width: 10,
+      height: 10,
+      ours: [u0, u1, u2],
+      enemies: [boss, farEnemy],
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+      scriptContext: {
+        chapter: 1,
+        stage: 0,
+        block: 0,
+        group: 0,
+        flags: new Uint8Array(16),
+        victoryEnabled: true,
+        victoryOfficer: 102,
+        defeatEnabled: true,
+        defeatOfficer: 0,
+      },
+    };
+    const plan = planDirectTurn(bs, new Uint8Array(100), { allowFarm: true, verifySafety: true });
+    // Every emitted slot must be unique (no duplicate unit actions)
+    const slots = plan.actions.map((a) => a.slot);
+    expect(new Set(slots).size).toBe(slots.length);
+    // Squad must engage the charging boss directly instead of protecting it and fleeing
+    expect(plan.actions.some((a) => a.kind === DirectKind.Attack && a.target === PLAYER_SLOTS)).toBe(true);
+  });
 });
