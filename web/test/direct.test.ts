@@ -1695,6 +1695,191 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(tacAct!.id).toBe(15);
     expect(tacAct!.target).toBe(PLAYER_SLOTS);
   });
+
+  it('clamps searchDepth to 1 on the final turn and takes an immediate winning kill', async () => {
+    const { planDirectTurnStage1 } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 10;
+    const height = 10;
+    const terrain = new Uint8Array(width * height);
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 4,
+      y: 5,
+      target: NONE,
+      tx: 4,
+      ty: 5,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1400,
+      maxTroops: 1400,
+      cls: 0,
+      level: 15,
+      exp: 0,
+      lead: 85,
+      force: 80,
+      intel: 80,
+      mp: 40,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const boss = {
+      slot: PLAYER_SLOTS,
+      officer: 40,
+      name: '보스',
+      x: 5,
+      y: 5,
+      target: NONE,
+      tx: 5,
+      ty: 5,
+      mode: AiMode.Hold,
+      morale: 70,
+      troops: 90,
+      maxTroops: 1500,
+      cls: 0,
+      level: 14,
+      exp: 0,
+      lead: 70,
+      force: 70,
+      intel: 60,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const bs = {
+      seq: 50,
+      map: 8,
+      turn: 49,
+      turnLimit: 50,
+      width,
+      height,
+      ours: [vip],
+      enemies: [boss],
+      bySlot: new Map([
+        [0, vip],
+        [PLAYER_SLOTS, boss],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const out = planDirectTurnStage1(bs, terrain, { verifySafety: true });
+    expect(out.done).toBe(false);
+    if (!out.done) {
+      expect(out.session.searchDepth).toBe(1);
+      expect(out.tasks[0].actions[0].kind).toBe(DirectKind.Attack);
+      expect(out.tasks[0].actions[0].target).toBe(PLAYER_SLOTS);
+    }
+  });
+
+  it('vacates 1-tile corridor around officer-specific ambush zone when 0 enemies remain', async () => {
+    const { buildBattleContext, buildWorkingState, computeEnemyThreatMaps } = await import('../src/planner/context');
+    const { generatePolicyPlan, makePolicyById } = await import('../src/planner/policy');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 10;
+    const height = 7;
+    // Narrow 1-tile horizontal corridor at y=3 from x=5..8 leading to ambush at (8,3); open space x=0..4
+    const terrain = new Uint8Array(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 5; x < width; x++) {
+        if (y !== 3) terrain[y * width + x] = 17; // impassable castle wall
+      }
+    }
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 5,
+      y: 3,
+      target: NONE,
+      tx: 5,
+      ty: 3,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1200,
+      maxTroops: 1200,
+      cls: 0,
+      level: 12,
+      exp: 0,
+      lead: 80,
+      force: 75,
+      intel: 75,
+      mp: 20,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const blocker = {
+      slot: 1,
+      officer: 55,
+      name: '아군',
+      x: 8,
+      y: 3,
+      target: NONE,
+      tx: 8,
+      ty: 3,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1000,
+      maxTroops: 1000,
+      cls: 0,
+      level: 12,
+      exp: 0,
+      lead: 75,
+      force: 75,
+      intel: 60,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const bs = {
+      seq: 35,
+      map: 8,
+      turn: 35,
+      turnLimit: 50,
+      width,
+      height,
+      ours: [vip, blocker],
+      enemies: [],
+      bySlot: new Map([
+        [0, vip],
+        [1, blocker],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, {
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [],
+        ambushes: [{ kind: 'area', officer: 0, x1: 8, y1: 3, x2: 8, y2: 3, spawnCount: 10 }],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: 8,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+      } as never,
+    });
+    const pol = makePolicyById('TERRAIN_PHALANX', ctx, 0, 2);
+    const threat = computeEnemyThreatMaps(work.ai, []);
+    const plan = generatePolicyPlan(work, ctx, pol, threat);
+    // Blocker must act BEFORE 유비 to vacate the 1-tile corridor, allowing 유비 to step onto (8,3) immediately
+    expect(plan.actions[0].slot).toBe(1);
+    const blockerDist = Math.abs(plan.actions[0].destX - 8) + Math.abs(plan.actions[0].destY - 3);
+    expect(blockerDist).toBeGreaterThan(2);
+    const vipAct = plan.actions.find((a) => a.slot === 0)!;
+    expect(vipAct.destX).toBe(8);
+    expect(vipAct.destY).toBe(3);
+  });
 });
 
 

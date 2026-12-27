@@ -861,11 +861,21 @@ export function generatePolicyPlan(
         if (isRecTile && (hpRatio < 0.9 || u.morale < 75)) posScore += hpRatio < 0.6 ? 380 : 160;
 
         // Ambush avoidance & officer-specific ambush/switch/exit non-blocking
+        const matchesZeroEnemyAmbush =
+          aliveEnemies.length === 0 &&
+          ctx.ambushList.some((az) => az.officer == null || az.officer === 0x400 || myOfficer === az.officer);
+        const blocksZeroEnemyAmbush =
+          aliveEnemies.length === 0 && ctx.ambushList.length > 0 && !matchesZeroEnemyAmbush;
         if (aliveEnemies.length === 0 && ctx.ambushList.length > 0) {
           for (const az of ctx.ambushList) {
-            if (tx >= az.x1 && tx <= az.x2 && ty >= az.y1 && ty <= az.y2) {
-              const matches = az.officer === 0x400 || myOfficer === az.officer;
+            const dx = tx < az.x1 ? az.x1 - tx : tx > az.x2 ? tx - az.x2 : 0;
+            const dy = ty < az.y1 ? az.y1 - ty : ty > az.y2 ? ty - az.y2 : 0;
+            const dBox = dx + dy;
+            if (dBox === 0) {
+              const matches = az.officer == null || az.officer === 0x400 || myOfficer === az.officer;
               posScore += matches ? 6000 : -6000;
+            } else if (blocksZeroEnemyAmbush && dBox <= 2) {
+              posScore -= dBox === 1 ? 2200 : 1200;
             }
           }
         } else if (ctx.ambushCells.has(tidx) && aliveEnemies.length >= 2 && !policy.focusBoss) {
@@ -1014,21 +1024,25 @@ export function generatePolicyPlan(
         } else if (policy.marchWeight > 0 && unitGoalDist && unitGoalDist[tidx] < 0xffff && myDistGoal < 0xffff) {
           const prog = myDistGoal - unitGoalDist[tidx];
           const supportHold = (isBand || isSupply) && bandSlots.size > 0 && !policy.escapeMode;
-          const mw = policy.escapeMode
-            ? vip
-              ? 360
-              : 130
-            : supportHold
-              ? myDistGoal > 7
-                ? 16
-                : 4
-              : isBaiter
-                ? baitEdgeDist
-                  ? 18
-                  : 85
-                : policy.baitOneMode
-                  ? 8
-                  : policy.marchWeight;
+          const mw = matchesZeroEnemyAmbush
+            ? 260
+            : blocksZeroEnemyAmbush
+              ? 0
+              : policy.escapeMode
+                ? vip
+                  ? 360
+                  : 130
+                : supportHold
+                  ? myDistGoal > 7
+                    ? 16
+                    : 4
+                  : isBaiter
+                    ? baitEdgeDist
+                      ? 18
+                      : 85
+                    : policy.baitOneMode
+                      ? 8
+                      : policy.marchWeight;
           posScore += prog * mw;
         }
 
@@ -1591,7 +1605,17 @@ export function generatePolicyPlan(
       const destGoalDist = unitGoalDist ? unitGoalDist[best.action.destY * ai.width + best.action.destX] : 0xffff;
       const vipImmediateExit =
         vip && policy.escapeMode && ctx.escapeCells.has(best.action.destY * ai.width + best.action.destX);
+      const vacatingAmbushCorridor =
+        aliveEnemies.length === 0 &&
+        ctx.ambushList.length > 0 &&
+        !ctx.ambushList.some((az) => az.officer == null || az.officer === 0x400 || myOfficer === az.officer) &&
+        ctx.ambushList.some((az) => {
+          const dx = u.x < az.x1 ? az.x1 - u.x : u.x > az.x2 ? u.x - az.x2 : 0;
+          const dy = u.y < az.y1 ? az.y1 - u.y : u.y > az.y2 ? u.y - az.y2 : 0;
+          return dx + dy <= 2;
+        });
       if (vipImmediateExit) orderPrio += 35_000;
+      else if (vacatingAmbushCorridor) orderPrio = 25_000;
       else if (best.action.kind === DirectKind.Item && best.score >= 1200) orderPrio += 5000;
       else if (best.action.kind === DirectKind.Tactic && best.action.id >= 21 && best.score >= 1400) orderPrio += 4800;
       else if (

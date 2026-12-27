@@ -357,12 +357,14 @@ export function evaluateBeamNode(
     const urgent = ctx.remTurns <= ctx.finishBuffer + 1 || ctx.preferredVictory === 'exit' || escapeCommitted;
     const wantWinNow = urgent || allowEarlyWin || (!node.wonByEarlyExit && !node.wonEarlyWhileFarmable);
     if (wantWinNow) {
+      const fastWinPen = ctx.remTurns <= 3 ? 22_000 : 4_000;
+      const winExpW = ctx.remTurns <= 3 ? 18 : 45;
       return (
         1_000_000 -
         node.deadAllySlots.length * (urgent ? 8_000 : 40_000) -
-        node.wonTurn * 4_000 +
+        node.wonTurn * fastWinPen +
         (node.defectTriggered ? 28_000 : 0) +
-        node.weightedExpGained * 45 +
+        node.weightedExpGained * winExpW +
         node.enemiesKilled * 2_000
       );
     }
