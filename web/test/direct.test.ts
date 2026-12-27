@@ -1614,6 +1614,88 @@ describe('DirectAction v3 protocol & executor', () => {
       expect(parallelRes).toEqual(syncRes);
     }
   });
+
+  it('allows non-VIP escorts to confuse corridor blockers near VIP during ESCAPE mode', async () => {
+    const { buildBattleContext, buildWorkingState, computeEnemyThreatMaps } = await import('../src/planner/context');
+    const { generatePolicyPlan, makePolicyById } = await import('../src/planner/policy');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    // Allow class 15 (책사) to cast #15 혼란 (lv 1)
+    learn[15 * 19 + 15] = 1;
+    const width = 12;
+    const height = 6;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls = 0, mp = 40) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: 1000,
+      maxTroops: 1000,
+      cls,
+      level: 10,
+      exp: 0,
+      lead: 80,
+      force: 70,
+      intel: 90,
+      mp,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+    const vip = mk(0, 0, '유비', 8, 3, 0, 0);
+    const tactician = mk(1, 3, '간옹', 6, 3, 15, 40);
+    const blocker = mk(PLAYER_SLOTS, 60, '봉쇄적', 5, 3, 6, 0);
+    const bs = {
+      seq: 61,
+      map: 16,
+      turn: 6,
+      turnLimit: 45,
+      width,
+      height,
+      ours: [vip, tactician],
+      enemies: [blocker],
+      bySlot: new Map([
+        [0, vip],
+        [1, tactician],
+        [PLAYER_SLOTS, blocker],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, {
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [{ officer: 0, x1: 0, y1: 3, x2: 0, y2: 3, teamBonusExp: 50 }],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: null,
+        hasCombatVictory: false,
+        routVictoryOnly: true,
+        preferredVictory: 'exit',
+      } as never,
+    });
+    const escPol = makePolicyById('ESCAPE', ctx, 1, 2);
+    const threat = computeEnemyThreatMaps(work.ai, [PLAYER_SLOTS]);
+    const plan = generatePolicyPlan(work, ctx, escPol, threat);
+    const tacAct = plan.actions.find((a) => a.slot === 1);
+    expect(tacAct).toBeDefined();
+    expect(tacAct!.kind).toBe(DirectKind.Tactic);
+    expect(tacAct!.id).toBe(15);
+    expect(tacAct!.target).toBe(PLAYER_SLOTS);
+  });
 });
+
 
 
