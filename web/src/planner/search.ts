@@ -396,27 +396,37 @@ export function evaluateBeamNode(
   sc += concaveHpSum * (escapeCommitted ? 2_500 : ctx.hpShadowPrice);
   sc += node.vipMinHpRatio * (escapeCommitted ? 18_000 : 5_500);
 
+  const farmWindowOpen =
+    !escapeCommitted &&
+    !paceTight &&
+    ctx.allowFarmNow &&
+    ctx.remTurns > ctx.finishBuffer + 2 &&
+    ctx.sandbagSlot !== NONE &&
+    snap.initEnemyCount <= 2;
+
   const bossOnRec =
     ctx.bossSlot !== NONE &&
     ai.units[ctx.bossSlot]?.status === Status.Field &&
     onRecoveryTerrain(ai, ai.units[ctx.bossSlot].x, ai.units[ctx.bossSlot].y);
   const regenBossCleanup =
-    bossOnRec && !escapeCommitted && (snap.initEnemyCount <= 3 || ctx.remTurns <= ctx.finishBuffer + 6);
-  sc += node.enemiesKilled * (escapeCommitted ? 4_000 : 18_500);
+    bossOnRec && !escapeCommitted && !farmWindowOpen && (snap.initEnemyCount <= 3 || ctx.remTurns <= ctx.finishBuffer + 6);
+  sc += node.enemiesKilled * (escapeCommitted ? 4_000 : farmWindowOpen && snap.initEnemyCount <= 1 ? 0 : 18_500);
   sc +=
     node.enemyHpBarsRemoved *
-    (escapeCommitted ? 1_500 : regenBossCleanup ? 11_000 : 6_500);
+    (escapeCommitted ? 1_500 : farmWindowOpen ? (snap.initEnemyCount <= 1 ? 0 : 1_500) : regenBossCleanup ? 11_000 : 6_500);
   sc +=
     node.bossDmgRatio *
     (escapeCommitted
       ? 3_000
-      : timeoutImminent
-        ? 95_000
-        : regenBossCleanup
-          ? 35_000
-          : ctx.bossActivelyCharging
-            ? 18_000
-            : 8_000);
+      : farmWindowOpen
+        ? 0
+        : timeoutImminent
+          ? 95_000
+          : regenBossCleanup
+            ? 35_000
+            : ctx.bossActivelyCharging
+              ? 18_000
+              : 8_000);
 
   // Exact Scenario Events
   if (node.defectTriggered) sc += 28_000;
@@ -435,14 +445,14 @@ export function evaluateBeamNode(
 
   // Tier 1 (Turn-Pace Constraint) vs Tier 3 (EXP & Resource Optimization)
   // When behind turn pace, lock out Tier 3 EXP reward hacking while letting battered 0-item squads recover on villages.
-  const isFarmNode = !escapeCommitted && !paceTight && (node.policyChain[0] === 'FARM' || (ctx.allowFarmNow && ctx.nearbyEnemies <= 2));
+  const isFarmNode = !escapeCommitted && !paceTight && node.policyChain[0] === 'FARM';
   const zeroCombatDmg = node.enemiesKilled === 0 && node.enemyHpBarsRemoved < 0.12;
   const healthyPassiveFront = ctx.nearbyChargingEnemies === 0 && ctx.avgSquadHpRatio >= 0.80;
   const idleStall = paceTight && healthyPassiveFront && zeroCombatDmg && node.combatProgress <= 0;
   sc -= node.itemsUsed * (ctx.totalTeamHpItems <= 8 ? 2_200 : 750);
   sc +=
     node.weightedExpGained *
-    (escapeCommitted ? 6 : isFarmNode ? 62 : paceTight && zeroCombatDmg ? 0 : 28);
+    (escapeCommitted ? 6 : isFarmNode ? (farmWindowOpen ? 120 : 62) : paceTight && zeroCombatDmg ? 0 : 28);
   if (idleStall) {
     // Explicit turn-waste cost ONLY for healthy squads stalling with zero damage/advance on passive fronts when behind pace
     sc -= Math.min(9_000, Math.round(Math.max(0.15, ctx.paceRatio - 0.65) * 14_000));
@@ -773,7 +783,11 @@ export function continuationPoliciesFor(
 ): PolicyId[] {
   const rootPol = node.policyChain[0];
   if (rootPol === 'ESCAPE') return isLastDepth ? ['ESCAPE'] : ['ESCAPE', 'REGROUP_HEAL'];
-  if (rootPol === 'FARM') return isLastDepth ? ['FARM', 'ASSAULT'] : ['FARM', 'TERRAIN_PHALANX', 'ASSAULT'];
+  if (rootPol === 'FARM') {
+    const spareTurns = ctx.remTurns - node.depth > ctx.finishBuffer + 2;
+    if (spareTurns) return isLastDepth ? ['FARM'] : ['FARM', 'TERRAIN_PHALANX'];
+    return isLastDepth ? ['FARM', 'ASSAULT'] : ['FARM', 'TERRAIN_PHALANX', 'ASSAULT'];
+  }
 
   const curEnemies = getAliveEnemies(node.state.ai).length;
   const wantBoss =

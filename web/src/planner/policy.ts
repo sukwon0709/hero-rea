@@ -237,10 +237,11 @@ export function buildPortfolioPolicies(
   }
   const canFarmNow =
     ctx.allowFarmNow &&
+    !ctx.paceTight &&
     ctx.remTurns > ctx.finishBuffer + 1 &&
     ctx.sandbagSlot !== NONE &&
     (enemyCount <= 2 ||
-      (enemyCount <= 4 && ctx.nearbyChargingEnemies === 0 && (ctx.hasBandUnit || ctx.hasAreaHealNow)));
+      (enemyCount <= 4 && ctx.nearbyChargingEnemies === 0 && (ctx.hasBandUnit || ctx.hasAreaHealNow || ctx.hasFarmTacticNow)));
   if (canFarmNow) {
     policies.push(makePolicyById('FARM', ctx, enemyCount, ourCount));
   }
@@ -815,13 +816,14 @@ export function generatePolicyPlan(
               adjBand = true;
               if (isSupply) b += mpMissing > 0 ? 340 : 250;
               else if (o.cls === 15) b += lowMp ? 320 : 180;
+              else if (policy.farmMode) b += mpMissing > 0 ? 190 : 140;
               else b += mpMissing > 0 ? 95 : 42;
             }
             if (dPrev < minPrev) minPrev = dPrev;
             if (dNow < minNow) minNow = dNow;
           }
           if (!adjBand && (policy.farmMode || isSupply || (o.cls === 15 && lowMp) || mpMissing >= 12) && minNow < minPrev) {
-            b += (minPrev - minNow) * (isSupply ? 92 : o.cls === 15 ? 75 : policy.farmMode ? 42 : 22);
+            b += (minPrev - minNow) * (isSupply ? 92 : o.cls === 15 ? 75 : policy.farmMode ? 68 : 22);
           }
         }
         return Math.round(b * mul);
@@ -1082,6 +1084,9 @@ export function generatePolicyPlan(
             } else if (sbOnRec && !isBand && !isSupply && atkRange >= 2 && dSb >= 2) {
               if (myDistSb > 2) posScore += sbProg * 65;
               if (dSb === 2 && thr.totalDmg === 0) posScore += 110;
+            } else if (!isBand && !isSupply && castable.some((t) => t >= 15 && t <= 17) && dSb >= 2 && thr.totalDmg === 0) {
+              if (myDistSb > 2) posScore += sbProg * 60;
+              if (dSb === 2) posScore += 95;
             }
           }
         }
@@ -1155,7 +1160,7 @@ export function generatePolicyPlan(
 
         // Treasure pickup & MAP_CHIP switch (drawbridge / castle gate trigger, Dijkstra-guided around walls!)
         if (myTreasure && tx === myTreasure.x && ty === myTreasure.y && safeAfterHit > 0) {
-          posScore += mySwitchReady ? 6000 : myTreasure.isSwitch ? 120 : 520;
+          posScore += mySwitchReady ? 6000 : myTreasure.isSwitch ? 120 : 1400;
         } else if (mySwitchReady && myTreasure && !policy.escapeMode) {
           const swMap = getSwitchDist(u, myTreasure.x, myTreasure.y);
           const dPrev = swMap[u.y * ai.width + u.x];
@@ -1163,10 +1168,10 @@ export function generatePolicyPlan(
           if (dPrev < 0xffff && dNow < dPrev && safeAfterHit > o.hp * (vip ? 0.45 : 0.3)) {
             posScore += (dPrev - dNow) * 260;
           }
-        } else if (myTreasure && !myTreasure.isSwitch && !vip && !isBand && !isSupply && !policy.kiteMode && !policy.escapeMode && manhattan(u.x, u.y, myTreasure.x, myTreasure.y) <= 6) {
+        } else if (myTreasure && !myTreasure.isSwitch && !vip && !isBand && !isSupply && !policy.kiteMode && !policy.escapeMode && !ctx.paceTight && manhattan(u.x, u.y, myTreasure.x, myTreasure.y) <= 8) {
           const dPrev = manhattan(u.x, u.y, myTreasure.x, myTreasure.y);
           const dNow = manhattan(tx, ty, myTreasure.x, myTreasure.y);
-          if (dNow < dPrev && safeAfterHit > o.hp * 0.4) posScore += (dPrev - dNow) * 45;
+          if (dNow < dPrev && safeAfterHit > o.hp * 0.45) posScore += (dPrev - dNow) * 115;
         }
 
         // Desired duel / defect recruitment adjacency
@@ -1457,14 +1462,14 @@ export function generatePolicyPlan(
               const isProt =
                 (policy.protectBoss && es === ctx.bossSlot) ||
                 (policy.farmMode && (es === sandbagSlot || aliveEnemies.length <= 1));
-              if (isProt && tid >= 18 && ((eu.flags & UnitFlag.Confused) || eu.morale <= 45)) continue;
-              if (isProt && tid <= 17 && eu.morale <= 30) continue;
+              if (isProt && tid >= 18 && ((eu.flags & UnitFlag.Confused) || eu.morale < 65)) continue;
               if (policy.farmMode && es === sandbagSlot && tid <= 17 && !ctx.hasAreaHealNow && squadNeedsFarmScratch && !(eu.flags & UnitFlag.Confused)) continue;
               if (tid <= 17 && (eu.flags & UnitFlag.Confused) && !policy.farmMode) continue;
               if (policy.escapeMode) {
                 if (!escLeader || manhattan(eu.x, eu.y, escLeader.x, escLeader.y) > 6) continue;
               }
               let sc = posScore + 8 * 22 * wExp - TACTIC_MP[tid] * 1.6;
+              if (vip && thr.totalDmg === 0) sc += vipFrontPen + (o.level < 40 ? 180 : 60);
               if (policy.escapeMode) {
                 sc += 520;
               } else {
@@ -1513,7 +1518,7 @@ export function generatePolicyPlan(
                 const moraleNeeded = (hKind & 2) !== 0 && (aoConfused || au.morale < 78);
                 if (!hpNeeded && !moraleNeeded) continue;
               }
-              if (!policy.farmMode && !isBand && !isSupply && !vip && aliveEnemies.length >= 3 && (hKind & 1) === 0 && !isEmergency && au.morale >= 72) {
+              if (!policy.farmMode && !isBand && !isSupply && !vip && aliveEnemies.length >= 3 && (hKind & 1) === 0 && !isEmergency && (thr.totalDmg > 0 ? au.morale >= 72 : au.morale >= 96)) {
                 continue;
               }
               const healExpMult = ctx.paceTight ? 6 : policy.farmMode ? 32 : isBand || isSupply || vip ? 24 : 18;
@@ -1702,7 +1707,7 @@ export function generatePolicyPlan(
                   target: es,
                   text: `책략서#${itemId} → ${nameOf(es)}`,
                 },
-                score: posScore + rawExp * 20 * wExp + (kills ? 180 : 0) - 65,
+                score: posScore + rawExp * 20 * wExp + (kills ? 180 : 0) + (vip && thr.totalDmg === 0 ? vipFrontPen + 220 : 0) - 65,
                 expectedExp: rawExp,
                 expectedDmg: est.dmg,
                 killsTarget: kills,
