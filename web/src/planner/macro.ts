@@ -323,7 +323,7 @@ export function decideMacroDirective(
     );
   }
   const allCombatKillsVip = combatRes.vipDead && (!defenseRes || defenseRes.vipDead);
-  const outnumbered = projectedEnemies >= Math.max(16, Math.ceil(ourCount * 2.2));
+  const outnumbered = projectedEnemies >= Math.max(20, Math.ceil(ourCount * 2.4));
   const allCombatHopeless =
     allCombatKillsVip ||
     (outnumbered &&

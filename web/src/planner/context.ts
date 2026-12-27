@@ -1039,7 +1039,7 @@ export function buildBattleContext(
     }
   }
   const paceRatio = enemySlots.length > 0 ? estTurnsNeeded / Math.max(1, remTurns) : 0;
-  const paceTight = paceRatio >= 0.72;
+  const paceTight = paceRatio >= 0.85;
 
   return {
     width: ai.width,

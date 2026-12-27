@@ -146,7 +146,7 @@ export interface BattleContext {
   hpShadowPrice: number;
   /** Ratio of estimated turns needed to complete objective over remaining turns (0..3+). */
   paceRatio: number;
-  /** True when turn budget is tight (paceRatio >= 0.72): Tier 1 pace constraint gates out Tier 3 EXP/idle-heal farming. */
+  /** True when turn budget is tight (paceRatio >= 0.85): Tier 1 pace constraint gates out Tier 3 EXP/idle-heal farming. */
   paceTight: boolean;
   avgSquadHpRatio: number;
   anyUnitCritical: boolean;

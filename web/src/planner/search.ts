@@ -435,7 +435,7 @@ export function evaluateBeamNode(
   sc -= node.itemsUsed * (ctx.totalTeamHpItems <= 8 ? 2_200 : 750);
   sc +=
     node.weightedExpGained *
-    (escapeCommitted ? 6 : isFarmNode ? 62 : idleStall ? 0 : paceTight ? 6 : 28);
+    (escapeCommitted ? 6 : isFarmNode ? 62 : paceTight && zeroCombatDmg ? 0 : 28);
   if (idleStall) {
     // Explicit turn-waste cost ONLY for healthy squads stalling with zero damage/advance on passive fronts when behind pace
     sc -= Math.min(9_000, Math.round(Math.max(0.15, ctx.paceRatio - 0.65) * 14_000));
@@ -983,7 +983,7 @@ export function verifyPlanMultiSeed(
   // otherwise use CVaR-25% (worst 2 of 9 cliff seeds) to filter single-seed non-lethal RNG noise.
   const n = Math.max(1, seedScores.length);
   seedScores.sort((a, b) => a - b);
-  const kTail = maxAllyDeaths > 0 || vipMinHpRatio < 0.55 ? 1 : Math.max(1, Math.floor(n * 0.25));
+  const kTail = maxAllyDeaths > 0 || vipMinHpRatio < 0.70 ? 1 : Math.max(1, Math.floor(n * 0.25));
   let tailSum = 0;
   for (let i = 0; i < kTail; i++) tailSum += seedScores[i];
   const meanScore = sumScore / n;
