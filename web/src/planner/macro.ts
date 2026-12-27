@@ -259,8 +259,8 @@ export function decideMacroDirective(
   const hasBossSiegeRisk =
     ctx.bossSlot !== NONE &&
     !ctx.routVictoryOnly &&
-    ctx.remTurns <= ctx.finishBuffer + 5 &&
-    enemyCount <= 6;
+    (ctx.remTurns <= ctx.finishBuffer + 5 || ctx.paceTight) &&
+    (enemyCount <= 6 || ctx.paceRatio >= 0.85);
   if (!escapeReachable && !hasReinforcements && !hasBossSiegeRisk) {
     return { directive: 'COMBAT', combatWon: true, bossRushWon: false, escapeWon: false, tag: '' };
   }
@@ -268,7 +268,7 @@ export function decideMacroDirective(
   const upcomingReinTotal = ctx.turnReinforcements.reduce((s, r) => s + r.spawnCount, 0);
   const projectedEnemies = enemyCount + upcomingReinTotal;
 
-  // Escape hysteresis: once committed to a breakout while heavily outnumbered, stay committed until
+  // Escape hysteresis: once committed to a breakout while outnumbered, stay committed until
   // the exit is reached or the enemy host is whittled down (prevents mid-corridor flip-flopping!).
   if (
     lastMacroCache &&
@@ -276,7 +276,7 @@ export function decideMacroDirective(
     bs.turn > lastMacroCache.turn &&
     lastMacroCache.decision.directive === 'ESCAPE' &&
     escapeReachable &&
-    projectedEnemies >= Math.max(14, ourCount * 2)
+    projectedEnemies >= Math.max(8, ourCount)
   ) {
     return lastMacroCache.decision;
   }
@@ -307,12 +307,10 @@ export function decideMacroDirective(
     escapeMap,
   );
 
-  const severelyOutnumbered = projectedEnemies >= Math.max(20, Math.ceil(ourCount * 2.4));
-
-  // Also test cautious DEFENSE (bait-one + regroup) before concluding combat is hopeless!
+  // Test cautious DEFENSE (bait-one + regroup) whenever COMBAT fails on an escape-capable map!
   const combatHopeless = combatRes.vipDead || (!combatRes.won && combatRes.deadAllies >= 3);
   let defenseRes: MacroPlayoutOutcome | null = null;
-  if (combatHopeless && escapeReachable && severelyOutnumbered) {
+  if (combatHopeless && escapeReachable) {
     defenseRes = runSingleMacroPlayout(
       baseWork,
       ctx,
@@ -324,10 +322,13 @@ export function decideMacroDirective(
       escapeMap,
     );
   }
+  const allCombatKillsVip = combatRes.vipDead && (!defenseRes || defenseRes.vipDead);
+  const outnumbered = projectedEnemies >= Math.max(20, Math.ceil(ourCount * 2.4));
   const allCombatHopeless =
-    severelyOutnumbered &&
-    combatHopeless &&
-    (!defenseRes || defenseRes.vipDead || (!defenseRes.won && defenseRes.deadAllies >= 3));
+    allCombatKillsVip ||
+    (outnumbered &&
+      combatHopeless &&
+      (!defenseRes || defenseRes.vipDead || (!defenseRes.won && defenseRes.deadAllies >= 3)));
 
   let bossRushRes: MacroPlayoutOutcome | null = null;
   if (hasBossSiegeRisk && !combatRes.won) {
@@ -373,6 +374,7 @@ export function decideMacroDirective(
 
   const wipeThresh = Math.max(3, Math.floor(ourCount * 0.4));
   const allCombatMassacre =
+    outnumbered &&
     allCombatHopeless &&
     combatRes.vipDead &&
     combatRes.deadAllies >= wipeThresh &&
@@ -381,10 +383,12 @@ export function decideMacroDirective(
   const escapeViable = Boolean(
     escapeRes &&
       (!escapeRes.vipDead
-        ? escapeRes.won ||
-          (combatRes.vipDead && (!defenseRes || defenseRes.vipDead) && escapeRes.escapeProgress >= 5)
-        : allCombatMassacre),
+        ? escapeRes.won || (outnumbered && allCombatKillsVip && escapeRes.escapeProgress >= 5)
+        : allCombatMassacre && escapeRes.escapeProgress >= 5),
   );
+
+  const nextReinTurn = ctx.turnReinforcements.length > 0 ? ctx.turnReinforcements[0].turn : 999;
+  const safeToDelayEscape = nextReinTurn - bs.turn >= 3 && ctx.remTurns >= escapeTurnsNeeded + 6;
 
   let directive: MacroDirectiveKind = 'COMBAT';
   let tag = '';
@@ -393,6 +397,7 @@ export function decideMacroDirective(
     tag = '거시:탈출';
   } else if (allCombatHopeless && escapeViable && escapeRes) {
     if (
+      safeToDelayEscape &&
       fightEscapeRes &&
       fightEscapeRes.won &&
       !fightEscapeRes.vipDead &&

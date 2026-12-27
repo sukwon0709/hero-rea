@@ -387,11 +387,14 @@ export function evaluateBeamNode(
   }
   const endTerrainDefAvg = aliveTracked > 0 ? terrainDefSum / aliveTracked : 0;
 
+  // Tier 0: Hard Feasibility (VIP survival + squad preservation)
+  const paceTight = ctx.paceTight && !escapeCommitted;
   let sc = 0;
-  sc -= node.deadAllySlots.length * (urgentFinish ? 10_000 : escapeCommitted ? 14_000 : 58_000);
-  sc -= node.allyDeathsT1 * (urgentFinish ? 4_000 : escapeCommitted ? 5_000 : 12_000);
-  sc += concaveHpSum * (escapeCommitted ? 4_500 : 9_500);
-  sc += node.vipMinHpRatio * (escapeCommitted ? 12_000 : 5_500);
+  sc -= node.deadAllySlots.length * (urgentFinish ? 10_000 : escapeCommitted ? 6_000 : 58_000);
+  sc -= node.allyDeathsT1 * (urgentFinish ? 4_000 : escapeCommitted ? 2_000 : 12_000);
+  // Tier 2: Resource-Adaptive HP Preservation (Shadow Price of HP: 9,500 at 0 items/healers, down to ~6,000 with deep heal pool)
+  sc += concaveHpSum * (escapeCommitted ? 2_500 : ctx.hpShadowPrice);
+  sc += node.vipMinHpRatio * (escapeCommitted ? 18_000 : 5_500);
 
   const bossOnRec =
     ctx.bossSlot !== NONE &&
@@ -399,12 +402,14 @@ export function evaluateBeamNode(
     onRecoveryTerrain(ai, ai.units[ctx.bossSlot].x, ai.units[ctx.bossSlot].y);
   const regenBossCleanup =
     bossOnRec && !escapeCommitted && (snap.initEnemyCount <= 3 || ctx.remTurns <= ctx.finishBuffer + 6);
-  sc += node.enemiesKilled * (escapeCommitted ? 6_000 : 18_500);
-  sc += node.enemyHpBarsRemoved * (escapeCommitted ? 2_000 : regenBossCleanup ? 11_000 : 6_500);
+  sc += node.enemiesKilled * (escapeCommitted ? 4_000 : 18_500);
+  sc +=
+    node.enemyHpBarsRemoved *
+    (escapeCommitted ? 1_500 : regenBossCleanup ? 11_000 : 6_500);
   sc +=
     node.bossDmgRatio *
     (escapeCommitted
-      ? 2_000
+      ? 3_000
       : timeoutImminent
         ? 95_000
         : regenBossCleanup
@@ -413,23 +418,36 @@ export function evaluateBeamNode(
             ? 18_000
             : 8_000);
 
-  // 3) Exact Scenario Events
+  // Exact Scenario Events
   if (node.defectTriggered) sc += 28_000;
   if (node.duelTriggered) sc += 9_500;
   if (node.treasureCollected) sc += 3_500;
-  if (node.ambushPopped) sc -= ctx.nearbyChargingEnemies >= 1 ? 24_000 : 6_000;
+  if (node.ambushPopped) {
+    sc -= ctx.nearbyChargingEnemies >= 1 ? 24_000 : paceTight && ctx.paceRatio >= 0.85 ? 2_000 : 6_000;
+  }
 
-  // 4) Resource & EXP Efficiency
-  const isFarmNode = !escapeCommitted && (node.policyChain[0] === 'FARM' || (ctx.allowFarmNow && ctx.nearbyEnemies <= 2));
+  // Tier 1 (Turn-Pace Constraint) vs Tier 3 (EXP & Resource Optimization)
+  // When behind turn pace, lock out Tier 3 EXP reward hacking while letting battered 0-item squads recover on villages.
+  const isFarmNode = !escapeCommitted && !paceTight && (node.policyChain[0] === 'FARM' || (ctx.allowFarmNow && ctx.nearbyEnemies <= 2));
+  const zeroCombatDmg = node.enemiesKilled === 0 && node.enemyHpBarsRemoved < 0.12;
+  const healthyPassiveFront = ctx.nearbyChargingEnemies === 0 && ctx.avgSquadHpRatio >= 0.80;
+  const idleStall = paceTight && healthyPassiveFront && zeroCombatDmg && node.combatProgress <= 0;
   sc -= node.itemsUsed * (ctx.totalTeamHpItems <= 8 ? 2_200 : 750);
-  sc += node.weightedExpGained * (escapeCommitted ? 10 : isFarmNode ? 62 : 28);
+  sc +=
+    node.weightedExpGained *
+    (escapeCommitted ? 6 : isFarmNode ? 62 : paceTight && zeroCombatDmg ? 0 : 28);
+  if (idleStall) {
+    // Explicit turn-waste cost ONLY for healthy squads stalling with zero damage/advance on passive fronts when behind pace
+    sc -= Math.min(9_000, Math.round(Math.max(0.15, ctx.paceRatio - 0.65) * 14_000));
+  }
 
-  // 5) Minimal Tie-Breaker (Objective Progress & Leaf Terrain) + Self-Play Learned Value Function V_theta(s)
+  // Objective Progress & Leaf Terrain + Self-Play Value Function V_theta(s)
   if (escapeCommitted) {
-    sc += node.escapeProgress * 7_500;
-    if (node.policyChain[0] === 'ESCAPE' && node.escapeProgress > 0) sc += 18_000;
+    sc += node.escapeProgress * 16_000;
+    if (node.policyChain[0] === 'ESCAPE' && node.escapeProgress > 0) sc += 22_000;
   } else {
-    sc += node.combatProgress * (timeoutImminent ? 520 : 110);
+    const progW = timeoutImminent ? 520 : paceTight && healthyPassiveFront ? 190 : 110;
+    sc += node.combatProgress * progW;
   }
   sc += endTerrainDefAvg * (urgentFinish ? 15 : 45);
 
@@ -878,8 +896,8 @@ export function verifyPlanMultiSeed(
   bossRushDirective = false,
   escapeTurnsNeeded = 999,
 ): MultiSeedEval {
+  const seedScores: number[] = [];
   let sumScore = 0;
-  let minScore = Infinity;
   let vipDeadCount = 0;
   let vipMinHpRatio = 1;
   let maxAllyDeaths = 0;
@@ -914,12 +932,36 @@ export function verifyPlanMultiSeed(
       escapeMap,
     );
 
+    // Closed-Loop Adaptive Rollout: react to actual Turn-1 RNG outcomes instead of blindly replaying an open-loop chain!
     for (let d = 2; d <= verifyTurns; d++) {
       if (cur.wonTurn > 0 || cur.vipDeadTurn > 0) break;
-      const curOurs = getActableOurs(cur.state.ai, cur.state.controllable).length;
-      const curEnemies = getAliveEnemies(cur.state.ai).length;
+      const curOursList = getActableOurs(cur.state.ai, cur.state.controllable);
+      const curEnemiesList = getAliveEnemies(cur.state.ai);
+      const curOurs = curOursList.length;
+      const curEnemies = curEnemiesList.length;
       if (curOurs === 0 || curEnemies === 0) break;
-      const pid = policyChain[d - 1] ?? (rootId === 'ESCAPE' ? 'ESCAPE' : rootId === 'FARM' ? 'FARM' : 'ASSAULT');
+
+      let pid: PolicyId =
+        policyChain[d - 1] ?? (rootId === 'ESCAPE' ? 'ESCAPE' : rootId === 'FARM' ? 'FARM' : 'ASSAULT');
+      if (escapeCommitted) {
+        pid = 'ESCAPE';
+      } else if (d < verifyTurns) {
+        // Closed-loop adaptation only when >=1 turn remains after adapting so the bailout itself is verified!
+        let curVipHpRatio = 1;
+        let lowHpAllies = 0;
+        for (const os of curOursList) {
+          const o = cur.state.ai.officers[cur.state.ai.units[os].officer];
+          const r = maxHp(o) > 0 ? o.hp / maxHp(o) : 1;
+          if (ctx.isVipSlot(cur.state.ai, cur.state.cs, os) && r < curVipHpRatio) curVipHpRatio = r;
+          if (r < 0.45) lowHpAllies++;
+        }
+        if (curVipHpRatio < 0.55 || lowHpAllies >= 2) {
+          pid = 'REGROUP_HEAL';
+        } else if (curVipHpRatio < 0.72 && (pid === 'ASSAULT' || pid === 'BOSS_STRIKE')) {
+          pid = 'TERRAIN_PHALANX';
+        }
+      }
+
       const pol = makePolicyById(pid, ctx, curEnemies, curOurs);
       const nextPlan = generatePolicyPlan(cur.state, ctx, pol);
       if (nextPlan.actions.length === 0) break;
@@ -927,8 +969,8 @@ export function verifyPlanMultiSeed(
     }
 
     const sc = evaluateBeamNode(cur, ctx, snap, allowEarlyWin, escapeCommitted, bossRushDirective, escapeTurnsNeeded);
+    seedScores.push(sc);
     sumScore += sc;
-    if (sc < minScore) minScore = sc;
     if (cur.vipDeadTurn > 0) vipDeadCount++;
     if (cur.vipMinHpRatio < vipMinHpRatio) vipMinHpRatio = cur.vipMinHpRatio;
     if (cur.deadAllySlots.length > maxAllyDeaths) maxAllyDeaths = cur.deadAllySlots.length;
@@ -937,10 +979,21 @@ export function verifyPlanMultiSeed(
     for (const ds of cur.deadAllySlots) deadSet.add(ds);
   }
 
-  const n = Math.max(1, seeds.length);
-  let score = (sumScore / n) * 0.55 + minScore * 0.45;
+  // Tier-0 Tail Guard + CVaR-25%: keep strict worst-seed guard whenever any seed has an ally death or VIP < 55% HP;
+  // otherwise use CVaR-25% (worst 2 of 9 cliff seeds) to filter single-seed non-lethal RNG noise.
+  const n = Math.max(1, seedScores.length);
+  seedScores.sort((a, b) => a - b);
+  const kTail = maxAllyDeaths > 0 || vipMinHpRatio < 0.70 ? 1 : Math.max(1, Math.floor(n * 0.25));
+  let tailSum = 0;
+  for (let i = 0; i < kTail; i++) tailSum += seedScores[i];
+  const meanScore = sumScore / n;
+  const cvar = tailSum / kTail;
+  let score = meanScore * 0.55 + cvar * 0.45;
+
+  // Tier 0 Lexicographic VIP survival dominance: 0 deaths strictly beats >=1 death, fewer deaths strictly beats more
   if (vipDeadCount > 0) {
-    score = Math.min(score, -5_000_000 - vipDeadCount * 1_000_000);
+    const nonDeadMean = Math.max(-2_000_000, Math.min(500_000, meanScore));
+    score = -5_000_000 - vipDeadCount * 1_500_000 + nonDeadMean * 0.1 + vipMinHpRatio * 20_000;
   }
 
   return {

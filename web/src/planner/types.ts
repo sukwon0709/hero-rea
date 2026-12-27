@@ -140,6 +140,14 @@ export interface BattleContext {
   bossMinDistToSquad: number;
   nearbyChargingEnemies: number;
   nearbyEnemies: number;
+  /** Renewable team HP recovery capacity (HP items + castable HP-heal MP pool). */
+  healPool: number;
+  /** Resource-adaptive marginal value of 1 ally concave HP bar (high at 0 items/healers, lower with deep heal pool). */
+  hpShadowPrice: number;
+  /** Ratio of estimated turns needed to complete objective over remaining turns (0..3+). */
+  paceRatio: number;
+  /** True when turn budget is tight (paceRatio >= 0.85): Tier 1 pace constraint gates out Tier 3 EXP/idle-heal farming. */
+  paceTight: boolean;
   avgSquadHpRatio: number;
   anyUnitCritical: boolean;
   ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number }[];

@@ -232,7 +232,7 @@ function runFinalistVerification(
       task.escapeTurnsNeeded,
     );
   }
-  // Blend 4-turn strategic beam score with Monte Carlo worst-case safety!
+  // Blend 4-turn strategic beam horizon (55%) with 5-9 seed Closed-Loop CVaR verification (45%)
   const beamSc = task.beamScore ?? mc.score;
   const blended =
     mc.vipDeadCount > 0
