@@ -156,6 +156,7 @@ export function runSingleMacroPlayout(
     treasureCollected: false,
   };
   let lastNode: BeamNode | null = null;
+  let maxEscapeProgress = 0;
 
   for (let step = 0; step < maxTurns; step++) {
     const simTurn1Based = ctx.currentTurn1Based + step;
@@ -220,6 +221,7 @@ export function runSingleMacroPlayout(
       progressMap,
       escapeMap,
     );
+    if (next.escapeProgress > maxEscapeProgress) maxEscapeProgress = next.escapeProgress;
     lastNode = next;
     state = next.state;
     meta = next;
@@ -236,7 +238,7 @@ export function runSingleMacroPlayout(
     bossDmgRatio: lastNode?.bossDmgRatio ?? 0,
     expGained: lastNode?.weightedExpGained ?? 0,
     vipMinHpRatio: lastNode?.vipMinHpRatio ?? 1,
-    escapeProgress: lastNode?.escapeProgress ?? 0,
+    escapeProgress: Math.max(maxEscapeProgress, lastNode?.escapeProgress ?? 0),
   };
 }
 

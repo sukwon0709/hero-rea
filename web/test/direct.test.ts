@@ -2098,8 +2098,406 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(macro.directive).toBe('ESCAPE');
     expect(macro.escapeWon).toBe(true);
   });
+
+  it('classifies squad roles dynamically (VIP / BREACHER / BURST_DPS / SUPPORT) and bounds vipSafeEscapeDist', async () => {
+    const { buildBattleContext, buildWorkingState, computeEnemyThreatMaps, distanceMapTo } = await import(
+      '../src/planner/context'
+    );
+    const { makePolicyById } = await import('../src/planner/policy');
+    const { buildSquadRolePlan } = await import('../src/planner/roles');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    learn[24 * 19 + 12] = 1; // band heal
+    const width = 12;
+    const height = 8;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls: number, hp = 1200) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: hp,
+      maxTroops: hp,
+      cls,
+      level: 15,
+      exp: 0,
+      lead: 85,
+      force: 85,
+      intel: 75,
+      mp: 30,
+      flags: 0x20,
+      items: new Array(8).fill(NONE),
+    });
+    const vip = mk(0, 0, '유비', 8, 4, 0, 1000);
+    const cav = mk(1, 1, '관우', 7, 4, 6, 1500);
+    const archer = mk(2, 3, '간옹', 9, 4, 3, 900);
+    const band = mk(3, 4, '미축', 9, 5, 12, 800);
+    const chaser = mk(PLAYER_SLOTS, 60, '추격병', 10, 4, 6, 1200);
+    const bs = {
+      seq: 1,
+      map: 13,
+      turn: 3,
+      turnLimit: 30,
+      width,
+      height,
+      ours: [vip, cav, archer, band],
+      enemies: [chaser],
+      bySlot: new Map([
+        [0, vip],
+        [1, cav],
+        [2, archer],
+        [3, band],
+        [PLAYER_SLOTS, chaser],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, {
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [{ officer: 0, x1: 0, y1: 4, x2: 0, y2: 4, teamBonusExp: 50 }],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: null,
+        hasCombatVictory: false,
+        routVictoryOnly: true,
+        preferredVictory: 'exit',
+      } as never,
+    });
+    const escPol = makePolicyById('ESCAPE', ctx, 1, 4);
+    const threat = computeEnemyThreatMaps(work.ai, [PLAYER_SLOTS]);
+    const rawEsc = distanceMapTo(work.ai, [[0, 4]], 0, false);
+    const rp = buildSquadRolePlan(work, ctx, escPol, [0, 1, 2, 3], [PLAYER_SLOTS], threat, rawEsc);
+    expect(rp.roles.get(0)).toBe('VIP');
+    expect(rp.roles.get(1)).toBe('BREACHER');
+    expect(rp.roles.get(2)).toBe('BURST_DPS');
+    expect(rp.roles.get(3)).toBe('SUPPORT');
+    expect(rp.vipPursuers).toContain(PLAYER_SLOTS);
+    expect(rp.vipSafeEscapeDist).not.toBeNull();
+    // Bounded extra cost ensures safeD stays reasonably proportional to raw distance (no 10x distortion)
+    const rawD = rawEsc[4 * width + 8];
+    const safeD = rp.vipSafeEscapeDist![4 * width + 8];
+    expect(safeD).toBeGreaterThanOrEqual(rawD);
+    expect(safeD).toBeLessThan(rawD * 4);
+  });
+
+  it('supports any-ally (officer=0x400) exit victories in policy, stepFullTurn, and timeout-imminent escape commitment', async () => {
+    const { buildBattleContext, buildWorkingState, distanceMapTo } = await import('../src/planner/context');
+    const { generatePolicyPlan, makePolicyById } = await import('../src/planner/policy');
+    const { createSearchSnapshot, stepFullTurn } = await import('../src/planner/search');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 12;
+    const height = 6;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls = 6) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1200,
+      maxTroops: 1200,
+      cls,
+      level: 15,
+      exp: 0,
+      lead: 85,
+      force: 85,
+      intel: 70,
+      mp: 0,
+      flags: 0x20,
+      items: new Array(8).fill(NONE),
+    });
+    const vip = mk(0, 0, '유비', 10, 3, 0);
+    const runner = mk(1, 1, '조운', 3, 3, 6);
+    const boss = mk(PLAYER_SLOTS, 60, '적장', 11, 5, 0);
+    const bs = {
+      seq: 1,
+      map: 50,
+      turn: 37,
+      turnLimit: 40,
+      width,
+      height,
+      ours: [vip, runner],
+      enemies: [boss],
+      bySlot: new Map([
+        [0, vip],
+        [1, runner],
+        [PLAYER_SLOTS, boss],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, {
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [{ officer: 0x400, x1: 0, y1: 3, x2: 1, y2: 3, teamBonusExp: 0 }],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: 60,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+        preferredVictory: 'combat-team-exp',
+      } as never,
+    });
+    expect(ctx.anyAllyExit).toBe(true);
+    expect(ctx.canUnitTriggerExit(work.ai, work.cs, 1)).toBe(true);
+    const escPol = makePolicyById('ESCAPE', ctx, 1, 2);
+    const plan = generatePolicyPlan(work, ctx, escPol);
+    const runnerAct = plan.actions.find((a) => a.slot === 1)!;
+    // Non-VIP runner steps directly into the 0x400 victory gate (0..1, 3) with immediate victory!
+    expect(runnerAct.destX).toBeLessThanOrEqual(1);
+    expect(runnerAct.destY).toBe(3);
+
+    const escMap = distanceMapTo(work.ai, [[0, 3], [1, 3]], 0, false);
+    const snap = createSearchSnapshot(work, ctx, null, escMap);
+    const stepped = stepFullTurn(
+      work,
+      {
+        rootIndex: 0,
+        depth: 0,
+        policyChain: [],
+        vipMinHpRatio: 1,
+        deadAllySlots: [],
+        allyDeathsT1: 0,
+        itemsUsed: 0,
+        ambushPopped: false,
+        duelTriggered: false,
+        defectTriggered: false,
+        duelBonusExp: 0,
+        treasureCollected: false,
+      },
+      plan.actions,
+      'ESCAPE',
+      ctx,
+      snap,
+      12345,
+      null,
+      escMap,
+    );
+    expect(stepped.wonTurn).toBe(1);
+  });
+
+  it('prioritizes MAP_CHIP gate switches ahead of item treasures and rewards switch activation in stepFullTurn', async () => {
+    const { buildBattleContext, buildWorkingState } = await import('../src/planner/context');
+    const { createSearchSnapshot, evaluateBeamNode, stepFullTurn } = await import('../src/planner/search');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 10;
+    const height = 8;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1200,
+      maxTroops: 1200,
+      cls: 0,
+      level: 15,
+      exp: 0,
+      lead: 85,
+      force: 85,
+      intel: 70,
+      mp: 0,
+      flags: 0x20,
+      items: new Array(8).fill(NONE),
+    });
+    const vip = mk(0, 0, '유비', 2, 4);
+    const foe = mk(PLAYER_SLOTS, 60, '적장', 9, 4);
+    const bs = {
+      seq: 1,
+      map: 51,
+      turn: 2,
+      turnLimit: 40,
+      width,
+      height,
+      ours: [vip],
+      enemies: [foe],
+      bySlot: new Map([
+        [0, vip],
+        [PLAYER_SLOTS, foe],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, {
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [],
+        ambushes: [],
+        treasures: [{ officer: 0x400, x1: 8, y1: 7, x2: 8, y2: 7, itemIds: [8] }],
+        mapSwitches: [{ officer: 0x400, x1: 4, y1: 4, x2: 4, y2: 4 }],
+        victoryOfficer: 60,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+      } as never,
+    });
+    // Switch must be ordered ahead of optional item treasure so units never ignore a locked castle gate
+    expect(ctx.treasures[0].isSwitch).toBe(true);
+    expect(ctx.treasures[0].x).toBe(4);
+    expect(ctx.treasures[0].y).toBe(4);
+
+    const snap = createSearchSnapshot(work, ctx, null, null);
+    const emptyMeta = {
+      rootIndex: 0,
+      depth: 0,
+      policyChain: [] as ('ASSAULT')[],
+      vipMinHpRatio: 1,
+      deadAllySlots: [] as number[],
+      allyDeathsT1: 0,
+      itemsUsed: 0,
+      ambushPopped: false,
+      duelTriggered: false,
+      defectTriggered: false,
+      duelBonusExp: 0,
+      treasureCollected: false,
+    };
+    const swNode = stepFullTurn(
+      work,
+      emptyMeta,
+      [{ slot: 0, destX: 4, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '스위치' }],
+      'ASSAULT',
+      ctx,
+      snap,
+      12345,
+      null,
+      null,
+    );
+    const noSwNode = stepFullTurn(
+      work,
+      emptyMeta,
+      [{ slot: 0, destX: 3, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }],
+      'ASSAULT',
+      ctx,
+      snap,
+      12345,
+      null,
+      null,
+    );
+    expect(swNode.switchActivated).toBe(true);
+    expect(noSwNode.switchActivated).toBe(false);
+    expect(evaluateBeamNode(swNode, ctx, snap, false, false)).toBeGreaterThan(
+      evaluateBeamNode(noSwNode, ctx, snap, false, false) + 15_000,
+    );
+  });
+
+  it('orders ESCAPE convoy cleanly (clearing vanguard -> VIP sprint -> trailing escort) so trailing allies never traffic-jam VIP', async () => {
+    const { buildBattleContext, buildWorkingState, computeEnemyThreatMaps } = await import('../src/planner/context');
+    const { generatePolicyPlan, makePolicyById } = await import('../src/planner/policy');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 12;
+    const height = 5;
+    const terrain = new Uint8Array(width * height).fill(9);
+    for (let x = 0; x < width; x++) terrain[2 * width + x] = 0; // 1-tile bridge along y=2
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls = 0) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1000,
+      maxTroops: 1000,
+      cls,
+      level: 10,
+      exp: 0,
+      lead: 80,
+      force: 80,
+      intel: 70,
+      mp: 0,
+      flags: 0x20,
+      items: new Array(8).fill(NONE),
+    });
+    const vanguard = mk(1, 1, '선봉', 4, 2, 0);
+    const vip = mk(0, 0, '유비', 6, 2, 0);
+    const trailer = mk(2, 2, '후위', 7, 2, 0);
+    const chaser = mk(PLAYER_SLOTS, 60, '추격', 10, 2, 6);
+    const bs = {
+      seq: 1,
+      map: 13,
+      turn: 4,
+      turnLimit: 30,
+      width,
+      height,
+      ours: [vip, vanguard, trailer],
+      enemies: [chaser],
+      bySlot: new Map([
+        [0, vip],
+        [1, vanguard],
+        [2, trailer],
+        [PLAYER_SLOTS, chaser],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, {
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [{ officer: 0, x1: 0, y1: 2, x2: 0, y2: 2, teamBonusExp: 50 }],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: null,
+        hasCombatVictory: false,
+        routVictoryOnly: true,
+        preferredVictory: 'exit',
+      } as never,
+    });
+    const escPol = makePolicyById('ESCAPE', ctx, 1, 3);
+    const threat = computeEnemyThreatMaps(work.ai, [PLAYER_SLOTS]);
+    const plan = generatePolicyPlan(work, ctx, escPol, threat);
+    const vanIdx = plan.actions.findIndex((a) => a.slot === 1);
+    const vipIdx = plan.actions.findIndex((a) => a.slot === 0);
+    const trIdx = plan.actions.findIndex((a) => a.slot === 2);
+    // Vanguard moves first to clear bridge, VIP sprints second, trailing escort moves third (zero traffic jam!)
+    expect(vanIdx).toBeLessThan(vipIdx);
+    expect(vipIdx).toBeLessThan(trIdx);
+    const vipAct = plan.actions[vipIdx];
+    expect(vipAct.destX).toBeLessThan(4);
+  });
 });
-
-
-
-

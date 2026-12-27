@@ -121,6 +121,8 @@ export interface BattleContext {
   sandbagSlot: number;
   escapeCells: Set<number>;
   escapeCoords: [number, number][];
+  /** True when any ally (officer 0x400) can trigger an exit/capture victory zone. */
+  anyAllyExit: boolean;
   ambushCells: Set<number>;
   allRecCoords: [number, number][];
   activeDuels: ActiveDuel[];
@@ -154,6 +156,7 @@ export interface BattleContext {
   currentTurn1Based: number;
   turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[];
   isVipSlot: (ai: AiState, cs: CombatState, slot: number) => boolean;
+  canUnitTriggerExit: (ai: AiState, cs: CombatState, slot: number) => boolean;
   isFarmableSandbag: (ai: AiState, es: number, enemyCount: number, ourCount: number) => boolean;
 }
 
@@ -195,6 +198,7 @@ export interface BeamNode {
   defectTriggered: boolean;
   duelBonusExp: number;
   treasureCollected: boolean;
+  switchActivated?: boolean;
   enemiesKilled: number;
   enemyHpBarsRemoved: number;
   bossDmgRatio: number;

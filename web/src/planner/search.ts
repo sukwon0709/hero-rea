@@ -421,9 +421,16 @@ export function evaluateBeamNode(
   // Exact Scenario Events
   if (node.defectTriggered) sc += 28_000;
   if (node.duelTriggered) sc += 9_500;
+  if (node.switchActivated) sc += 22_000;
   if (node.treasureCollected) sc += 3_500;
   if (node.ambushPopped) {
-    sc -= ctx.nearbyChargingEnemies >= 1 ? 24_000 : paceTight && ctx.paceRatio >= 0.85 ? 2_000 : 6_000;
+    sc -= escapeCommitted
+      ? 2_500
+      : ctx.nearbyChargingEnemies >= 1
+        ? 24_000
+        : paceTight && ctx.paceRatio >= 0.85
+          ? 2_000
+          : 6_000;
   }
 
   // Tier 1 (Turn-Pace Constraint) vs Tier 3 (EXP & Resource Optimization)
@@ -484,6 +491,7 @@ export function stepFullTurn(
     defectTriggered: boolean;
     duelBonusExp: number;
     treasureCollected: boolean;
+    switchActivated?: boolean;
   },
   plan: readonly DirectAction[],
   policyId: PolicyId,
@@ -509,6 +517,7 @@ export function stepFullTurn(
   let defectTriggered = parentMeta.defectTriggered;
   let duelBonusExp = parentMeta.duelBonusExp;
   let treasureCollected = parentMeta.treasureCollected;
+  let switchActivated = Boolean(parentMeta.switchActivated);
 
   const onLeave = (s: number) => {
     unitLeaves(ai, s);
@@ -542,10 +551,11 @@ export function stepFullTurn(
     if (ctx.ambushCells.has(key) && getAliveEnemies(ai).length >= 2) ambushPopped = true;
     for (const tr of ctx.treasures) {
       if (u.x === tr.x && u.y === tr.y && (tr.whoOfficer === null || cs.officerIds?.[u.officer] === tr.whoOfficer)) {
-        treasureCollected = true;
+        if (tr.isSwitch) switchActivated = true;
+        else treasureCollected = true;
       }
     }
-    if (ctx.isVipSlot(ai, cs, act.slot) && ctx.escapeCells.has(key)) {
+    if (ctx.canUnitTriggerExit(ai, cs, act.slot) && ctx.escapeCells.has(key)) {
       wonTurn = turnNum;
       wonByEarlyExit = ctx.hasMultipleVictory;
       return true;
@@ -661,6 +671,7 @@ export function stepFullTurn(
   let weightedExpGained = duelBonusExp;
   let combatProgress = 0;
   let escapeProgress = 0;
+  let bestAnyAllyEscProg = -1e9;
   for (const s of snap.trackedOurs) {
     const u = ai.units[s];
     if (u.status !== Status.Field) continue;
@@ -675,13 +686,21 @@ export function stepFullTurn(
         combatProgress += (d0 - d1) * (isVip ? 0.45 : 1.0);
       }
     }
-    if (escapeMap && isVip) {
+    if (escapeMap && (isVip || ctx.anyAllyExit)) {
       const d0 = snap.initEscapeDist[s];
       const d1 = escapeMap[u.y * ai.width + u.x];
       if (d0 < 0xffff && d1 < 0xffff) {
-        escapeProgress += (d0 - d1) * 4.0;
+        const p = (d0 - d1) * 4.0;
+        if (ctx.anyAllyExit) {
+          if (p > bestAnyAllyEscProg) bestAnyAllyEscProg = p;
+        } else {
+          escapeProgress += p;
+        }
       }
     }
+  }
+  if (ctx.anyAllyExit && bestAnyAllyEscProg > -1e8) {
+    escapeProgress = bestAnyAllyEscProg;
   }
 
   const wonEarlyWhileFarmable =
@@ -709,6 +728,7 @@ export function stepFullTurn(
     defectTriggered,
     duelBonusExp,
     treasureCollected,
+    switchActivated,
     enemiesKilled,
     enemyHpBarsRemoved,
     bossDmgRatio,

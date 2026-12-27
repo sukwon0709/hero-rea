@@ -166,6 +166,17 @@ function computeTurnDistanceMaps(
     leaderDistToEscape = escapeMap[lu.y * ai.width + lu.x];
     const lMove = Math.max(2, movePoints(ai.officers[lu.officer], ai.items));
     if (leaderDistToEscape < 0xffff) escapeTurnsNeeded = Math.ceil(leaderDistToEscape / lMove);
+    if (ctx.anyAllyExit) {
+      for (const s of ourSlots) {
+        const u = ai.units[s];
+        if (u.status !== Status.Field) continue;
+        const d = escapeMap[u.y * ai.width + u.x];
+        if (d >= 0xffff) continue;
+        const mv = Math.max(2, movePoints(ai.officers[u.officer], ai.items));
+        const t = Math.ceil(d / mv);
+        if (t < escapeTurnsNeeded) escapeTurnsNeeded = t;
+      }
+    }
   }
   const escapeReachable = leaderDistToEscape < 0xffff && escapeTurnsNeeded <= Math.max(1, ctx.remTurns);
 
@@ -436,7 +447,7 @@ export function planDirectTurnStage1(
       (ourSlots.length === 1 && enemySlots.length >= 1 && !anyCombatWins) ||
       (ourSlots.length <= 2 && enemySlots.length >= 3 && !anyCombatWins && bossHardToKill) ||
       (!anyCombatWins &&
-        ourSlots.length <= 3 &&
+        (ourSlots.length <= 3 || ctx.anyAllyExit) &&
         ctx.remTurns <= escapeTurnsNeeded + 2 &&
         bossHardToKill));
 
@@ -460,11 +471,12 @@ export function planDirectTurnStage1(
   }
 
   // Only add & search ESCAPE branch when genuinely committed to escaping!
+  let escEntry: RootEntry | null = null;
   if (escapeCommitted && ctx.escapeCoords.length > 0) {
     const escPol = makePolicyById('ESCAPE', ctx, enemySlots.length, ourSlots.length);
     const escPlan = generatePolicyPlan(baseWork, ctx, escPol, baseThreat);
     if (escPlan.actions.length > 0) {
-      const escEntry: RootEntry = {
+      escEntry = {
         policy: escPol,
         actions: escPlan.actions,
         expectedExp: escPlan.expectedExp,
@@ -492,6 +504,9 @@ export function planDirectTurnStage1(
 
   entries.sort((a, b) => (b.beamLeaf?.score ?? -1e12) - (a.beamLeaf?.score ?? -1e12));
   const finalists = entries.slice(0, Math.min(3, entries.length));
+  if (escEntry && !finalists.includes(escEntry)) {
+    finalists[finalists.length - 1] = escEntry;
+  }
   const verifyTurns = Math.min(2, searchDepth);
   const cliffSeeds = [
     ...fullSeeds,
@@ -614,7 +629,7 @@ export function finalizeDirectTurn(
   const needsRescueOrRefine =
     wEval.vipDeadCount > 0 ||
     wEval.vipMinHpRatio < 0.35 ||
-    (wEval.maxAllyDeaths > 0 && wEval.wonRate < 1 && !winner.policy.allowRiskyFinish) ||
+    (wEval.maxAllyDeaths > 0 && wEval.wonRate < 1 && !winner.policy.allowRiskyFinish && !winner.policy.escapeMode) ||
     (wEval.wonRate < 1 && !winner.policy.escapeMode && !winner.policy.farmMode);
   if (needsRescueOrRefine) {
     const rescueSeeds = wEval.vipDeadCount > 0 || wEval.vipMinHpRatio < 0.45 ? cliffSeeds : fullSeeds;
