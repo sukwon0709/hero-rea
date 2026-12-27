@@ -1532,5 +1532,88 @@ describe('DirectAction v3 protocol & executor', () => {
       evaluateBeamNode(escapeNode, ctx, snap, false, false),
     );
   });
+
+  it('produces 100% bit-exact identical results between multi-worker staged verification and sync planDirectTurn', async () => {
+    const {
+      planDirectTurn,
+      planDirectTurnStage1,
+      evaluateFinalistInSession,
+      evaluateFinalistStandalone,
+      finalizeDirectTurn,
+    } = await import('../src/directplanner');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    learn[0 * 19 + 15] = 1;
+    learn[21 * 19 + 12] = 1;
+    learn[24 * 19 + 12] = 1;
+    const width = 12;
+    const height = 10;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls = 0, hp = 900) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: hp,
+      maxTroops: 1000,
+      cls,
+      level: 10,
+      exp: 0,
+      lead: 80,
+      force: 85,
+      intel: 75,
+      mp: 30,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+    const ours = [
+      mk(0, 0, '유비', 2, 5, 0, 820),
+      mk(1, 1, '관우', 4, 4, 6, 950),
+      mk(2, 2, '장비', 4, 6, 6, 950),
+      mk(3, 3, '군악', 3, 5, 12, 700),
+    ];
+    const enemies = [
+      mk(PLAYER_SLOTS, 60, '적장', 7, 5, 6, 950),
+      mk(PLAYER_SLOTS + 1, 61, '적병1', 6, 4, 0, 800),
+      mk(PLAYER_SLOTS + 2, 62, '적병2', 6, 6, 0, 800),
+      mk(PLAYER_SLOTS + 3, 63, '적궁', 8, 5, 3, 700),
+    ];
+    const bySlot = new Map([...ours, ...enemies].map((u) => [u.slot, u]));
+    const bs = {
+      seq: 55,
+      map: 4,
+      turn: 3,
+      turnLimit: 30,
+      width,
+      height,
+      ours,
+      enemies,
+      bySlot,
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const opts = { allowFarm: true, verifySafety: true };
+    const syncRes = planDirectTurn(bs, terrain, opts);
+    const st1 = planDirectTurnStage1(bs, terrain, opts);
+    expect(st1.done).toBe(false);
+    if (!st1.done) {
+      expect(st1.tasks.length).toBeGreaterThanOrEqual(2);
+      // Simulate Worker 0 (cached) + Workers 1..N (standalone) running in parallel
+      const results = st1.tasks.map((task, idx) =>
+        idx === 0 ? evaluateFinalistInSession(st1.session, task) : evaluateFinalistStandalone(bs, terrain, opts, task),
+      );
+      const parallelRes = finalizeDirectTurn(st1.session, results);
+      expect(parallelRes).toEqual(syncRes);
+    }
+  });
 });
+
 
