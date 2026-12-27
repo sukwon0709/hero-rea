@@ -576,7 +576,7 @@ export function computeExpWeights(
       continue;
     }
     let w = 1.0;
-    if (u.slot === bs.leader && (u.level < avgLv + 2 || u.level < 30)) w += 0.55;
+    if (u.slot === bs.leader && (u.level < avgLv + 4 || u.level < 65)) w += 0.55;
     if (u.level < avgLv - 1) w += Math.min(0.45, (avgLv - u.level) * 0.14);
     if ((u.slot === bs.leader || u.officer === 0) && u.level < Math.min(10, avgLv)) {
       w += 0.30;
@@ -843,7 +843,7 @@ export function buildBattleContext(
       if (d < bossMinDistToSquad) bossMinDistToSquad = d;
     }
     bossActivelyCharging =
-      (bu.mode !== AiMode.Hold && bu.mode !== AiMode.Wait && bossMinDistToSquad <= 8) || bossMinDistToSquad <= 5;
+      (bu.mode !== AiMode.Hold && bu.mode !== AiMode.Wait && bossMinDistToSquad <= 8) || bossMinDistToSquad <= 2;
 
     let bossDistMap = distanceMapTo(ai, [[bu.x, bu.y]], ai.units[ourSlots[0]]);
     let dists = ourSlots
@@ -964,7 +964,7 @@ export function buildBattleContext(
     const eu = stAi.units[es];
     if (eu.status !== Status.Field) return false;
     if (hasControlMoraleTacticNow && !(eu.flags & UnitFlag.Confused) && eu.morale > 45) return true;
-    if (hasConfuseTacticNow && eu.morale > 30) return true;
+    if (hasConfuseTacticNow) return true;
     return false;
   };
   const hasFarmTacticNow = hasAllySupportTacticNow || enemySlots.some((es) => canControlFarm(ai, es));

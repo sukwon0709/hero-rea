@@ -399,9 +399,9 @@ try {
       const isLeader = o.index === 0;
       if (!isLeader && o.dyn.level >= 16) continue;
       if (isLeader && o.dyn.level >= 35) continue;
-      const wantBooks = isLeader ? 2 : 1;
+      const wantBooks = isLeader ? 3 : 1;
       const books = o.dyn.items.filter((id) => id >= 0x22 && id <= 0x2a).length;
-      const reserveGold = isLeader ? 50 : 240;
+      const reserveGold = isLeader ? 40 : 240;
       for (let b = books; b < wantBooks && state.progress.money >= fireBookPrice + reserveGold; b++) {
         const free = o.dyn.items.indexOf(0xff);
         if (free < 0) break;
@@ -426,7 +426,10 @@ try {
           (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
         return score(b) - score(a) || b.strength + b.intel - (a.strength + a.intel) || a.index - b.index;
       });
-    return new Set(eligible.slice(0, 12).map((o) => o.index));
+    const cohort = new Set(eligible.slice(0, 10).map((o) => o.index));
+    const leader = roster.find((o) => o.index === 0);
+    if (leader && leader.dyn.level < 99) cohort.add(0);
+    return cohort;
   }
 
   // Optional smart Lv.99 pre-battle formation & promotion/bean prep
@@ -436,7 +439,7 @@ try {
     const origFormation = host.formation.bind(host);
     host.formation = async () => {
       runSmartPrep(g.state);
-      // Concentrated 15-20+ Lv.99 deployment: 2 군악대 + 1-2 수송대 + closest-to-Lv.99 cohort officers,
+      // Concentrated 15-20+ Lv.99 deployment: 2-3 군악대 + 1-2 수송대 + closest-to-Lv.99 cohort officers,
       // immediately rotating Lv.99 officers out!
       const units = g.script.units;
       const fixedOfficers = [];
@@ -453,7 +456,7 @@ try {
         const allRoster = m.rosterOfficers(g.state);
         const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_BAND).length;
         const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_SUPPLY).length;
-        const maxBands = totalSlots >= 8 ? 2 : 1;
+        const maxBands = totalSlots >= 11 ? 3 : totalSlots >= 8 ? 2 : 1;
         const maxSupplies = totalSlots >= 10 ? 2 : 1;
         const pool = allRoster.filter((o) => !fixedSet.has(o.index));
         const byLv99 = (a, b) => {
@@ -472,7 +475,7 @@ try {
         };
         const bandsUnmaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level < 99).sort(byLv99);
         const bandsMaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level >= 99).sort(byLv99);
-        const bands = bandsUnmaxed.length > 0 ? bandsUnmaxed : bandsMaxed.slice(0, 1);
+        const bands = [...bandsUnmaxed, ...bandsMaxed].slice(0, maxBands);
         const supplies = pool.filter((o) => o.dyn.cls === m.CLASS_SUPPLY && o.dyn.level < 99).sort(byLv99);
         const fighters = pool.filter((o) => o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY).sort(byLv99);
 
