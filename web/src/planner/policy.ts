@@ -296,11 +296,11 @@ export function generatePolicyPlan(
   let escapeExtraCost: Uint8Array | undefined;
   if (policy.escapeMode) {
     escapeExtraCost = new Uint8Array(ai.width * ai.height);
-    for (const idx of ctx.ambushCells) escapeExtraCost[idx] = Math.min(8, escapeExtraCost[idx] + 5);
+    for (const idx of ctx.ambushCells) escapeExtraCost[idx] = Math.min(4, escapeExtraCost[idx] + 3);
     for (const es of enemySlots) {
       const eu = ai.units[es];
       if (eu.status !== Status.Field) continue;
-      const rad = Math.min(4, Math.max(2, movePoints(ai.officers[eu.officer], ai.items) - 2));
+      const rad = 2;
       for (let dy = -rad; dy <= rad; dy++) {
         const ey = eu.y + dy;
         if (ey < 0 || ey >= ai.height) continue;
@@ -310,7 +310,7 @@ export function generatePolicyPlan(
           const md = Math.abs(dx) + Math.abs(dy);
           if (md > rad) continue;
           const idx = ey * ai.width + ex;
-          escapeExtraCost[idx] = Math.min(8, escapeExtraCost[idx] + (md <= 1 ? 5 : md <= 2 ? 3 : 1));
+          escapeExtraCost[idx] = Math.min(3, escapeExtraCost[idx] + (md <= 1 ? 2 : 1));
         }
       }
     }
@@ -908,14 +908,14 @@ export function generatePolicyPlan(
           posScore += Math.min(3, nearAllies) * cohW;
         }
 
-        // Map-edge anti-pinning guard (never back ourselves into a map boundary wall with enemies nearby!)
+        // Map-edge anti-pinning guard (never back ourselves into a non-exit map boundary wall with enemies nearby!)
         if (
-          !policy.escapeMode &&
           !isRecTile &&
+          !ctx.escapeCells.has(tidx) &&
           aliveEnemies.length >= 2 &&
           (tx <= 0 || tx >= ai.width - 1 || ty <= 0 || ty >= ai.height - 1)
         ) {
-          posScore -= vip ? 620 : 320;
+          posScore -= vip ? (policy.escapeMode ? 780 : 620) : 320;
         }
 
         // Band `+` cross bonus
@@ -1188,9 +1188,19 @@ export function generatePolicyPlan(
             }
             if (highPrioEnemy) sc += kills ? 340 : 240;
 
+            if (policy.escapeMode && !vip && ctx.leaderSlot !== NONE && ai.units[ctx.leaderSlot]?.status === Status.Field) {
+              const lu = ai.units[ctx.leaderSlot];
+              const dVip = manhattan(eu.x, eu.y, lu.x, lu.y);
+              const vipGd = unitGoalDist ? unitGoalDist[lu.y * ai.width + lu.x] : 0xffff;
+              const foeGd = unitGoalDist ? unitGoalDist[eu.y * ai.width + eu.x] : 0xffff;
+              if (dVip <= 6 && foeGd <= vipGd + 2) {
+                sc += kills ? 650 : 380;
+              }
+            }
+
             if (kills) {
               const winsBattleNow = aliveEnemies.length <= 1 || (es === ctx.bossSlot && !ctx.routVictoryOnly);
-              const thrWithout = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach, new Set([es]));
+              const thrWithout = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach, new Set([es]), threatState.cellEnemyCount);
               const effWithout = thrWithout.totalDmg * (vip ? 1.25 : 1.0) * (thrWithout.attackers >= 2 ? 1.1 : 1.0);
               if (lethalPen > 0 && (winsBattleNow || effWithout < o.hp * lethalRatio)) sc += lethalPen;
               if (vip && (winsBattleNow || thrWithout.attackers === 0)) {
@@ -1313,8 +1323,13 @@ export function generatePolicyPlan(
               });
             }
           } else if (tid <= 20) {
-            if (policy.focusBoss || policy.escapeMode) continue;
+            if (policy.focusBoss) continue;
+            if (policy.escapeMode && (vip || tid > 17)) continue;
             const targets = unitsInRange(ai, u, power | 0x80, tx, ty, false);
+            const escLeader =
+              policy.escapeMode && ctx.leaderSlot !== NONE && ai.units[ctx.leaderSlot]?.status === Status.Field
+                ? ai.units[ctx.leaderSlot]
+                : null;
             for (const es of targets) {
               const eu = ai.units[es];
               const isProt =
@@ -1324,10 +1339,17 @@ export function generatePolicyPlan(
               if (isProt && tid <= 17 && eu.morale <= 30) continue;
               if (policy.farmMode && es === sandbagSlot && tid <= 17 && !ctx.hasAreaHealNow && squadNeedsFarmScratch && !(eu.flags & UnitFlag.Confused)) continue;
               if (tid <= 17 && (eu.flags & UnitFlag.Confused) && !policy.farmMode) continue;
+              if (policy.escapeMode) {
+                if (!escLeader || manhattan(eu.x, eu.y, escLeader.x, escLeader.y) > 6) continue;
+              }
               let sc = posScore + 8 * 22 * wExp - TACTIC_MP[tid] * 1.6;
-              if (!policy.farmMode && tid <= 17 && !(eu.flags & UnitFlag.Confused)) sc += 150;
-              if (!policy.farmMode && tid >= 18 && aliveEnemies.length >= 6) sc -= 160;
-              if (policy.farmMode) sc += 260;
+              if (policy.escapeMode) {
+                sc += 520;
+              } else {
+                if (!policy.farmMode && tid <= 17 && !(eu.flags & UnitFlag.Confused)) sc += 150;
+                if (!policy.farmMode && tid >= 18 && aliveEnemies.length >= 6) sc -= 160;
+                if (policy.farmMode) sc += 260;
+              }
               candidates.push({
                 action: {
                   slot,
