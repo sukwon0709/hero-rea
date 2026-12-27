@@ -1880,7 +1880,226 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(vipAct.destX).toBe(8);
     expect(vipAct.destY).toBe(3);
   });
+
+  it('Phase 1: hpShadowPrice decreases with healPool and paceTight locks out idle EXP heal spam', async () => {
+    const { buildWorkingState, buildBattleContext, computeEnemyThreatMaps } = await import('../src/planner/context');
+    const { evaluateBeamNode, createSearchSnapshot } = await import('../src/planner/search');
+    const { makePolicyById, generatePolicyPlan } = await import('../src/planner/policy');
+    const { maxHp } = await import('../src/engine/battle/rules');
+
+    const width = 12;
+    const height = 8;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    learn[24 * 19 + 14] = 1; // Support caster (cls=14) knows 지원#24 (HP heal)
+    learn[30 * 19 + 14] = 1; // and 광역지원#30
+
+    const vipMaxHp = maxHp({ level: 15, cls: 0 } as never);
+    const healerMaxHp = maxHp({ level: 15, cls: 14 } as never);
+    const mkUnit = (slot: number, officer: number, name: string, x: number, y: number, cls: number, mp: number, hp: number, maxTroops: number) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.Hold,
+      morale: 90,
+      troops: hp,
+      maxTroops,
+      cls,
+      level: 15,
+      exp: 0,
+      lead: 80,
+      force: 75,
+      intel: 80,
+      mp,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+
+    const mkState = (turn: number, turnLimit: number, healerMp: number) => {
+      const vip = mkUnit(0, 0, '유비', 2, 3, 0, 0, Math.floor(vipMaxHp * 0.96), vipMaxHp); // 96% HP (non-emergency scratch)
+      const healer = mkUnit(1, 5, '손건', 2, 4, 14, healerMp, healerMaxHp, healerMaxHp);
+      const enemies = [
+        mkUnit(PLAYER_SLOTS, 40, '보스', 10, 3, 0, 0, vipMaxHp, vipMaxHp),
+        mkUnit(PLAYER_SLOTS + 1, 41, '병사1', 10, 4, 0, 0, vipMaxHp, vipMaxHp),
+        mkUnit(PLAYER_SLOTS + 2, 42, '병사2', 9, 3, 0, 0, vipMaxHp, vipMaxHp),
+        mkUnit(PLAYER_SLOTS + 3, 43, '병사3', 9, 4, 0, 0, vipMaxHp, vipMaxHp),
+      ];
+      return {
+        seq: turn,
+        map: 0,
+        turn,
+        turnLimit,
+        width,
+        height,
+        ours: [vip, healer],
+        enemies,
+        bySlot: new Map([
+          [0, vip],
+          [1, healer],
+          ...enemies.map((e) => [e.slot, e] as const),
+        ]),
+        playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+        leader: 0,
+        learnTable: learn,
+        weather: 0,
+        closeup: true,
+      };
+    };
+
+    const items = () => ({ value: 0, type: 0 });
+    const lowHealBs = mkState(1, 45, 0);
+    const lowWork = buildWorkingState(lowHealBs, terrain, items, 12345);
+    const lowCtx = buildBattleContext(lowHealBs, lowWork, {});
+
+    const richHealBs = mkState(1, 45, 96);
+    const richWork = buildWorkingState(richHealBs, terrain, items, 12345);
+    const richCtx = buildBattleContext(richHealBs, richWork, {});
+    expect(richCtx.healPool).toBeGreaterThan(lowCtx.healPool);
+    expect(richCtx.hpShadowPrice).toBeLessThan(lowCtx.hpShadowPrice);
+
+    // Late turn -> paceTight = true; healer must NOT spam idle heal on 96% HP ally
+    const tightBs = mkState(40, 45, 96);
+    const tightWork = buildWorkingState(tightBs, terrain, items, 12345);
+    const tightCtx = buildBattleContext(tightBs, tightWork, {});
+    expect(tightCtx.paceTight).toBe(true);
+    const pol = makePolicyById('TERRAIN_PHALANX', tightCtx, 4, 2);
+    const threat = computeEnemyThreatMaps(tightWork.ai, [PLAYER_SLOTS, PLAYER_SLOTS + 1, PLAYER_SLOTS + 2, PLAYER_SLOTS + 3]);
+    const plan = generatePolicyPlan(tightWork, tightCtx, pol, threat);
+    const healerAct = plan.actions.find((a) => a.slot === 1)!;
+    expect(healerAct.kind).not.toBe(DirectKind.Tactic);
+
+    // Lexicographic evaluator: under paceTight, advancing leaf beats stagnant idle-EXP leaf
+    const snap = createSearchSnapshot(tightWork, tightCtx, null, null);
+    const idleNode = {
+      state: tightWork,
+      firstActions: [],
+      firstPolicy: 'TERRAIN_PHALANX' as const,
+      policyChain: ['TERRAIN_PHALANX' as const],
+      depth: 2,
+      wonTurn: 0,
+      vipDeadTurn: 0,
+      vipMinHpRatio: 0.96,
+      deadAllySlots: [],
+      allyDeathsT1: 0,
+      enemiesKilled: 0,
+      enemyHpBarsRemoved: 0,
+      bossDmgRatio: 0,
+      weightedExpGained: 120, // huge fake heal EXP
+      itemsUsed: 0,
+      combatProgress: 0,
+      escapeProgress: 0,
+      duelTriggered: false,
+      defectTriggered: false,
+      treasureCollected: false,
+      ambushPopped: false,
+    };
+    const advanceNode = { ...idleNode, weightedExpGained: 0, combatProgress: 8 };
+    expect(evaluateBeamNode(advanceNode, tightCtx, snap, false, false)).toBeGreaterThan(
+      evaluateBeamNode(idleNode, tightCtx, snap, false, false),
+    );
+  });
+
+  it('Phase 1: decideMacroDirective commits to ESCAPE even with <20 enemies when combat kills VIP', async () => {
+    const { buildWorkingState, buildBattleContext, distanceMapTo } = await import('../src/planner/context');
+    const { createSearchSnapshot } = await import('../src/planner/search');
+    const { decideMacroDirective } = await import('../src/planner/macro');
+
+    const width = 12;
+    const height = 8;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 4,
+      y: 3,
+      target: NONE,
+      tx: 4,
+      ty: 3,
+      mode: AiMode.AttackNearest,
+      morale: 80,
+      troops: 260,
+      maxTroops: 800,
+      cls: 0,
+      level: 4,
+      exp: 0,
+      lead: 65,
+      force: 60,
+      intel: 70,
+      mp: 0,
+      flags: 0x20,
+      items: new Array(8).fill(NONE),
+    };
+    // Only 6 strong cavalry enemies (far below old 20-enemy gate), immediately east of 유비 while exit is west at (0,3)
+    const enemies = Array.from({ length: 6 }, (_, i) => ({
+      slot: PLAYER_SLOTS + i,
+      officer: 50 + i,
+      name: `강적${i + 1}`,
+      x: 5 + (i % 2),
+      y: 2 + Math.floor(i / 2),
+      target: NONE,
+      tx: 4,
+      ty: 3,
+      mode: AiMode.AttackNearest,
+      morale: 100,
+      troops: 1200,
+      maxTroops: 1200,
+      cls: 6,
+      level: 12,
+      exp: 0,
+      lead: 85,
+      force: 85,
+      intel: 70,
+      mp: 0,
+      flags: 0x20,
+      items: new Array(8).fill(NONE),
+    }));
+    const bs = {
+      seq: 1,
+      map: 77,
+      turn: 1,
+      turnLimit: 25,
+      width,
+      height,
+      ours: [vip],
+      enemies,
+      bySlot: new Map([[0, vip], ...enemies.map((e) => [e.slot, e] as const)]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, {
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [{ x1: 0, y1: 3, x2: 0, y2: 3 }],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: 50,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+      } as never,
+    });
+    const escMap = distanceMapTo(work.ai, [[0, 3]], 0);
+    const snap = createSearchSnapshot(work, ctx, null, escMap);
+    const macro = decideMacroDirective(bs, work, ctx, snap, true, 2, null, escMap);
+    expect(macro.directive).toBe('ESCAPE');
+    expect(macro.escapeWon).toBe(true);
+  });
 });
+
 
 
 

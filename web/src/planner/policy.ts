@@ -1393,15 +1393,23 @@ export function generatePolicyPlan(
               const ao = ai.officers[au.officer];
               if (!healUseful(hKind, ao, au.morale, (au.flags & UnitFlag.Confused) !== 0)) continue;
               const need = allyNeedsHeal.get(as);
+              const aoHpRatio = ao.hp / Math.max(1, maxHp(ao));
+              const aoConfused = (au.flags & UnitFlag.Confused) !== 0;
               const isEmergency = Boolean(
                 need && (((hKind & 1) && (need.inDanger || need.hpRatio < 0.60)) || ((hKind & 2) && (need.confused || au.morale < 42))),
               );
               if (policy.escapeMode && !isEmergency) continue;
               if (policy.focusBoss && !isBand && !isSupply && !isEmergency) continue;
+              if (ctx.paceTight && !isEmergency) {
+                const hpNeeded = (hKind & 1) !== 0 && aoHpRatio < (isBand || isSupply ? 0.90 : 0.84);
+                const moraleNeeded = (hKind & 2) !== 0 && (aoConfused || au.morale < 78);
+                if (!hpNeeded && !moraleNeeded) continue;
+              }
               if (!policy.farmMode && !isBand && !isSupply && !vip && aliveEnemies.length >= 3 && (hKind & 1) === 0 && !isEmergency && au.morale >= 72) {
                 continue;
               }
-              let sc = posScore + rawExp * (policy.farmMode ? 32 : isBand || isSupply || vip ? 24 : 18) * wExp - TACTIC_MP[tid] * 1.5;
+              const healExpMult = ctx.paceTight ? 6 : policy.farmMode ? 32 : isBand || isSupply || vip ? 24 : 18;
+              let sc = posScore + rawExp * healExpMult * wExp - TACTIC_MP[tid] * 1.5;
               if (need) {
                 if ((hKind & 1) && need.inDanger) sc += ctx.isVipSlot(ai, cs, as) ? 4500 : 1800;
                 else if ((hKind & 1) && need.hpRatio < 0.65) sc += 320 + (1 - need.hpRatio) * 350;
@@ -1410,8 +1418,8 @@ export function generatePolicyPlan(
                 else if (hKind & 2) sc += (100 - au.morale) * 2;
               }
               if (TACTIC_MP[tid] <= 6) sc += 55;
-              if (policy.farmMode && (tid === 21 || tid === 24)) sc += 85;
-              if (policy.farmMode && hKind === 3) sc -= 90;
+              if (!ctx.paceTight && policy.farmMode && (tid === 21 || tid === 24)) sc += 85;
+              if (!ctx.paceTight && policy.farmMode && hKind === 3) sc -= 90;
               candidates.push({
                 action: {
                   slot,
@@ -1442,18 +1450,28 @@ export function generatePolicyPlan(
             for (const as of allies) {
               const au = ai.units[as];
               const ao = ai.officers[au.officer];
-              if (healUseful(hKind, ao, au.morale, (au.flags & UnitFlag.Confused) !== 0)) {
-                usefulCount++;
+              const aoConfused = (au.flags & UnitFlag.Confused) !== 0;
+              if (healUseful(hKind, ao, au.morale, aoConfused)) {
                 const need = allyNeedsHeal.get(as);
-                if (need && (need.inDanger || need.hpRatio < 0.58 || need.confused)) urgentAny = true;
+                const aoHpRatio = ao.hp / Math.max(1, maxHp(ao));
+                const urgent = Boolean(need && (need.inDanger || need.hpRatio < 0.58 || need.confused));
+                if (urgent) urgentAny = true;
                 if ((hKind & 1) && need?.inDanger) dangerSaved += ctx.isVipSlot(ai, cs, as) ? 4500 : 1600;
+                const meaningfulUnderPace =
+                  urgent ||
+                  ((hKind & 1) !== 0 && aoHpRatio < 0.84) ||
+                  ((hKind & 2) !== 0 && (aoConfused || au.morale < 75));
+                if (!ctx.paceTight || meaningfulUnderPace) {
+                  usefulCount++;
+                }
               }
             }
             if (policy.escapeMode && !urgentAny) continue;
             if (policy.focusBoss && !isBand && !isSupply && !urgentAny) continue;
             const canFarmArea =
-              allies.length > 0 && (policy.farmMode || (isSupportCaster && thr.totalDmg === 0));
+              !ctx.paceTight && allies.length > 0 && (policy.farmMode || (isSupportCaster && thr.totalDmg === 0));
             if (usefulCount > 0 || canFarmArea) {
+              const areaExpMult = ctx.paceTight ? 6 : policy.farmMode ? 31 : usefulCount > 0 ? 24 : 22;
               candidates.push({
                 action: {
                   slot,
@@ -1466,7 +1484,7 @@ export function generatePolicyPlan(
                 },
                 score:
                   posScore +
-                  8 * (policy.farmMode ? 31 : usefulCount > 0 ? 24 : 22) * wExp +
+                  8 * areaExpMult * wExp +
                   usefulCount * 55 +
                   dangerSaved -
                   TACTIC_MP[tid] * 1.4 -

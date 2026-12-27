@@ -9,6 +9,7 @@ import {
   attackPower,
   castableTactics,
   defencePower,
+  healKind,
   maxHp,
   maxMp,
   movePoints,
@@ -989,13 +990,56 @@ export function buildBattleContext(
   }
   let hpSum = 0;
   let anyUnitCritical = false;
+  let teamHpHealCasts = 0;
   for (const os of ourSlots) {
-    const o = ai.officers[ai.units[os].officer];
+    const ou = ai.units[os];
+    const o = ai.officers[ou.officer];
     const r = maxHp(o) > 0 ? o.hp / maxHp(o) : 1;
     hpSum += r;
     if (r < (isVipSlot(ai, cs, os) ? 0.65 : 0.48)) anyUnitCritical = true;
+    let minHealMp = 999;
+    for (const tid of castableTactics(o, ou.mp, ai.learn)) {
+      if (tid >= 24 && (healKind(tid) & 1) !== 0 && TACTIC_MP[tid] > 0 && TACTIC_MP[tid] < minHealMp) {
+        minHealMp = TACTIC_MP[tid];
+      }
+    }
+    if (minHealMp < 999) {
+      teamHpHealCasts += Math.min(10, Math.floor(ou.mp / minHealMp));
+    }
   }
   const avgSquadHpRatio = ourSlots.length > 0 ? hpSum / ourSlots.length : 1;
+  const healPool = totalTeamHpItems * 0.75 + teamHpHealCasts * 0.65;
+  // Hold full 9,500 HP preservation when healPool <= 6 (early 0-item battles); decay smoothly toward 6,200 with deep multi-healer MP pools
+  const excessHeal = Math.max(0, healPool - 6);
+  const hpShadowPrice = Math.round(6_200 + 3_300 / (1 + excessHeal / 8));
+
+  // Turn-pace budget (100% general squad-scaled geometric estimate of turns needed vs remaining turns)
+  let estTurnsNeeded = 0;
+  if (enemySlots.length > 0) {
+    const phase2Reserve = !victoryOfficerOnField && ambushList.length > 0 ? 10 : 0;
+    const squadKillRate = Math.max(0.65, ourSlots.length * 0.32);
+    if (bossSlot !== NONE && !intel?.routVictoryOnly) {
+      const blockingFoes = Math.max(0, enemySlots.length - 1);
+      const relevantFoes = Math.min(blockingFoes, 3 + Math.ceil(blockingFoes * 0.45));
+      const travelTurns = bossMinDistToSquad < 999 ? Math.ceil(bossMinDistToSquad / 3.5) : 0;
+      const clearTurns = Math.ceil(relevantFoes / squadKillRate);
+      estTurnsNeeded = Math.max(finishBuffer, travelTurns + 3 + clearTurns) + phase2Reserve;
+    } else {
+      let maxEnemyDist = 0;
+      for (const es of enemySlots) {
+        const eu = ai.units[es];
+        let minD = 999;
+        for (const os of ourSlots) {
+          const d = manhattan(eu.x, eu.y, ai.units[os].x, ai.units[os].y);
+          if (d < minD) minD = d;
+        }
+        if (minD < 999 && minD > maxEnemyDist) maxEnemyDist = minD;
+      }
+      estTurnsNeeded = Math.ceil(maxEnemyDist / 4) + Math.ceil(enemySlots.length / squadKillRate) + phase2Reserve;
+    }
+  }
+  const paceRatio = enemySlots.length > 0 ? estTurnsNeeded / Math.max(1, remTurns) : 0;
+  const paceTight = paceRatio >= 0.72;
 
   return {
     width: ai.width,
@@ -1033,6 +1077,10 @@ export function buildBattleContext(
     bossMinDistToSquad,
     nearbyChargingEnemies,
     nearbyEnemies,
+    healPool,
+    hpShadowPrice,
+    paceRatio,
+    paceTight,
     avgSquadHpRatio,
     anyUnitCritical,
     ambushList,
