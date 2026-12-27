@@ -1,9 +1,9 @@
 // Tactical policy portfolio and single-turn plan generation (shared across roots & beam continuations).
 
-import { DirectKind, executeDirectUnit, type DirectAction } from '../direct';
+import { DirectKind, computeReachGrid, executeDirectUnit, type DirectAction } from '../direct';
 import { onRecoveryTerrain } from '../engine/battle/ai';
 import { healingItemSpec, healUseful, unitLeaves } from '../engine/battle/combat';
-import { neighbour, rangeCells, sideOf, terrainAt, unitAt, unitsInRange } from '../engine/battle/hex';
+import { neighbour, sideOf, terrainAt, unitAt, unitsInRange } from '../engine/battle/hex';
 import {
   attackPower,
   castableTactics,
@@ -44,7 +44,7 @@ import {
   expectedTacticDamage,
   getActableOurs,
   getAliveEnemies,
-  reachableTiles,
+  reachableTilesFromGrid,
 } from './context';
 import {
   manhattan,
@@ -519,6 +519,15 @@ export function generatePolicyPlan(
   const actedSlots = new Set<number>();
   let totalExpectedExp = 0;
   let threatState = initThreat;
+  const reachGridCache = new Map<number, Uint8Array>();
+  const getReachTiles = (slot: number): [number, number][] => {
+    let grid = reachGridCache.get(slot);
+    if (!grid) {
+      grid = computeReachGrid(ai, slot);
+      reachGridCache.set(slot, grid);
+    }
+    return reachableTilesFromGrid(ai, slot, grid);
+  };
   const remainingUnacted = () => ourSlots.filter((s) => !actedSlots.has(s) && ai.units[s].status === Status.Field);
 
   const triggersEarlyEscape = (slot: number, x: number, y: number): boolean => {
@@ -526,17 +535,16 @@ export function generatePolicyPlan(
     return ctx.isVipSlot(ai, cs, slot) && ctx.escapeCells.has(y * ai.width + x);
   };
 
-  const triggersDeferredEndingDuel = (slot: number, x: number, y: number): boolean => {
-    if (policy.focusBoss) return false;
+  const triggersDeferredEndingDuel = (slot: number, x: number, y: number, aliveEnemyCount: number): boolean => {
+    if (policy.focusBoss || ctx.activeDuels.length === 0) return false;
     const oid = cs.officerIds?.[ai.units[slot].officer] ?? -1;
-    const aliveNow = getAliveEnemies(ai);
     for (const d of ctx.activeDuels) {
       const eu = ai.units[d.enemySlot];
       if (eu.status !== Status.Field) continue;
       if (!d.endsBattle) continue;
       const stillFarming = policy.farmMode && ctx.remTurns > ctx.finishBuffer + 1;
       if (d.priority && !stillFarming) continue;
-      const shouldDefer = stillFarming || (policy.protectBoss && aliveNow.length > 1);
+      const shouldDefer = stillFarming || (policy.protectBoss && aliveEnemyCount > 1);
       if (!shouldDefer) continue;
       const aOid = cs.officerIds?.[ai.units[d.allySlot].officer] ?? -1;
       if (oid === aOid && manhattan(x, y, eu.x, eu.y) === 1) return true;
@@ -557,7 +565,7 @@ export function generatePolicyPlan(
       if (au.status !== Status.Field) continue;
       const ao = ai.officers[au.officer];
       const mhp = maxHp(ao);
-      const thr = cellIncomingThreat(ai, au, ao, au.x, au.y, threatState.enemyReach);
+      const thr = cellIncomingThreat(ai, au, ao, au.x, au.y, threatState.enemyReach, undefined, threatState.cellEnemyCount);
       allyNeedsHeal.set(s, {
         missingHp: Math.max(0, mhp - ao.hp),
         hpRatio: mhp > 0 ? ao.hp / mhp : 1,
@@ -575,7 +583,7 @@ export function generatePolicyPlan(
       const wExp = ctx.expWeights.get(slot) ?? 1.0;
       const vip = ctx.isVipSlot(ai, cs, slot);
       const isSoloVip = vip && unacted.length === 1 && ourSlots.length === 1;
-      const tiles = reachableTiles(ai, slot);
+      const tiles = getReachTiles(slot);
       const castable = castableTactics(o, u.mp, ai.learn);
       const atkRange = CLASS_RANGE[o.cls];
       const atk = attackPower(o, u.morale, ai.items);
@@ -769,12 +777,12 @@ export function generatePolicyPlan(
 
       for (const [tx, ty] of tiles) {
         if (triggersEarlyEscape(slot, tx, ty)) continue;
-        if (triggersDeferredEndingDuel(slot, tx, ty)) continue;
+        if (triggersDeferredEndingDuel(slot, tx, ty, aliveEnemies.length)) continue;
 
         const tidx = ty * ai.width + tx;
         const tDef = terrainDefence(ai.terrain[tidx]);
         const isRecTile = onRecoveryTerrain(ai, tx, ty);
-        const thr = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach);
+        const thr = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach, undefined, threatState.cellEnemyCount);
 
         const effThreat = thr.totalDmg * (vip ? 1.25 : 1.0) * (thr.attackers >= 2 ? 1.1 : 1.0);
         const lethalRatio = vip ? (hpRatio < 0.65 ? 0.50 : 0.60) : policy.allowRiskyFinish ? 1.15 : 0.92;
@@ -1597,7 +1605,10 @@ export function generatePolicyPlan(
       if (leftSlot >= PLAYER_SLOTS) enemyDied = true;
     });
     if (enemyDied) {
+      reachGridCache.clear();
       threatState = computeEnemyThreatMaps(ai, getAliveEnemies(ai));
+    } else if (act.kind === DirectKind.Pass) {
+      reachGridCache.clear();
     }
   }
 

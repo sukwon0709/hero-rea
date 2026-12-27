@@ -3,7 +3,7 @@
 import { computeReachGrid } from '../direct';
 import { createAiState, onRecoveryTerrain, type AiState } from '../engine/battle/ai';
 import { healingItemSpec, type CombatState } from '../engine/battle/combat';
-import { floodMove, neighbour, rangeCells, rebuildUnitMap, sideOf, terrainAt, unitAt, type Field } from '../engine/battle/hex';
+import { floodMove, neighbour, rangeOffsetsFor, rebuildUnitMap, sideOf, terrainAt, unitAt, type Field } from '../engine/battle/hex';
 import {
   Rng,
   attackPower,
@@ -228,11 +228,24 @@ export function getActableOurs(ai: AiState, controllable: ReadonlySet<number>): 
   return out;
 }
 
+let threatScratchGrid = new Uint8Array(1024);
+
+const ZERO_THREAT = Object.freeze({
+  totalDmg: 0,
+  maxSingleHit: 0,
+  attackers: 0,
+  hasControlTactic: false,
+});
+
 /** Computes worst-case incoming enemy attack & tactic reach at every map cell. */
 export function computeEnemyThreatMaps(ai: AiState, enemySlots: number[]): ThreatMaps {
   const W = ai.width;
   const H = ai.height;
   const N = W * H;
+  if (threatScratchGrid.length < N) threatScratchGrid = new Uint8Array(N);
+  const grid = threatScratchGrid;
+  const uAt = ai.unitAt;
+  const terr = ai.terrain;
   const enemyReach = new Map<number, ThreatInfo>();
   const cellEnemyCount = new Uint8Array(N);
 
@@ -241,7 +254,6 @@ export function computeEnemyThreatMaps(ai: AiState, enemySlots: number[]): Threa
     if (eu.status !== Status.Field || (eu.flags & UnitFlag.Confused)) continue;
     const eo = ai.officers[eu.officer];
     const atkCells = new Uint8Array(N);
-    const grid = new Uint8Array(N).fill(NONE);
     const mp = eu.mode === AiMode.Hold ? 0 : movePoints(eo, ai.items);
     floodMove(ai, eu, [eu.x, eu.y], grid, { flags: 0, maxCost: mp });
 
@@ -251,6 +263,7 @@ export function computeEnemyThreatMaps(ai: AiState, enemySlots: number[]): Threa
     const elemAoe = [false, false, false];
     let bestTacDmg = 0;
     let maxCtrlPower = -1;
+    let hasElem = false;
     for (const t of castable) {
       if (t <= 14) {
         const e = tdiv(t, 5);
@@ -258,6 +271,7 @@ export function computeEnemyThreatMaps(ai: AiState, enemySlots: number[]): Threa
         const p = TACTIC_POWER[t];
         if (p > elemPower[e]) elemPower[e] = p;
         if (t % 5 >= 3) elemAoe[e] = true;
+        hasElem = true;
         const d = (p * 4 + e + 2) * 100 + (tdiv(eo.level * eo.intel, 50) + eo.intel) * 2;
         if (d > bestTacDmg) bestTacDmg = d;
       } else if (t <= 20) {
@@ -266,44 +280,77 @@ export function computeEnemyThreatMaps(ai: AiState, enemySlots: number[]): Threa
       }
     }
 
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) {
-        const idx = y * W + x;
+    const rtOffs = rt !== NONE ? rangeOffsetsFor(rt, false) : null;
+    const elemOffs: (Int8Array | null)[] = [
+      elemPower[0] >= 0 ? rangeOffsetsFor(elemPower[0] | 0x80, false) : null,
+      elemPower[1] >= 0 ? rangeOffsetsFor(elemPower[1] | 0x80, false) : null,
+      elemPower[2] >= 0 ? rangeOffsetsFor(elemPower[2] | 0x80, false) : null,
+    ];
+    const ctrlOffs = maxCtrlPower >= 0 ? rangeOffsetsFor(maxCtrlPower | 0x80, false) : null;
+
+    const minY = eu.y - mp > 0 ? eu.y - mp : 0;
+    const maxY = eu.y + mp < H ? eu.y + mp : H - 1;
+    const minX = eu.x - mp > 0 ? eu.x - mp : 0;
+    const maxX = eu.x + mp < W ? eu.x + mp : W - 1;
+
+    for (let y = minY; y <= maxY; y++) {
+      const row = y * W;
+      for (let x = minX; x <= maxX; x++) {
+        const idx = row + x;
         if (grid[idx] === NONE) continue;
-        const occ = ai.unitAt[idx];
+        const occ = uAt[idx];
         if (occ !== NONE && occ !== es) continue;
-        if (rt !== NONE) {
-          for (const [cx, cy] of rangeCells(ai, x, y, rt, false)) {
-            atkCells[cy * W + cx] |= 1;
+        if (rtOffs) {
+          for (let k = 0; k < rtOffs.length; k += 2) {
+            const cx = x + rtOffs[k];
+            const cy = y + rtOffs[k + 1];
+            if (cx >= 0 && cy >= 0 && cx < W && cy < H) atkCells[cy * W + cx] |= 1;
           }
         }
-        for (let e = 0; e < 3; e++) {
-          const ep = elemPower[e];
-          if (ep < 0) continue;
-          for (const [cx, cy] of rangeCells(ai, x, y, ep | 0x80, false)) {
-            if (tacticTerrainOk(e, ai.terrain[cy * W + cx])) {
-              atkCells[cy * W + cx] |= 2;
-              if (elemAoe[e]) {
-                for (let d = 0; d < 4; d++) {
-                  const nb = neighbour(ai, cx, cy, d);
-                  if (nb && tacticTerrainOk(e, ai.terrain[nb[1] * W + nb[0]])) {
-                    atkCells[nb[1] * W + nb[0]] |= 2;
-                  }
+        if (hasElem) {
+          for (let e = 0; e < 3; e++) {
+            const eoOffs = elemOffs[e];
+            if (!eoOffs) continue;
+            const aoe = elemAoe[e];
+            for (let k = 0; k < eoOffs.length; k += 2) {
+              const cx = x + eoOffs[k];
+              const cy = y + eoOffs[k + 1];
+              if (cx < 0 || cy < 0 || cx >= W || cy >= H) continue;
+              const cIdx = cy * W + cx;
+              if (tacticTerrainOk(e, terr[cIdx])) {
+                atkCells[cIdx] |= 2;
+                if (aoe) {
+                  if (cy > 0 && tacticTerrainOk(e, terr[cIdx - W])) atkCells[cIdx - W] |= 2;
+                  if (cx + 1 < W && tacticTerrainOk(e, terr[cIdx + 1])) atkCells[cIdx + 1] |= 2;
+                  if (cy + 1 < H && tacticTerrainOk(e, terr[cIdx + W])) atkCells[cIdx + W] |= 2;
+                  if (cx > 0 && tacticTerrainOk(e, terr[cIdx - 1])) atkCells[cIdx - 1] |= 2;
                 }
               }
             }
           }
         }
-        if (maxCtrlPower >= 0) {
-          for (const [cx, cy] of rangeCells(ai, x, y, maxCtrlPower | 0x80, false)) {
-            atkCells[cy * W + cx] |= 4;
+        if (ctrlOffs) {
+          for (let k = 0; k < ctrlOffs.length; k += 2) {
+            const cx = x + ctrlOffs[k];
+            const cy = y + ctrlOffs[k + 1];
+            if (cx >= 0 && cy >= 0 && cx < W && cy < H) atkCells[cy * W + cx] |= 4;
           }
         }
       }
     }
 
-    for (let i = 0; i < N; i++) {
-      if (atkCells[i]) cellEnemyCount[i]++;
+    // Max range radius is 3 (+1 for AoE cardinal splash = 4).
+    const pad = mp + 4;
+    const cMinY = eu.y - pad > 0 ? eu.y - pad : 0;
+    const cMaxY = eu.y + pad < H ? eu.y + pad : H - 1;
+    const cMinX = eu.x - pad > 0 ? eu.x - pad : 0;
+    const cMaxX = eu.x + pad < W ? eu.x + pad : W - 1;
+    for (let y = cMinY; y <= cMaxY; y++) {
+      const row = y * W;
+      for (let x = cMinX; x <= cMaxX; x++) {
+        const i = row + x;
+        if (atkCells[i]) cellEnemyCount[i]++;
+      }
     }
 
     const maxPhysAtk = attackPower(eo, eu.morale, ai.items);
@@ -320,8 +367,10 @@ export function cellIncomingThreat(
   y: number,
   enemyReach: Map<number, ThreatInfo>,
   ignoreSlots?: ReadonlySet<number>,
+  cellEnemyCount?: Uint8Array,
 ): { totalDmg: number; maxSingleHit: number; attackers: number; hasControlTactic: boolean } {
   const idx = y * ai.width + x;
+  if (cellEnemyCount && cellEnemyCount[idx] === 0) return ZERO_THREAT;
   const terr = ai.terrain[idx];
   const def = defencePower(o, u.morale, ai.items);
   let totalDmg = 0;
@@ -364,6 +413,8 @@ export function cellIncomingThreat(
   return { totalDmg, maxSingleHit, attackers, hasControlTactic };
 }
 
+const distBuckets: number[][] = Array.from({ length: 32 }, () => []);
+
 /** Exact moveType-weighted Dijkstra distance map (respects rivers, bridges, castle walls). */
 export function distanceMapTo(
   ai: AiState,
@@ -374,46 +425,84 @@ export function distanceMapTo(
 ): Uint16Array {
   const W = ai.width;
   const H = ai.height;
+  const terr = ai.terrain;
   const dist = new Uint16Array(W * H).fill(0xffff);
   const moveType =
     typeof uOrMoveType === 'number'
       ? uOrMoveType
       : CLASS_MOVE_TYPE[ai.officers[uOrMoveType.officer]?.cls ?? 0] ?? 0;
 
-  const buckets: number[][] = Array.from({ length: 32 }, () => []);
+  for (let i = 0; i < 32; i++) distBuckets[i].length = 0;
   let activeCount = 0;
   for (const [gx, gy] of goals) {
     if (gx < 0 || gy < 0 || gx >= W || gy >= H) continue;
     const gi = gy * W + gx;
     if (dist[gi] === 0) continue;
     dist[gi] = 0;
-    buckets[0].push(gi);
+    distBuckets[0].push(gi);
     activeCount++;
   }
   let curCost = 0;
   while (activeCount > 0 && curCost < 600) {
-    const b = buckets[curCost & 31];
+    const b = distBuckets[curCost & 31];
     while (b.length > 0) {
       const ci = b.pop()!;
       activeCount--;
       if (dist[ci] !== curCost) continue;
+      if (!ignoreImpassable && curCost > 0 && moveCost(moveType, terr[ci]) >= 100) continue;
       const cx = ci % W;
-      const cy = Math.trunc(ci / W);
-      const stepCost = moveCost(moveType, ai.terrain[ci]);
-      if (!ignoreImpassable && curCost > 0 && stepCost >= 100) continue;
-      for (let d = 0; d < 4; d++) {
-        const n = neighbour(ai, cx, cy, d);
-        if (!n) continue;
-        const ni = n[1] * W + n[0];
-        const mc = moveCost(moveType, ai.terrain[ni]);
-        if (!ignoreImpassable && mc >= 100) continue;
-        const baseEdge = mc >= 100 ? 4 : Math.max(1, Math.min(6, mc));
-        const edge = Math.min(30, baseEdge + (extraCost ? extraCost[ni] : 0));
-        const nd = curCost + edge;
-        if (nd < dist[ni]) {
-          dist[ni] = nd;
-          buckets[nd & 31].push(ni);
-          activeCount++;
+      const cy = (ci - cx) / W;
+      // N, E, S, W inlined without closure allocation
+      if (cy > 0) {
+        const ni = ci - W;
+        const mc = moveCost(moveType, terr[ni]);
+        if (ignoreImpassable || mc < 100) {
+          const baseEdge = mc >= 100 ? 4 : mc < 1 ? 1 : mc > 6 ? 6 : mc;
+          const nd = curCost + (extraCost ? Math.min(30, baseEdge + extraCost[ni]) : baseEdge);
+          if (nd < dist[ni]) {
+            dist[ni] = nd;
+            distBuckets[nd & 31].push(ni);
+            activeCount++;
+          }
+        }
+      }
+      if (cx + 1 < W) {
+        const ni = ci + 1;
+        const mc = moveCost(moveType, terr[ni]);
+        if (ignoreImpassable || mc < 100) {
+          const baseEdge = mc >= 100 ? 4 : mc < 1 ? 1 : mc > 6 ? 6 : mc;
+          const nd = curCost + (extraCost ? Math.min(30, baseEdge + extraCost[ni]) : baseEdge);
+          if (nd < dist[ni]) {
+            dist[ni] = nd;
+            distBuckets[nd & 31].push(ni);
+            activeCount++;
+          }
+        }
+      }
+      if (cy + 1 < H) {
+        const ni = ci + W;
+        const mc = moveCost(moveType, terr[ni]);
+        if (ignoreImpassable || mc < 100) {
+          const baseEdge = mc >= 100 ? 4 : mc < 1 ? 1 : mc > 6 ? 6 : mc;
+          const nd = curCost + (extraCost ? Math.min(30, baseEdge + extraCost[ni]) : baseEdge);
+          if (nd < dist[ni]) {
+            dist[ni] = nd;
+            distBuckets[nd & 31].push(ni);
+            activeCount++;
+          }
+        }
+      }
+      if (cx > 0) {
+        const ni = ci - 1;
+        const mc = moveCost(moveType, terr[ni]);
+        if (ignoreImpassable || mc < 100) {
+          const baseEdge = mc >= 100 ? 4 : mc < 1 ? 1 : mc > 6 ? 6 : mc;
+          const nd = curCost + (extraCost ? Math.min(30, baseEdge + extraCost[ni]) : baseEdge);
+          if (nd < dist[ni]) {
+            dist[ni] = nd;
+            distBuckets[nd & 31].push(ni);
+            activeCount++;
+          }
         }
       }
     }
@@ -422,23 +511,36 @@ export function distanceMapTo(
   return dist;
 }
 
-export function reachableTiles(ai: AiState, slot: number): [number, number][] {
+export function reachableTilesFromGrid(ai: AiState, slot: number, grid: Uint8Array): [number, number][] {
   const u = ai.units[slot];
   if (u.status !== Status.Field) return [];
-  const grid = computeReachGrid(ai, slot);
   const out: [number, number][] = [[u.x, u.y]];
   const W = ai.width;
   const H = ai.height;
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
+  const mp = movePoints(ai.officers[u.officer], ai.items);
+  const minY = u.y - mp > 0 ? u.y - mp : 0;
+  const maxY = u.y + mp < H ? u.y + mp : H - 1;
+  const minX = u.x - mp > 0 ? u.x - mp : 0;
+  const maxX = u.x + mp < W ? u.x + mp : W - 1;
+  const uAt = ai.unitAt;
+  for (let y = minY; y <= maxY; y++) {
+    const row = y * W;
+    for (let x = minX; x <= maxX; x++) {
       if (x === u.x && y === u.y) continue;
-      const idx = y * W + x;
-      if (grid[idx] !== NONE && ai.unitAt[idx] === NONE) {
+      const idx = row + x;
+      if (grid[idx] !== NONE && uAt[idx] === NONE) {
         out.push([x, y]);
       }
     }
   }
   return out;
+}
+
+export function reachableTiles(ai: AiState, slot: number): [number, number][] {
+  const u = ai.units[slot];
+  if (u.status !== Status.Field) return [];
+  const grid = computeReachGrid(ai, slot);
+  return reachableTilesFromGrid(ai, slot, grid);
 }
 
 /** Computes officer EXP priority weight (general, level & class based, zero hardcoded IDs). */

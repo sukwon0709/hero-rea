@@ -1127,7 +1127,7 @@ export function rescueOrRefinePlan(
           if (!bAct || !vipTarget || ctx.isVipSlot(ai, cs, bAct.slot)) continue;
           blockerSlot = bAct.slot;
         }
-        const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach);
+        const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach, undefined, baseThreat.cellEnemyCount);
         const ambushPen = ctx.ambushCells.has(k) && aliveEnemies.length >= 2 ? 3500 : 0;
         let vipGeoPen = 0;
         if (vipTarget && !(policy.escapeMode && ctx.escapeCells.has(k))) {
@@ -1216,7 +1216,7 @@ export function rescueOrRefinePlan(
                 for (const [bx, by] of bTiles) {
                   const bk = by * ai.width + bx;
                   if (taken.has(bk)) continue;
-                  const bThr = cellIncomingThreat(ai, bu, bo, bx, by, baseThreat.enemyReach);
+                  const bThr = cellIncomingThreat(ai, bu, bo, bx, by, baseThreat.enemyReach, undefined, baseThreat.cellEnemyCount);
                   const bSc = -bThr.totalDmg * 2 + terrainDefence(ai.terrain[bk]) * 3 - manhattan(bx, by, t.x, t.y) * 15;
                   if (bSc > altSc) {
                     altSc = bSc;
@@ -1390,7 +1390,7 @@ export function rescueOrRefinePlan(
       const k = ty * ai.width + tx;
       if (taken.has(k)) continue;
       if (vipTarget && ctx.hasMultipleVictory && ctx.escapeCells.has(k)) continue;
-      const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach);
+      const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach, undefined, baseThreat.cellEnemyCount);
       if (thr.totalDmg >= o.hp * (vipTarget ? 0.55 : 0.85)) continue;
       const recBonus = onRecoveryTerrain(ai, tx, ty) && hpR < 0.85 ? 420 : 0;
       const sc = -thr.totalDmg * 4.5 + terrainDefence(ai.terrain[k]) * 7 + recBonus;
@@ -1445,7 +1445,7 @@ export function rescueOrRefinePlan(
       for (const [tx, ty] of tiles) {
         const k = ty * ai.width + tx;
         if (taken.has(k)) continue;
-        const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach);
+        const thr = cellIncomingThreat(ai, u, o, tx, ty, baseThreat.enemyReach, undefined, baseThreat.cellEnemyCount);
         const tDef = terrainDefence(ai.terrain[k]);
         for (const es of unitsInRange(ai, u, atkRange, tx, ty, false)) {
           if (policy.protectBoss && es === ctx.bossSlot) continue;

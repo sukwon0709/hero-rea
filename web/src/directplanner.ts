@@ -33,13 +33,18 @@ import {
 } from './planner/search';
 import {
   DEFAULT_ITEM_LOOKUP,
+  type BattleContext,
   type BeamNode,
   type DirectPhase,
   type DirectPlanOptions,
   type DirectPlanResult,
+  type MacroDecision,
   type MacroDirectiveKind,
   type MultiSeedEval,
+  type PolicyId,
+  type SearchSnapshot,
   type TacticalPolicy,
+  type WorkingState,
 } from './planner/types';
 
 export type { DirectPhase, DirectPlanOptions, DirectPlanResult, MacroDirectiveKind };
@@ -85,33 +90,73 @@ export function extractStateValueFeatures(
 // 8. Main Entry Point: Macro Playout + 3-4 Turn Beam Search + V(s) + 5-9 Seed MC
 // ============================================================================
 
-export function planDirectTurn(
-  bs: BattleState,
-  mapTerrain: Uint8Array | null,
-  options: DirectPlanOptions = {},
-): DirectPlanResult {
-  const items = options.items ?? DEFAULT_ITEM_LOOKUP;
-  const verifySafety = options.verifySafety ?? true;
-  const terrain = mapTerrain ?? new Uint8Array(bs.width * bs.height);
+interface RootEntry {
+  policy: TacticalPolicy;
+  actions: DirectAction[];
+  expectedExp: number;
+  sandbagSlot: number;
+  beamLeaf?: BeamNode;
+  rawMcEval?: MultiSeedEval;
+  finalEval?: MultiSeedEval;
+}
 
-  const baseWork = buildWorkingState(bs, terrain, items, 12345 + bs.turn * 97);
-  const { ai, controllable } = baseWork;
-  const ourSlots = getActableOurs(ai, controllable);
-  const enemySlots = getAliveEnemies(ai);
+export interface FinalistVerifyTask {
+  finalistIndex: number;
+  actions: DirectAction[];
+  policyChain: PolicyId[];
+  fullSeeds: number[];
+  cliffSeeds: number[];
+  verifyTurns: number;
+  allowEarlyWin: boolean;
+  escapeCommitted: boolean;
+  bossRushDirective: boolean;
+  escapeTurnsNeeded: number;
+  beamScore: number | null;
+  beamVipDeadTurn: number;
+}
 
-  if (ourSlots.length === 0) {
-    return {
-      actions: [],
-      phase: 'COMBAT',
-      expectedExp: 0,
-      sandbagSlot: NONE,
-      summary: '[직접지휘] 행동 가능 부대 없음',
-    };
-  }
+export interface FinalistVerifyResult {
+  finalistIndex: number;
+  rawMcEval: MultiSeedEval;
+  finalEval: MultiSeedEval;
+}
 
-  const ctx = buildBattleContext(bs, baseWork, options);
+export interface DirectTurnSession {
+  baseWork: WorkingState;
+  ctx: BattleContext;
+  snap: SearchSnapshot;
+  progressMap: Uint16Array | null;
+  escapeMap: Uint16Array | null;
+  entries: RootEntry[];
+  finalists: RootEntry[];
+  searchDepth: number;
+  verifyTurns: number;
+  fullSeeds: number[];
+  cliffSeeds: number[];
+  allowEarlyWin: boolean;
+  escapeCommitted: boolean;
+  bossRushDirective: boolean;
+  escapeTurnsNeeded: number;
+  macro: MacroDecision;
+}
 
-  // Compute exact exit reachability
+export type Stage1Outcome =
+  | { done: true; result: DirectPlanResult }
+  | { done: false; session: DirectTurnSession; tasks: FinalistVerifyTask[] };
+
+function computeTurnDistanceMaps(
+  baseWork: WorkingState,
+  ctx: BattleContext,
+  ourSlots: number[],
+  enemySlots: number[],
+): {
+  escapeMap: Uint16Array | null;
+  leaderDistToEscape: number;
+  escapeTurnsNeeded: number;
+  escapeReachable: boolean;
+  progressMap: Uint16Array | null;
+} {
+  const { ai } = baseWork;
   let escapeMap: Uint16Array | null = null;
   let leaderDistToEscape = 0xffff;
   let escapeTurnsNeeded = 999;
@@ -124,12 +169,8 @@ export function planDirectTurn(
   }
   const escapeReachable = leaderDistToEscape < 0xffff && escapeTurnsNeeded <= Math.max(1, ctx.remTurns);
 
-  const policies = buildPortfolioPolicies(ctx, enemySlots.length, ourSlots.length);
-  const baseThreat = computeEnemyThreatMaps(ai, enemySlots);
-
-  // Shared objective progress distance map
   let progressMap: Uint16Array | null = null;
-  if (ctx.bossSlot !== NONE && ai.units[ctx.bossSlot]?.status === Status.Field) {
+  if (ctx.bossSlot !== NONE && ai.units[ctx.bossSlot]?.status === Status.Field && ourSlots.length > 0) {
     const bu = ai.units[ctx.bossSlot];
     const mt = CLASS_MOVE_TYPE[ai.officers[ai.units[ourSlots[0]].officer]?.cls ?? 0] ?? 0;
     const goals: [number, number][] =
@@ -140,7 +181,7 @@ export function planDirectTurn(
     if (progressMap[ai.units[ourSlots[0]].y * ai.width + ai.units[ourSlots[0]].x] === 0xffff) {
       progressMap = distanceMapTo(ai, goals, mt, true);
     }
-  } else if (enemySlots.length > 0) {
+  } else if (enemySlots.length > 0 && ourSlots.length > 0) {
     const mt = CLASS_MOVE_TYPE[ai.officers[ai.units[ourSlots[0]].officer]?.cls ?? 0] ?? 0;
     const goals: [number, number][] = enemySlots.map((es) => [ai.units[es].x, ai.units[es].y]);
     progressMap = distanceMapTo(ai, goals, mt, false);
@@ -148,16 +189,102 @@ export function planDirectTurn(
       progressMap = distanceMapTo(ai, goals, mt, true);
     }
   }
+  return { escapeMap, leaderDistToEscape, escapeTurnsNeeded, escapeReachable, progressMap };
+}
 
-  interface RootEntry {
-    policy: TacticalPolicy;
-    actions: DirectAction[];
-    expectedExp: number;
-    sandbagSlot: number;
-    beamLeaf?: BeamNode;
-    rawMcEval?: MultiSeedEval;
-    finalEval?: MultiSeedEval;
+function runFinalistVerification(
+  baseWork: WorkingState,
+  ctx: BattleContext,
+  snap: SearchSnapshot,
+  progressMap: Uint16Array | null,
+  escapeMap: Uint16Array | null,
+  task: FinalistVerifyTask,
+): FinalistVerifyResult {
+  let mc = verifyPlanMultiSeed(
+    baseWork,
+    task.actions,
+    task.policyChain,
+    ctx,
+    snap,
+    task.fullSeeds,
+    task.verifyTurns,
+    progressMap,
+    escapeMap,
+    task.allowEarlyWin,
+    task.escapeCommitted,
+    task.bossRushDirective,
+    task.escapeTurnsNeeded,
+  );
+  if (mc.vipDeadCount === 0 && mc.vipMinHpRatio < 0.45) {
+    mc = verifyPlanMultiSeed(
+      baseWork,
+      task.actions,
+      task.policyChain,
+      ctx,
+      snap,
+      task.cliffSeeds,
+      task.verifyTurns,
+      progressMap,
+      escapeMap,
+      task.allowEarlyWin,
+      task.escapeCommitted,
+      task.bossRushDirective,
+      task.escapeTurnsNeeded,
+    );
   }
+  // Blend 4-turn strategic beam score with Monte Carlo worst-case safety!
+  const beamSc = task.beamScore ?? mc.score;
+  const blended =
+    mc.vipDeadCount > 0
+      ? mc.score
+      : task.beamVipDeadTurn > 0
+        ? mc.score - 2_000_000
+        : beamSc * 0.55 + mc.score * 0.45;
+  return {
+    finalistIndex: task.finalistIndex,
+    rawMcEval: mc,
+    finalEval: { ...mc, score: blended },
+  };
+}
+
+/** Stage 0 + Stage 1: macro playout, Turn-1 policy portfolio, and 4-turn real-engine beam search. */
+export function planDirectTurnStage1(
+  bs: BattleState,
+  mapTerrain: Uint8Array | null,
+  options: DirectPlanOptions = {},
+): Stage1Outcome {
+  const items = options.items ?? DEFAULT_ITEM_LOOKUP;
+  const verifySafety = options.verifySafety ?? true;
+  const terrain = mapTerrain ?? new Uint8Array(bs.width * bs.height);
+
+  const baseWork = buildWorkingState(bs, terrain, items, 12345 + bs.turn * 97);
+  const { ai, controllable } = baseWork;
+  const ourSlots = getActableOurs(ai, controllable);
+  const enemySlots = getAliveEnemies(ai);
+
+  if (ourSlots.length === 0) {
+    return {
+      done: true,
+      result: {
+        actions: [],
+        phase: 'COMBAT',
+        expectedExp: 0,
+        sandbagSlot: NONE,
+        summary: '[직접지휘] 행동 가능 부대 없음',
+      },
+    };
+  }
+
+  const ctx = buildBattleContext(bs, baseWork, options);
+  const { escapeMap, escapeTurnsNeeded, escapeReachable, progressMap } = computeTurnDistanceMaps(
+    baseWork,
+    ctx,
+    ourSlots,
+    enemySlots,
+  );
+
+  const policies = buildPortfolioPolicies(ctx, enemySlots.length, ourSlots.length);
+  const baseThreat = computeEnemyThreatMaps(ai, enemySlots);
 
   const seenSigs = new Set<string>();
   const entries: RootEntry[] = [];
@@ -177,11 +304,14 @@ export function planDirectTurn(
 
   if (entries.length === 0) {
     return {
-      actions: [],
-      phase: 'COMBAT',
-      expectedExp: 0,
-      sandbagSlot: NONE,
-      summary: '[직접지휘] 계획 없음',
+      done: true,
+      result: {
+        actions: [],
+        phase: 'COMBAT',
+        expectedExp: 0,
+        sandbagSlot: NONE,
+        summary: '[직접지휘] 계획 없음',
+      },
     };
   }
 
@@ -191,21 +321,27 @@ export function planDirectTurn(
       const escPlan = generatePolicyPlan(baseWork, ctx, escPol, baseThreat);
       if (escPlan.actions.length > 0) {
         return {
-          actions: escPlan.actions,
-          phase: escPol.phase,
-          expectedExp: Math.round(escPlan.expectedExp),
-          sandbagSlot: NONE,
-          summary: `[직접지휘·${escPol.label}] ${escPlan.actions.length}부대 · 예상 +${Math.round(escPlan.expectedExp)} EXP`,
+          done: true,
+          result: {
+            actions: escPlan.actions,
+            phase: escPol.phase,
+            expectedExp: Math.round(escPlan.expectedExp),
+            sandbagSlot: NONE,
+            summary: `[직접지휘·${escPol.label}] ${escPlan.actions.length}부대 · 예상 +${Math.round(escPlan.expectedExp)} EXP`,
+          },
         };
       }
     }
     const chosen = entries[0];
     return {
-      actions: chosen.actions,
-      phase: chosen.policy.phase,
-      expectedExp: Math.round(chosen.expectedExp),
-      sandbagSlot: chosen.sandbagSlot,
-      summary: `[직접지휘·${chosen.policy.label}] ${chosen.actions.length}부대 · 예상 +${Math.round(chosen.expectedExp)} EXP`,
+      done: true,
+      result: {
+        actions: chosen.actions,
+        phase: chosen.policy.phase,
+        expectedExp: Math.round(chosen.expectedExp),
+        sandbagSlot: chosen.sandbagSlot,
+        summary: `[직접지휘·${chosen.policy.label}] ${chosen.actions.length}부대 · 예상 +${Math.round(chosen.expectedExp)} EXP`,
+      },
     };
   }
 
@@ -247,11 +383,10 @@ export function planDirectTurn(
     314159 + bs.turn * 89,
     271828 + bs.turn * 173,
   ];
-  const totalUnits = ourSlots.length + enemySlots.length;
-  const searchDepth = Math.min(totalUnits <= 22 ? 4 : 3, Math.max(2, ctx.remTurns));
+  const searchDepth = Math.min(4, Math.max(2, ctx.remTurns));
   const beamWidth = 4;
 
-  // Stage 1: True 3-4 Turn (6-8 Ply) Real-Engine Beam Search on all combat roots
+  // Stage 1: True 4-Turn (8-Ply) Real-Engine Beam Search on all combat roots
   const combatBeam = runMultiTurnBeam(
     baseWork,
     entries,
@@ -355,8 +490,6 @@ export function planDirectTurn(
     }
   }
 
-  // Stage 2: 5-Seed Monte Carlo Verification on Top 3 Turn-1 finalists
-  // (+4 adaptive extra seeds whenever VIP dips <45% HP to catch rare crit/variance Game Overs!)
   entries.sort((a, b) => (b.beamLeaf?.score ?? -1e12) - (a.beamLeaf?.score ?? -1e12));
   const finalists = entries.slice(0, Math.min(3, entries.length));
   const verifyTurns = Math.min(2, searchDepth);
@@ -368,50 +501,109 @@ export function planDirectTurn(
     919191 + bs.turn * 193,
   ];
 
-  for (const f of finalists) {
-    const chain = f.beamLeaf?.policyChain ?? [f.policy.id];
-    let mc = verifyPlanMultiSeed(
+  const tasks: FinalistVerifyTask[] = finalists.map((f, idx) => ({
+    finalistIndex: idx,
+    actions: f.actions,
+    policyChain: f.beamLeaf?.policyChain ?? [f.policy.id],
+    fullSeeds,
+    cliffSeeds,
+    verifyTurns,
+    allowEarlyWin,
+    escapeCommitted,
+    bossRushDirective,
+    escapeTurnsNeeded,
+    beamScore: f.beamLeaf?.score ?? null,
+    beamVipDeadTurn: f.beamLeaf?.vipDeadTurn ?? 0,
+  }));
+
+  return {
+    done: false,
+    session: {
       baseWork,
-      f.actions,
-      chain,
       ctx,
       snap,
-      fullSeeds,
-      verifyTurns,
       progressMap,
       escapeMap,
+      entries,
+      finalists,
+      searchDepth,
+      verifyTurns,
+      fullSeeds,
+      cliffSeeds,
       allowEarlyWin,
       escapeCommitted,
       bossRushDirective,
       escapeTurnsNeeded,
-    );
-    if (mc.vipDeadCount === 0 && mc.vipMinHpRatio < 0.45) {
-      mc = verifyPlanMultiSeed(
-        baseWork,
-        f.actions,
-        chain,
-        ctx,
-        snap,
-        cliffSeeds,
-        verifyTurns,
-        progressMap,
-        escapeMap,
-        allowEarlyWin,
-        escapeCommitted,
-        bossRushDirective,
-        escapeTurnsNeeded,
-      );
+      macro,
+    },
+    tasks,
+  };
+}
+
+/** Evaluates one Stage 2 finalist using an already-built Stage 1 session (sync & Worker 0). */
+export function evaluateFinalistInSession(
+  session: DirectTurnSession,
+  task: FinalistVerifyTask,
+): FinalistVerifyResult {
+  return runFinalistVerification(
+    session.baseWork,
+    session.ctx,
+    session.snap,
+    session.progressMap,
+    session.escapeMap,
+    task,
+  );
+}
+
+/** Evaluates one Stage 2 finalist in an isolated Web Worker with 100% bit-exact parity. */
+export function evaluateFinalistStandalone(
+  bs: BattleState,
+  mapTerrain: Uint8Array | null,
+  options: DirectPlanOptions,
+  task: FinalistVerifyTask,
+): FinalistVerifyResult {
+  const items = options.items ?? DEFAULT_ITEM_LOOKUP;
+  const terrain = mapTerrain ?? new Uint8Array(bs.width * bs.height);
+  const baseWork = buildWorkingState(bs, terrain, items, 12345 + bs.turn * 97);
+  const { ai, controllable } = baseWork;
+  const ourSlots = getActableOurs(ai, controllable);
+  const enemySlots = getAliveEnemies(ai);
+  const ctx = buildBattleContext(bs, baseWork, options);
+  const { escapeMap, progressMap } = computeTurnDistanceMaps(baseWork, ctx, ourSlots, enemySlots);
+  const snap = createSearchSnapshot(baseWork, ctx, progressMap, escapeMap);
+  return runFinalistVerification(baseWork, ctx, snap, progressMap, escapeMap, task);
+}
+
+/** Stage 3: combines Stage 2 finalist scores, runs per-unit rescue/refinement + CRN gate, returns final plan. */
+export function finalizeDirectTurn(
+  session: DirectTurnSession,
+  results: readonly FinalistVerifyResult[],
+): DirectPlanResult {
+  const {
+    baseWork,
+    ctx,
+    snap,
+    progressMap,
+    escapeMap,
+    entries,
+    finalists,
+    searchDepth,
+    verifyTurns,
+    fullSeeds,
+    cliffSeeds,
+    allowEarlyWin,
+    escapeCommitted,
+    bossRushDirective,
+    escapeTurnsNeeded,
+    macro,
+  } = session;
+
+  for (const r of results) {
+    const f = finalists[r.finalistIndex];
+    if (f) {
+      f.rawMcEval = r.rawMcEval;
+      f.finalEval = r.finalEval;
     }
-    // Blend 4-turn strategic beam score with Monte Carlo worst-case safety!
-    const beamSc = f.beamLeaf?.score ?? mc.score;
-    const blended =
-      mc.vipDeadCount > 0
-        ? mc.score
-        : (f.beamLeaf?.vipDeadTurn ?? 0) > 0
-          ? mc.score - 2_000_000
-          : beamSc * 0.55 + mc.score * 0.45;
-    f.rawMcEval = mc;
-    f.finalEval = { ...mc, score: blended };
   }
   finalists.sort((a, b) => (b.finalEval?.score ?? -1e12) - (a.finalEval?.score ?? -1e12));
   let winner = finalists[0];
@@ -456,7 +648,7 @@ export function planDirectTurn(
           };
         }
       } else if (refined.evalRes.vipDeadCount === 0) {
-        // Anti-myopia CRN gate: compare winner vs refined on the EXACT same 3-4 turn beam RNG!
+        // Anti-myopia CRN gate: compare winner vs refined on the EXACT same 4-turn beam RNG!
         const refBeam = runMultiTurnBeam(
           baseWork,
           [{ policy: winner.policy, actions: refined.actions }],
@@ -509,4 +701,15 @@ export function planDirectTurn(
     sandbagSlot: winner.sandbagSlot,
     summary: `[직접지휘·${winner.policy.label}] ${winner.actions.length}부대 · ${searchDepth}턴빔탐색(${entries.length}안·${fullSeeds.length}시드)${macroSuffix}${valueSuffix} · 예상 +${finalExp} EXP`,
   };
+}
+
+export function planDirectTurn(
+  bs: BattleState,
+  mapTerrain: Uint8Array | null,
+  options: DirectPlanOptions = {},
+): DirectPlanResult {
+  const st1 = planDirectTurnStage1(bs, mapTerrain, options);
+  if (st1.done) return st1.result;
+  const results = st1.tasks.map((task) => evaluateFinalistInSession(st1.session, task));
+  return finalizeDirectTurn(st1.session, results);
 }
