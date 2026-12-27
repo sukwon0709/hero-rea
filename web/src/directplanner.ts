@@ -383,7 +383,7 @@ export function planDirectTurnStage1(
     314159 + bs.turn * 89,
     271828 + bs.turn * 173,
   ];
-  const searchDepth = Math.min(4, Math.max(2, ctx.remTurns));
+  const searchDepth = ctx.remTurns === 0 ? 1 : Math.min(4, Math.max(2, ctx.remTurns));
   const beamWidth = 4;
 
   // Stage 1: True 4-Turn (8-Ply) Real-Engine Beam Search on all combat roots

@@ -38,7 +38,7 @@ const seeds = String(args.seeds ?? '101,202,303,404,505,606,707,808,909,1111,131
   .split(',')
   .map((s) => Number(s.trim()))
   .filter((n) => Number.isFinite(n));
-const preps = String(args.preps ?? 'casual,none')
+const preps = String(args.preps ?? 'none')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);

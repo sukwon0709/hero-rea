@@ -294,7 +294,7 @@ export function decideMacroDirective(
     return lastMacroCache.decision;
   }
 
-  const maxPlayoutTurns = Math.min(16, Math.max(6, ctx.remTurns));
+  const maxPlayoutTurns = ctx.remTurns < 6 ? Math.max(1, ctx.remTurns + 1) : Math.min(16, ctx.remTurns);
   const macroSeed = 54321 + bs.turn * 67;
   const combatRes = runSingleMacroPlayout(
     baseWork,
