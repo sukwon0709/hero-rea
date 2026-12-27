@@ -584,6 +584,25 @@ export function generatePolicyPlan(
     if (unacted.length === 0) break;
     const aliveEnemies = getAliveEnemies(ai);
 
+    // Combat squad centroid (non-Band/non-Supply) so mobile support packs follow the frontline instead of freezing at spawn
+    let combatAnchorX = 0;
+    let combatAnchorY = 0;
+    let combatAnchorCnt = 0;
+    for (const s of ourSlots) {
+      const au = ai.units[s];
+      if (au.status !== Status.Field) continue;
+      const ao = ai.officers[au.officer];
+      if (ao.cls === CLASS_BAND || ao.cls === CLASS_SUPPLY) continue;
+      const w = ctx.isVipSlot(ai, cs, s) ? 2 : 1;
+      combatAnchorX += au.x * w;
+      combatAnchorY += au.y * w;
+      combatAnchorCnt += w;
+    }
+    const combatAnchor =
+      combatAnchorCnt > 0
+        ? { x: Math.round(combatAnchorX / combatAnchorCnt), y: Math.round(combatAnchorY / combatAnchorCnt) }
+        : null;
+
     // Precompute ally healing needs once per step
     const allyNeedsHeal = new Map<number, { missingHp: number; hpRatio: number; confused: boolean; inDanger: boolean }>();
     for (let s = 0; s < PLAYER_SLOTS; s++) {
@@ -623,6 +642,13 @@ export function generatePolicyPlan(
         vip && policy.escapeMode && !ctx.anyAllyExit && escapeRolePlan?.vipSafeEscapeDist
           ? escapeRolePlan.vipSafeEscapeDist
           : getGoalDistForUnit(u);
+      const supportLaggingBehind =
+        (isBand || isSupply) &&
+        bandSlots.size > 0 &&
+        !policy.farmMode &&
+        !policy.escapeMode &&
+        combatAnchor !== null &&
+        manhattan(u.x, u.y, combatAnchor.x, combatAnchor.y) > 5;
       const myDistGoal = unitGoalDist ? unitGoalDist[u.y * ai.width + u.x] : 0;
       const vipEscort = vip && !policy.escapeMode ? getVipEscort(u, unitGoalDist) : null;
       const sandbagDist = policy.farmMode ? getSandbagDist(u) : null;
@@ -1000,8 +1026,15 @@ export function generatePolicyPlan(
           posScore -= vip ? (policy.escapeMode ? 780 : 620) : 320;
         }
 
-        // Band `+` cross bonus
-        posScore += bandBonusAt(tx, ty);
+        // Band `+` cross bonus (scaled down if lagging >5 tiles behind combat frontline without advancing!)
+        if (supportLaggingBehind && combatAnchor) {
+          const dFrontPrev = manhattan(u.x, u.y, combatAnchor.x, combatAnchor.y);
+          const dFrontNow = manhattan(tx, ty, combatAnchor.x, combatAnchor.y);
+          posScore += (dFrontPrev - dFrontNow) * 145;
+          posScore += Math.round(bandBonusAt(tx, ty) * (dFrontNow < dFrontPrev ? 0.85 : 0.2));
+        } else {
+          posScore += bandBonusAt(tx, ty);
+        }
 
         // REGROUP_HEAL cohesive withdrawal & full-map recovery-village shuttle (never scatter radially!)
         if (policy.kiteMode && aliveEnemies.length > 0 && (nearAllies >= 1 || ourSlots.length <= 2)) {
@@ -1095,7 +1128,7 @@ export function generatePolicyPlan(
           else if (dPrev > 5) posScore += (dPrev - dNow) * 55;
         } else if (policy.marchWeight > 0 && unitGoalDist && unitGoalDist[tidx] < 0xffff && myDistGoal < 0xffff) {
           const prog = myDistGoal - unitGoalDist[tidx];
-          const supportHold = (isBand || isSupply) && bandSlots.size > 0 && !policy.escapeMode;
+          const supportHold = (isBand || isSupply) && bandSlots.size > 0 && !policy.escapeMode && !supportLaggingBehind;
           const mw = matchesZeroEnemyAmbush
             ? 260
             : blocksZeroEnemyAmbush

@@ -2500,4 +2500,81 @@ describe('DirectAction v3 protocol & executor', () => {
     const vipAct = plan.actions[vipIdx];
     expect(vipAct.destX).toBeLessThan(4);
   });
+
+  it('marches lagging Band/Supply + cross toward combat frontline instead of anchoring at spawn', async () => {
+    const { buildWorkingState, buildBattleContext, computeEnemyThreatMaps } = await import('../src/planner/context');
+    const { generatePolicyPlan, makePolicyById } = await import('../src/planner/policy');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 22;
+    const height = 10;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls: number) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 1400,
+      maxTroops: 1400,
+      cls,
+      level: 25,
+      exp: 0,
+      lead: 80,
+      force: 75,
+      intel: 80,
+      mp: 40,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+    // 2x2 Band/Supply + cross at spawn (1,4)..(2,5) while VIP & fighter are 12 tiles ahead at (14,4)..(15,4)
+    const vip = mk(0, 0, '유비', 14, 4, 0);
+    const fighter = mk(1, 1, '관우', 15, 4, 6);
+    const band1 = mk(2, 10, '군악1', 1, 4, 12);
+    const band2 = mk(3, 11, '군악2', 2, 5, 12);
+    const sup1 = mk(4, 12, '수송1', 2, 4, 18);
+    const sup2 = mk(5, 13, '수송2', 1, 5, 18);
+    const foe = mk(PLAYER_SLOTS, 60, '적장', 19, 4, 0);
+    const bs = {
+      seq: 1,
+      map: 0,
+      turn: 10,
+      turnLimit: 35,
+      width,
+      height,
+      ours: [vip, fighter, band1, band2, sup1, sup2],
+      enemies: [foe],
+      bySlot: new Map([
+        [0, vip],
+        [1, fighter],
+        [2, band1],
+        [3, band2],
+        [4, sup1],
+        [5, sup2],
+        [PLAYER_SLOTS, foe],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, { allowFarm: false });
+    const pol = makePolicyById('ASSAULT', ctx, 1, 6);
+    const threat = computeEnemyThreatMaps(work.ai, [PLAYER_SLOTS]);
+    const plan = generatePolicyPlan(work, ctx, pol, threat);
+    // All 4 lagging Band/Supply units must advance eastward toward the combat frontline!
+    for (const s of [2, 3, 4, 5]) {
+      const act = plan.actions.find((a) => a.slot === s);
+      expect(act).toBeDefined();
+      const origX = bs.bySlot.get(s)!.x;
+      expect(act!.destX).toBeGreaterThan(origX);
+    }
+  });
 });
