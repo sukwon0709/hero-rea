@@ -5,7 +5,8 @@
 //   - planner/types.ts   : shared interfaces & helpers
 //   - planner/context.ts : working-state simulation, threat maps, pathfinding, BattleContext
 //   - planner/policy.ts  : tactical policy portfolio & single-turn plan generation
-//   - planner/search.ts  : 3-4 turn beam search, V(s) leaf evaluation, 5-9 seed MC, per-unit refinement
+//   - planner/search.ts  : 3-4 turn beam search, V(s) leaf evaluation, 5-9 seed MC verification
+//   - planner/lns.ts     : Stage 3 Large Neighborhood Search (LNS) per-unit & 2-unit joint optimizer
 //   - planner/macro.ts   : reinforcement-aware full-battle fast macro playout
 
 import { type DirectAction } from './direct';
@@ -21,13 +22,13 @@ import {
   getActableOurs,
   getAliveEnemies,
 } from './planner/context';
+import { optimizeTurnWithLNS } from './planner/lns';
 import { decideMacroDirective } from './planner/macro';
 import { actionSignature, buildPortfolioPolicies, generatePolicyPlan, makePolicyById } from './planner/policy';
 import {
   createSearchSnapshot,
   evaluateBeamNode,
   extractNodeValueFeatures,
-  rescueOrRefinePlan,
   runMultiTurnBeam,
   verifyPlanMultiSeed,
 } from './planner/search';
@@ -623,7 +624,7 @@ export function finalizeDirectTurn(
   finalists.sort((a, b) => (b.finalEval?.score ?? -1e12) - (a.finalEval?.score ?? -1e12));
   let winner = finalists[0];
 
-  // Stage 3: Per-Unit 5-9 Seed Emergency Rescue or Policy-Crossover Coordinate Descent
+  // Stage 3: Large Neighborhood Search (LNS) Per-Unit & 2-Unit Joint Optimizer (5-9 Seed MC + 4-Turn CRN Gate)
   const wEval = winner.finalEval!;
   const winChain = winner.beamLeaf?.policyChain ?? [winner.policy.id];
   const needsRescueOrRefine =
@@ -634,7 +635,7 @@ export function finalizeDirectTurn(
   if (needsRescueOrRefine) {
     const rescueSeeds = wEval.vipDeadCount > 0 || wEval.vipMinHpRatio < 0.45 ? cliffSeeds : fullSeeds;
     const portfolioPlans = entries.map((e) => e.actions);
-    const refined = rescueOrRefinePlan(
+    const refined = optimizeTurnWithLNS(
       baseWork,
       winner.actions,
       wEval,
@@ -655,10 +656,11 @@ export function finalizeDirectTurn(
     );
     if (refined.changed) {
       if (refined.isEmergency) {
-        if (refined.evalRes.score > wEval.score) {
+        if (refined.evalRes.vipDeadCount < wEval.vipDeadCount || refined.evalRes.score > wEval.score) {
           winner = {
             ...winner,
             actions: refined.actions,
+            rawMcEval: refined.evalRes,
             finalEval: refined.evalRes,
           };
         }

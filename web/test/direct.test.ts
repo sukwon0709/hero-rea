@@ -2577,4 +2577,343 @@ describe('DirectAction v3 protocol & executor', () => {
       expect(act!.destX).toBeGreaterThan(origX);
     }
   });
+
+  it('resolveExecutionOrder topologically orders vacate chains and rejects mutual swap deadlocks', async () => {
+    const { buildWorkingState } = await import('../src/planner/context');
+    const { resolveExecutionOrder } = await import('../src/planner/lns');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 8;
+    const height = 6;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 800,
+      maxTroops: 800,
+      cls: 0,
+      level: 10,
+      exp: 0,
+      lead: 80,
+      force: 80,
+      intel: 70,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+    const u0 = mk(0, 0, '유비', 2, 2);
+    const u1 = mk(1, 1, '관우', 3, 2);
+    const u2 = mk(2, 2, '장비', 4, 2);
+    const bs = {
+      seq: 1,
+      map: 0,
+      turn: 0,
+      turnLimit: 20,
+      width,
+      height,
+      ours: [u0, u1, u2],
+      enemies: [],
+      bySlot: new Map([
+        [0, u0],
+        [1, u1],
+        [2, u2],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const work = buildWorkingState(bs, terrain, () => ({ value: 0, type: 0 }), 12345);
+
+    // Chain vacate: u0 -> (3,2), u1 -> (4,2), u2 -> (5,2) given in reversed order [u0, u1, u2]
+    const chain = resolveExecutionOrder(work.ai, [
+      { slot: 0, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: 'a' },
+      { slot: 1, destX: 4, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: 'b' },
+      { slot: 2, destX: 5, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: 'c' },
+    ]);
+    expect(chain).not.toBeNull();
+    expect(chain!.map((a) => a.slot)).toEqual([2, 1, 0]);
+
+    // Mutual swap deadlock: u0 -> (3,2) and u1 -> (2,2) cannot execute in Classic DOS
+    const swap = resolveExecutionOrder(work.ai, [
+      { slot: 0, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: 'a' },
+      { slot: 1, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: 'b' },
+    ]);
+    expect(swap).toBeNull();
+  });
+
+  it('LNS emergency joint optimizer coordinates 2-ally focus-fire kill to save trapped VIP', async () => {
+    const { buildWorkingState, buildBattleContext } = await import('../src/planner/context');
+    const { createSearchSnapshot, verifyPlanMultiSeed } = await import('../src/planner/search');
+    const { makePolicyById } = await import('../src/planner/policy');
+    const { optimizeTurnWithLNS } = await import('../src/planner/lns');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 9;
+    const height = 7;
+    // Surround VIP at (1,1) with impassable cliff (terrain=3) except (2,1) where killer stands
+    const terrain = new Uint8Array(width * height).fill(0);
+    for (const [x, y] of [
+      [0, 0],
+      [1, 0],
+      [2, 0],
+      [0, 1],
+      [0, 2],
+      [1, 2],
+    ]) {
+      terrain[y * width + x] = 3; // cliff (impassable for all move types)
+    }
+    const mk = (
+      slot: number,
+      officer: number,
+      name: string,
+      x: number,
+      y: number,
+      cls: number,
+      troops: number,
+      maxT: number,
+      level: number,
+      force: number,
+      lead: number,
+    ) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 95,
+      troops,
+      maxTroops: maxT,
+      cls,
+      level,
+      exp: 0,
+      lead,
+      force,
+      intel: 60,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+    // VIP trapped at (1,1) with 120 HP; enemy killer at (2,1) with 520 HP (1 ally deals ~320, so BOTH must attack!)
+    const vip = mk(0, 0, '유비', 1, 1, 0, 120, 800, 5, 65, 65);
+    const a1 = mk(1, 1, '관우', 2, 2, 6, 1100, 1100, 14, 92, 90);
+    const a2 = mk(2, 2, '장비', 3, 1, 6, 1100, 1100, 14, 92, 88);
+    const killer = mk(PLAYER_SLOTS, 60, '강적', 2, 1, 6, 520, 1000, 12, 95, 85);
+    const bs = {
+      seq: 1,
+      map: 0,
+      turn: 3,
+      turnLimit: 25,
+      width,
+      height,
+      ours: [vip, a1, a2],
+      enemies: [killer],
+      bySlot: new Map([
+        [0, vip],
+        [1, a1],
+        [2, a2],
+        [PLAYER_SLOTS, killer],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, { allowFarm: false });
+    const snap = createSearchSnapshot(work, ctx, null, null);
+    const pol = makePolicyById('TERRAIN_PHALANX', ctx, 1, 3);
+    const seeds = [111, 222, 333];
+
+    // Baseline plan where both allies passively wait -> killer kills trapped VIP on all seeds!
+    const badActs = [
+      { slot: 0, destX: 1, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 2, destX: 3, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+    const baseEval = verifyPlanMultiSeed(work, badActs, ['TERRAIN_PHALANX'], ctx, snap, seeds, 1, null, null, true, false);
+    expect(baseEval.vipDeadCount).toBeGreaterThan(0);
+
+    const res = optimizeTurnWithLNS(
+      work,
+      badActs,
+      baseEval,
+      pol,
+      ['TERRAIN_PHALANX'],
+      ctx,
+      snap,
+      seeds,
+      1,
+      null,
+      null,
+      true,
+      false,
+    );
+    expect(res.changed).toBe(true);
+    expect(res.evalRes.vipDeadCount).toBe(0);
+    const attackers = res.actions.filter((a) => a.kind === DirectKind.Attack && a.target === PLAYER_SLOTS);
+    expect(attackers.length).toBe(2);
+  });
+
+  it('LNS emergency joint optimizer neutralizes lethal killer via Confuse (#15) when physical kill is impossible', async () => {
+    const { buildWorkingState, buildBattleContext } = await import('../src/planner/context');
+    const { createSearchSnapshot, verifyPlanMultiSeed } = await import('../src/planner/search');
+    const { makePolicyById } = await import('../src/planner/policy');
+    const { optimizeTurnWithLNS } = await import('../src/planner/lns');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    // Strategist class 11 learns tactic 15 (Confuse) at level 1
+    learn[15 * 19 + 11] = 1;
+    const width = 9;
+    const height = 7;
+    const terrain = new Uint8Array(width * height).fill(0);
+    for (const [x, y] of [
+      [0, 0],
+      [1, 0],
+      [2, 0],
+      [0, 1],
+      [0, 2],
+      [1, 2],
+    ]) {
+      terrain[y * width + x] = 3; // cliff (impassable for all move types)
+    }
+    const vip = {
+      slot: 0,
+      officer: 0,
+      name: '유비',
+      x: 1,
+      y: 1,
+      target: NONE,
+      tx: 1,
+      ty: 1,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 100,
+      maxTroops: 800,
+      cls: 0,
+      level: 5,
+      exp: 0,
+      lead: 65,
+      force: 65,
+      intel: 60,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const strat = {
+      slot: 1,
+      officer: 10,
+      name: '책사',
+      x: 4,
+      y: 1,
+      target: NONE,
+      tx: 4,
+      ty: 1,
+      mode: AiMode.AttackNearest,
+      morale: 95,
+      troops: 900,
+      maxTroops: 900,
+      cls: 11,
+      level: 25,
+      exp: 0,
+      lead: 75,
+      force: 55,
+      intel: 99,
+      mp: 40,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    // High-HP low-intel brute at (2,1) who cannot be killed in 1 hit, but Confuse #15 shuts him down!
+    const brute = {
+      slot: PLAYER_SLOTS,
+      officer: 60,
+      name: '맹장',
+      x: 2,
+      y: 1,
+      target: NONE,
+      tx: 2,
+      ty: 1,
+      mode: AiMode.AttackNearest,
+      morale: 100,
+      troops: 1800,
+      maxTroops: 1800,
+      cls: 6,
+      level: 5,
+      exp: 0,
+      lead: 10,
+      force: 98,
+      intel: 10,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    };
+    const bs = {
+      seq: 1,
+      map: 0,
+      turn: 3,
+      turnLimit: 25,
+      width,
+      height,
+      ours: [vip, strat],
+      enemies: [brute],
+      bySlot: new Map([
+        [0, vip],
+        [1, strat],
+        [PLAYER_SLOTS, brute],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, { allowFarm: false });
+    const snap = createSearchSnapshot(work, ctx, null, null);
+    const pol = makePolicyById('TERRAIN_PHALANX', ctx, 1, 2);
+    const seeds = [111, 222, 333];
+
+    const badActs = [
+      { slot: 0, destX: 1, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 4, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+    const baseEval = verifyPlanMultiSeed(work, badActs, ['TERRAIN_PHALANX'], ctx, snap, seeds, 1, null, null, true, false);
+    expect(baseEval.vipDeadCount).toBe(3);
+
+    const res = optimizeTurnWithLNS(
+      work,
+      badActs,
+      baseEval,
+      pol,
+      ['TERRAIN_PHALANX'],
+      ctx,
+      snap,
+      seeds,
+      1,
+      null,
+      null,
+      true,
+      false,
+    );
+    expect(res.changed).toBe(true);
+    expect(res.evalRes.vipDeadCount).toBeLessThan(baseEval.vipDeadCount);
+    const stratAct = res.actions.find((a) => a.slot === 1)!;
+    expect(stratAct.kind).toBe(DirectKind.Tactic);
+    expect(stratAct.id).toBe(15);
+    expect(stratAct.target).toBe(PLAYER_SLOTS);
+  });
 });
+
