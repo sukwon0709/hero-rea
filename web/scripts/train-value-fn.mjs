@@ -42,7 +42,7 @@ const preps = String(args.preps ?? 'none')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
-const maxBattles = Number(args['max-battles'] ?? 18);
+const maxBattles = Number(args['max-battles'] ?? 48);
 const concurrency = Math.max(1, Number(args.concurrency ?? 6));
 
 function runWorker(prep, seed, outFile) {
