@@ -46,6 +46,7 @@ import {
   getAliveEnemies,
   reachableTilesFromGrid,
 } from './context';
+import { buildSquadRolePlan } from './roles';
 import {
   manhattan,
   tdiv,
@@ -530,9 +531,34 @@ export function generatePolicyPlan(
   };
   const remainingUnacted = () => ourSlots.filter((s) => !actedSlots.has(s) && ai.units[s].status === Status.Field);
 
+  const escapeRolePlan = policy.escapeMode
+    ? buildSquadRolePlan(
+        work,
+        ctx,
+        policy,
+        ourSlots,
+        enemySlots,
+        threatState,
+        ctx.leaderSlot !== NONE && ai.units[ctx.leaderSlot]?.status === Status.Field
+          ? getGoalDistForUnit(ai.units[ctx.leaderSlot])
+          : null,
+      )
+    : null;
+  const switchDistCache = new Map<string, Uint16Array>();
+  const getSwitchDist = (unit: Unit, sx: number, sy: number): Uint16Array => {
+    const mt = CLASS_MOVE_TYPE[ai.officers[unit.officer]?.cls ?? 0] ?? 0;
+    const key = `${mt}:${sx},${sy}`;
+    let m = switchDistCache.get(key);
+    if (!m) {
+      m = distanceMapTo(ai, [[sx, sy]], mt, false);
+      switchDistCache.set(key, m);
+    }
+    return m;
+  };
+
   const triggersEarlyEscape = (slot: number, x: number, y: number): boolean => {
     if (policy.escapeMode || !ctx.hasMultipleVictory) return false;
-    return ctx.isVipSlot(ai, cs, slot) && ctx.escapeCells.has(y * ai.width + x);
+    return ctx.canUnitTriggerExit(ai, cs, slot) && ctx.escapeCells.has(y * ai.width + x);
   };
 
   const triggersDeferredEndingDuel = (slot: number, x: number, y: number, aliveEnemyCount: number): boolean => {
@@ -582,6 +608,7 @@ export function generatePolicyPlan(
       const o = ai.officers[u.officer];
       const wExp = ctx.expWeights.get(slot) ?? 1.0;
       const vip = ctx.isVipSlot(ai, cs, slot);
+      const canTriggerExit = ctx.canUnitTriggerExit(ai, cs, slot);
       const isSoloVip = vip && unacted.length === 1 && ourSlots.length === 1;
       const tiles = getReachTiles(slot);
       const castable = castableTactics(o, u.mp, ai.learn);
@@ -592,7 +619,10 @@ export function generatePolicyPlan(
       const isSupportCaster = isBand || isSupply || o.cls === 15;
       const isCounterClass = CLASS_ATTACK_TYPE[o.cls] === 0;
       const hpRatio = maxHp(o) > 0 ? o.hp / maxHp(o) : 1;
-      const unitGoalDist = getGoalDistForUnit(u);
+      const unitGoalDist =
+        vip && policy.escapeMode && !ctx.anyAllyExit && escapeRolePlan?.vipSafeEscapeDist
+          ? escapeRolePlan.vipSafeEscapeDist
+          : getGoalDistForUnit(u);
       const myDistGoal = unitGoalDist ? unitGoalDist[u.y * ai.width + u.x] : 0;
       const vipEscort = vip && !policy.escapeMode ? getVipEscort(u, unitGoalDist) : null;
       const sandbagDist = policy.farmMode ? getSandbagDist(u) : null;
@@ -773,6 +803,10 @@ export function generatePolicyPlan(
 
       const isBaiter = policy.baitOneMode && slot === baitSlot;
       const myBaitDist = isBaiter && baitEdgeDist ? baitEdgeDist[u.y * ai.width + u.x] : 0xffff;
+      const leaderForZoc =
+        policy.escapeMode && ctx.leaderSlot !== NONE && ai.units[ctx.leaderSlot]?.status === Status.Field
+          ? ai.units[ctx.leaderSlot]
+          : null;
       const candidates: ScoredCandidate[] = [];
 
       for (const [tx, ty] of tiles) {
@@ -784,12 +818,44 @@ export function generatePolicyPlan(
         const isRecTile = onRecoveryTerrain(ai, tx, ty);
         const thr = cellIncomingThreat(ai, u, o, tx, ty, threatState.enemyReach, undefined, threatState.cellEnemyCount);
 
+        let isZocIntercept = false;
+        if (
+          policy.escapeMode &&
+          !vip &&
+          !ctx.anyAllyExit &&
+          leaderForZoc &&
+          escapeRolePlan &&
+          escapeRolePlan.vipPursuers.length > 0 &&
+          manhattan(tx, ty, leaderForZoc.x, leaderForZoc.y) <= 5
+        ) {
+          for (const ps of escapeRolePlan.vipPursuers) {
+            const pu = ai.units[ps];
+            if (pu.status !== Status.Field) continue;
+            const dMe = manhattan(tx, ty, pu.x, pu.y);
+            if (dMe === 1 && dMe < manhattan(leaderForZoc.x, leaderForZoc.y, pu.x, pu.y)) {
+              isZocIntercept = true;
+              break;
+            }
+          }
+        }
+
         const effThreat = thr.totalDmg * (vip ? 1.25 : 1.0) * (thr.attackers >= 2 ? 1.1 : 1.0);
-        const lethalRatio = vip ? (hpRatio < 0.65 ? 0.50 : 0.60) : policy.allowRiskyFinish ? 1.15 : 0.92;
+        const lethalRatio = vip
+          ? policy.escapeMode
+            ? hpRatio < 0.50
+              ? 0.65
+              : 0.85
+            : hpRatio < 0.65
+              ? 0.50
+              : 0.60
+          : policy.allowRiskyFinish
+            ? 1.15
+            : 0.92;
         const safeAfterHit = o.hp - effThreat;
+        const vipSingleMult = policy.escapeMode ? 1.20 : 1.75;
         const isLethalTile =
           effThreat >= o.hp * lethalRatio ||
-          (vip && thr.maxSingleHit * 1.75 >= o.hp) ||
+          (vip && thr.maxSingleHit * vipSingleMult >= o.hp) ||
           (vip && u.morale < 35 && (thr.attackers > 0 || thr.hasControlTactic));
 
         let posScore = 0;
@@ -798,14 +864,16 @@ export function generatePolicyPlan(
         if (isLethalTile) {
           lethalPen = vip
             ? 14000 + effThreat * 4
-            : policy.allowRiskyFinish
-              ? 380 + effThreat * 0.4
-              : 4500 + effThreat * 2;
+            : policy.escapeMode && isZocIntercept
+              ? Math.round((4500 + effThreat * 2) * 0.15)
+              : policy.allowRiskyFinish
+                ? 380 + effThreat * 0.4
+                : 4500 + effThreat * 2;
           posScore -= lethalPen;
         } else {
           if (vip && thr.hasControlTactic) posScore -= hpRatio < 0.6 ? 1500 : 650;
           if (vip && thr.attackers >= 2) {
-            vipThreatPen = 2400 + (thr.attackers - 2) * 900;
+            vipThreatPen = policy.escapeMode ? 900 + (thr.attackers - 2) * 450 : 2400 + (thr.attackers - 2) * 900;
             posScore -= vipThreatPen;
           } else if (vip && thr.attackers >= 1 && ourSlots.length >= 3 && !policy.escapeMode) {
             vipThreatPen = 1150;
@@ -813,7 +881,7 @@ export function generatePolicyPlan(
           }
 
           if (thr.totalDmg > 0) {
-            const dmgMul = vip ? 0.65 : isBand || isSupply ? 0.45 : isBaiter ? 0.12 : policy.threatWeight;
+            const dmgMul = vip ? (policy.escapeMode ? 0.35 : 0.65) : isBand || isSupply ? 0.45 : isBaiter ? 0.12 : policy.threatWeight;
             posScore -= thr.totalDmg * dmgMul;
             if (!vip && thr.attackers >= 2) {
               const extraAtk = thr.attackers - 1;
@@ -840,6 +908,10 @@ export function generatePolicyPlan(
             if (policy.baitOneMode && !isBaiter) posScore += 460;
             if (!policy.focusBoss && hpRatio < (vip ? 0.68 : 0.45)) posScore += 240;
           }
+        }
+
+        if (isZocIntercept && policy.escapeMode) {
+          posScore += 1450;
         }
 
         // Surgical BAIT_ONE geometry: baiter marches toward single-pull edge; squad stages 2-3 tiles behind baiter!
@@ -882,7 +954,7 @@ export function generatePolicyPlan(
           const activeWave = ctx.nearbyChargingEnemies >= 1;
           posScore -= policy.escapeMode ? (vip ? 60 : 2400) : vip ? 2800 : activeWave ? 1800 : 320;
         }
-        if (!vip && ctx.escapeCells.has(tidx)) posScore -= 6000;
+        if (!canTriggerExit && ctx.escapeCells.has(tidx)) posScore -= 6000;
         if (
           ctx.treasures.some(
             (tr) => tr.isSwitch && tr.whoOfficer !== null && tr.whoOfficer !== myOfficer && tr.x === tx && tr.y === ty,
@@ -1006,7 +1078,7 @@ export function generatePolicyPlan(
               posScore -= vipFrontPen;
             }
           }
-        } else if (policy.escapeMode && !vip && ctx.leaderSlot !== NONE && ai.units[ctx.leaderSlot].status === Status.Field) {
+        } else if (policy.escapeMode && !vip && !ctx.anyAllyExit && ctx.leaderSlot !== NONE && ai.units[ctx.leaderSlot].status === Status.Field) {
           const lu = ai.units[ctx.leaderSlot];
           const dPrev = manhattan(u.x, u.y, lu.x, lu.y);
           const dNow = manhattan(tx, ty, lu.x, lu.y);
@@ -1029,7 +1101,7 @@ export function generatePolicyPlan(
             : blocksZeroEnemyAmbush
               ? 0
               : policy.escapeMode
-                ? vip
+                ? vip || ctx.anyAllyExit
                   ? 360
                   : 130
                 : supportHold
@@ -1046,15 +1118,18 @@ export function generatePolicyPlan(
           posScore += prog * mw;
         }
 
-        if (policy.escapeMode && vip && ctx.escapeCells.has(tidx)) posScore += 15000;
+        if (policy.escapeMode && canTriggerExit && ctx.escapeCells.has(tidx)) posScore += 15000;
 
-        // Treasure pickup & MAP_CHIP switch (drawbridge / castle gate trigger)
+        // Treasure pickup & MAP_CHIP switch (drawbridge / castle gate trigger, Dijkstra-guided around walls!)
         if (myTreasure && tx === myTreasure.x && ty === myTreasure.y && safeAfterHit > 0) {
           posScore += mySwitchReady ? 6000 : myTreasure.isSwitch ? 120 : 520;
         } else if (mySwitchReady && myTreasure && !policy.escapeMode) {
-          const dPrev = manhattan(u.x, u.y, myTreasure.x, myTreasure.y);
-          const dNow = manhattan(tx, ty, myTreasure.x, myTreasure.y);
-          if (dNow < dPrev && safeAfterHit > o.hp * (vip ? 0.45 : 0.3)) posScore += (dPrev - dNow) * 260;
+          const swMap = getSwitchDist(u, myTreasure.x, myTreasure.y);
+          const dPrev = swMap[u.y * ai.width + u.x];
+          const dNow = swMap[tidx];
+          if (dPrev < 0xffff && dNow < dPrev && safeAfterHit > o.hp * (vip ? 0.45 : 0.3)) {
+            posScore += (dPrev - dNow) * 260;
+          }
         } else if (myTreasure && !myTreasure.isSwitch && !vip && !isBand && !isSupply && !policy.kiteMode && !policy.escapeMode && manhattan(u.x, u.y, myTreasure.x, myTreasure.y) <= 6) {
           const dPrev = manhattan(u.x, u.y, myTreasure.x, myTreasure.y);
           const dNow = manhattan(tx, ty, myTreasure.x, myTreasure.y);
@@ -1622,7 +1697,7 @@ export function generatePolicyPlan(
           : 0xffff;
       const destGoalDist = unitGoalDist ? unitGoalDist[best.action.destY * ai.width + best.action.destX] : 0xffff;
       const vipImmediateExit =
-        vip && policy.escapeMode && ctx.escapeCells.has(best.action.destY * ai.width + best.action.destX);
+        canTriggerExit && policy.escapeMode && ctx.escapeCells.has(best.action.destY * ai.width + best.action.destX);
       const vacatingAmbushCorridor =
         aliveEnemies.length === 0 &&
         ctx.ambushList.length > 0 &&
@@ -1632,20 +1707,33 @@ export function generatePolicyPlan(
           const dy = u.y < az.y1 ? az.y1 - u.y : u.y > az.y2 ? u.y - az.y2 : 0;
           return dx + dy <= 2;
         });
-      if (vipImmediateExit) orderPrio += 35_000;
-      else if (vacatingAmbushCorridor) orderPrio = 25_000;
-      else if (best.action.kind === DirectKind.Item && best.score >= 1200) orderPrio += 5000;
-      else if (best.action.kind === DirectKind.Tactic && best.action.id >= 21 && best.score >= 1400) orderPrio += 4800;
-      else if (
+      const vipMoveNow =
+        leaderNow?.status === Status.Field ? movePoints(ai.officers[leaderNow.officer], ai.items) : 4;
+      const blockingVipCone =
         policy.escapeMode &&
         !vip &&
+        !ctx.anyAllyExit &&
+        leaderNow?.status === Status.Field &&
         myDistGoal < 0xffff &&
         vipDistNow < 0xffff &&
         myDistGoal < vipDistNow &&
-        destGoalDist < myDistGoal
-      ) {
-        orderPrio = 20_000 - Math.min(4000, myDistGoal * 30);
-      } else if (vipThreatenedNow && best.action.kind === DirectKind.Wait) orderPrio += 3800;
+        manhattan(u.x, u.y, leaderNow.x, leaderNow.y) <= vipMoveNow + 2 &&
+        (destGoalDist < myDistGoal || best.action.destX !== u.x || best.action.destY !== u.y);
+      const clearingBlockerForVip =
+        policy.escapeMode &&
+        !vip &&
+        !ctx.anyAllyExit &&
+        leaderNow?.status === Status.Field &&
+        best.killsTarget &&
+        manhattan(u.x, u.y, leaderNow.x, leaderNow.y) <= vipMoveNow + 3;
+      if (vipImmediateExit) orderPrio += 35_000;
+      else if (vacatingAmbushCorridor) orderPrio = 25_000;
+      else if (clearingBlockerForVip) orderPrio = 24_500;
+      else if (blockingVipCone) orderPrio = 24_000 - Math.min(2500, myDistGoal * 15);
+      else if (policy.escapeMode && vip && !ctx.anyAllyExit) orderPrio = 19_000;
+      else if (best.action.kind === DirectKind.Item && best.score >= 1200) orderPrio += 5000;
+      else if (best.action.kind === DirectKind.Tactic && best.action.id >= 21 && best.score >= 1400) orderPrio += 4800;
+      else if (vipThreatenedNow && best.action.kind === DirectKind.Wait) orderPrio += 3800;
       else if (policy.farmMode && best.action.kind === DirectKind.Tactic && (best.action.id === 21 || best.action.id === 24)) orderPrio += 1500;
       else if (best.isChipSetup && !policy.focusBoss) orderPrio += 1200;
       else if (best.killsTarget) orderPrio += 650 + Math.round(wExp * 260);

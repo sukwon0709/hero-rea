@@ -697,8 +697,12 @@ export function buildBattleContext(
 
   const escapeCells = new Set<number>();
   const escapeCoords: [number, number][] = [];
+  let anyAllyExit = false;
+  const exitOfficers = new Set<number>();
   if (intel?.exits) {
     for (const z of intel.exits) {
+      if (z.officer === 0x400) anyAllyExit = true;
+      else exitOfficers.add(z.officer);
       for (let y = z.y1; y <= z.y2; y++) {
         for (let x = z.x1; x <= z.x2; x++) {
           if (x >= 0 && y >= 0 && x < ai.width && y < ai.height) {
@@ -709,6 +713,15 @@ export function buildBattleContext(
       }
     }
   }
+  const canUnitTriggerExit = (stAi: AiState, stCs: CombatState, slot: number): boolean => {
+    if (escapeCells.size === 0) return false;
+    if (anyAllyExit) return slot < PLAYER_SLOTS;
+    if (isVipSlot(stAi, stCs, slot)) return true;
+    const u = stAi.units[slot];
+    if (!u || u.status !== Status.Field) return false;
+    const oid = stCs.officerIds?.[u.officer] ?? -1;
+    return exitOfficers.has(oid);
+  };
   const hasMultipleVictory = Boolean(intel?.hasCombatVictory && escapeCoords.length > 0 && intel?.preferredVictory !== 'exit');
 
   const activeDuels: ActiveDuel[] = [];
@@ -766,22 +779,23 @@ export function buildBattleContext(
     }
   }
 
+  // Always place MAP_CHIP gate/bridge switches BEFORE optional item treasures so units never ignore a locked castle gate!
   const treasures: TreasureTarget[] = [];
-  if (intel?.treasures) {
-    for (const tr of intel.treasures) {
-      const tx = Math.trunc((tr.x1 + tr.x2) / 2);
-      const ty = Math.trunc((tr.y1 + tr.y2) / 2);
-      if (tx >= 0 && ty >= 0 && tx < ai.width && ty < ai.height) {
-        treasures.push({ x: tx, y: ty, whoOfficer: tr.officer === 0x400 ? null : tr.officer });
-      }
-    }
-  }
   if (intel?.mapSwitches) {
     for (const sw of intel.mapSwitches) {
       const tx = Math.trunc((sw.x1 + sw.x2) / 2);
       const ty = Math.trunc((sw.y1 + sw.y2) / 2);
       if (tx >= 0 && ty >= 0 && tx < ai.width && ty < ai.height) {
         treasures.push({ x: tx, y: ty, whoOfficer: sw.officer === 0x400 ? null : sw.officer, isSwitch: true });
+      }
+    }
+  }
+  if (intel?.treasures) {
+    for (const tr of intel.treasures) {
+      const tx = Math.trunc((tr.x1 + tr.x2) / 2);
+      const ty = Math.trunc((tr.y1 + tr.y2) / 2);
+      if (tx >= 0 && ty >= 0 && tx < ai.width && ty < ai.height) {
+        treasures.push({ x: tx, y: ty, whoOfficer: tr.officer === 0x400 ? null : tr.officer });
       }
     }
   }
@@ -1058,6 +1072,7 @@ export function buildBattleContext(
     sandbagSlot,
     escapeCells,
     escapeCoords,
+    anyAllyExit,
     ambushCells,
     allRecCoords,
     activeDuels,
@@ -1087,6 +1102,7 @@ export function buildBattleContext(
     currentTurn1Based,
     turnReinforcements,
     isVipSlot,
+    canUnitTriggerExit,
     isFarmableSandbag,
   };
 }
