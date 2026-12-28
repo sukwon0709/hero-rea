@@ -1,0 +1,18 @@
+[package]
+name = "hero-planner"
+version = "0.1.0"
+edition = "2021"
+description = "100% bit-exact MAIN.EXE battle simulator and unit-level RHEA/search planner (native + wasm32)"
+
+[lib]
+name = "hero_planner"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

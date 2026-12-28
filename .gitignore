@@ -6,3 +6,5 @@ GAME/
 *.R3S
 *.EXE
 *.COM
+rust/target/
+node_modules/

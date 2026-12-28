@@ -1,0 +1,777 @@
+//! Full-turn MAIN.EXE simulation stepper + clean Lexicographic evaluator.
+
+use crate::engine::ai::*;
+use crate::engine::combat::*;
+use crate::engine::hex::*;
+use crate::engine::rules::*;
+use crate::engine::types::*;
+use crate::planner::context::*;
+
+#[derive(Clone, Debug)]
+pub struct RolloutState {
+    pub sim: SimState,
+    pub depth: u8,
+    pub won_turn: u8,
+    pub won_by_early_exit: bool,
+    pub vip_dead_turn: u8,
+    pub vip_min_hp_ratio: f32,
+    pub dead_ally_mask: u16,
+    pub ally_deaths_t1: u8,
+    pub items_used: u16,
+    pub tactic_books_used: u16,
+    pub duel_triggered: bool,
+    pub defect_triggered: bool,
+    pub switch_activated: bool,
+    pub treasure_collected: bool,
+    pub ambush_popped: bool,
+    pub duel_bonus_exp: i32,
+    pub enemies_killed: i32,
+    pub enemy_hp_bars_removed: f32,
+    pub boss_dmg_ratio: f32,
+    pub weighted_exp_gained: f32,
+    pub combat_progress: i32,
+    pub escape_progress: i32,
+    pub end_avg_hp_ratio: f32,
+    pub end_terrain_def_avg: f32,
+    pub concave_hp_sum: f32,
+    pub score: f64,
+}
+
+impl RolloutState {
+    pub fn from_root(sim: SimState, ctx: &BattleCtx) -> Self {
+        let mut vip_min = 1.0f32;
+        for &s in &ctx.tracked_ours {
+            if ctx.is_vip(s) && sim.units[s as usize].status == status::FIELD {
+                let o = sim.officer_of(s);
+                let mh = max_hp(o).max(1) as f32;
+                vip_min = vip_min.min((o.hp as f32) / mh);
+            }
+        }
+        Self {
+            sim,
+            depth: 0,
+            won_turn: 0,
+            won_by_early_exit: false,
+            vip_dead_turn: 0,
+            vip_min_hp_ratio: vip_min,
+            dead_ally_mask: 0,
+            ally_deaths_t1: 0,
+            items_used: 0,
+            tactic_books_used: 0,
+            duel_triggered: false,
+            defect_triggered: false,
+            switch_activated: false,
+            treasure_collected: false,
+            ambush_popped: false,
+            duel_bonus_exp: 0,
+            enemies_killed: 0,
+            enemy_hp_bars_removed: 0.0,
+            boss_dmg_ratio: 0.0,
+            weighted_exp_gained: 0.0,
+            combat_progress: 0,
+            escape_progress: 0,
+            end_avg_hp_ratio: ctx.avg_squad_hp_ratio,
+            end_terrain_def_avg: 0.0,
+            concave_hp_sum: 0.0,
+            score: 0.0,
+        }
+    }
+}
+
+fn check_vip_dead(sim: &SimState, ctx: &BattleCtx) -> bool {
+    for &s in &ctx.tracked_ours {
+        if ctx.is_vip(s) && sim.units[s as usize].status != status::FIELD {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_combat_won(sim: &SimState, inp: &PlannerInput, ctx: &BattleCtx) -> bool {
+    if ctx.boss_slot != NONE && !inp.rout_victory_only && sim.units[ctx.boss_slot as usize].status != status::FIELD {
+        return true;
+    }
+    for s in PLAYER_SLOTS..UNIT_SLOTS {
+        if sim.units[s].status == status::FIELD {
+            return false;
+        }
+    }
+    true
+}
+
+fn run_side_turn_start(st: &StaticData, sim: &mut SimState, player_side: bool) {
+    let (lo, hi) = if player_side { (0usize, PLAYER_SLOTS) } else { (PLAYER_SLOTS, UNIT_SLOTS) };
+    // Band MP aura + regen + confusion cure
+    for s in lo..hi {
+        let u = sim.units[s];
+        let on_field = u.status == status::FIELD;
+        let oid = u.officer as usize;
+        if oid >= sim.officers.len() {
+            continue;
+        }
+        let o_snap = sim.officers[oid];
+        let terr = if on_field && (u.x as usize) < st.width && (u.y as usize) < st.height {
+            st.terrain_at(u.x as usize, u.y as usize)
+        } else {
+            0
+        };
+        let cls12_lv = if on_field && o_snap.cls == CLASS_BAND { Some(o_snap.level) } else { None };
+        let reg = regenerate(&mut sim.rng, &o_snap, u.morale, on_field, terr, cls12_lv);
+        if on_field {
+            sim.officers[oid].hp = reg.hp;
+            if let Some(m) = reg.morale {
+                let mut u_mut = sim.units[s];
+                set_morale(&mut sim.rng, &mut u_mut, o_snap.lead, m);
+                sim.units[s] = u_mut;
+            }
+            if (sim.units[s].flags & unit_flag::CONFUSED) != 0 {
+                let mut u_mut = sim.units[s];
+                try_cure(&mut sim.rng, &mut u_mut, o_snap.lead);
+                sim.units[s] = u_mut;
+            }
+            if reg.band_mp > 0 {
+                for dir in 0..4usize {
+                    if let Some((nx, ny)) = neighbour(st, u.x as usize, u.y as usize, dir) {
+                        let ns = sim.unit_at(st, nx, ny);
+                        if ns != NONE && side_of(ns) == player_side {
+                            let no = sim.officer_of(ns);
+                            let cap = max_mp(no).min(255) as u8;
+                            let cur = sim.units[ns as usize].mp;
+                            sim.units[ns as usize].mp = cur.saturating_add(reg.band_mp).min(cap);
+                        }
+                    }
+                }
+            }
+            sim.units[s].flags &= !(unit_flag::MOVED | unit_flag::ACTED);
+        }
+    }
+}
+
+/// Injects scheduled enemy reinforcements during full-battle macro playouts.
+pub fn inject_reinforcements(st: &StaticData, sim: &mut SimState, rein: &ReinInfo) {
+    let alive = get_alive_enemies(sim);
+    let mut sum_lv = 0i32;
+    let mut sum_f = 0i32;
+    let mut sum_l = 0i32;
+    let mut sum_i = 0i32;
+    let mut avg_cls = 0u8;
+    for &es in &alive {
+        let eo = sim.officer_of(es);
+        sum_lv += eo.level as i32;
+        sum_f += eo.force as i32;
+        sum_l += eo.lead as i32;
+        sum_i += eo.intel as i32;
+        avg_cls = eo.cls;
+    }
+    let cnt = (alive.len() as i32).max(1);
+    let syn_lv = (sum_lv / cnt).clamp(1, 99) as u8;
+    let syn_f = (sum_f / cnt).clamp(55, 100) as u8;
+    let syn_l = (sum_l / cnt).clamp(55, 100) as u8;
+    let syn_i = (sum_i / cnt).clamp(45, 100) as u8;
+
+    let mut tiles: Vec<(usize, usize)> = rein
+        .spawn_coords
+        .iter()
+        .filter(|&&(x, y)| (x as usize) < st.width && (y as usize) < st.height)
+        .map(|&(x, y)| (x as usize, y as usize))
+        .collect();
+    if tiles.len() < rein.spawn_count as usize {
+        let (ax, ay) = tiles.first().copied().unwrap_or((st.width / 2, (st.height * 3) / 4));
+        let mt = CLASS_MOVE_TYPE[avg_cls as usize] as usize;
+        for r in 1..=6i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() + dy.abs() != r {
+                        continue;
+                    }
+                    let nx = ax as i32 + dx;
+                    let ny = ay as i32 + dy;
+                    if !st.in_bounds(nx, ny) {
+                        continue;
+                    }
+                    if move_cost(mt, st.terrain_at(nx as usize, ny as usize)) >= 100 {
+                        continue;
+                    }
+                    tiles.push((nx as usize, ny as usize));
+                }
+            }
+            if tiles.len() >= (rein.spawn_count as usize) * 2 {
+                break;
+            }
+        }
+    }
+
+    let mut spawned = 0u8;
+    let mut ti = 0usize;
+    for slot in PLAYER_SLOTS..UNIT_SLOTS {
+        if spawned >= rein.spawn_count {
+            break;
+        }
+        if sim.units[slot].status == status::FIELD {
+            continue;
+        }
+        let mut chosen = None;
+        while ti < tiles.len() {
+            let (cx, cy) = tiles[ti];
+            ti += 1;
+            if sim.unit_at(st, cx, cy) == NONE {
+                chosen = Some((cx, cy));
+                break;
+            }
+        }
+        let Some((cx, cy)) = chosen else {
+            break;
+        };
+        let mut off = Officer {
+            lead: syn_l,
+            force: syn_f,
+            intel: syn_i,
+            hp: 0,
+            cls: avg_cls,
+            level: syn_lv,
+            exp: 0,
+            items: [NONE; 8],
+        };
+        off.hp = max_hp(&off);
+        let oid = sim.officers.len() as u16;
+        sim.officers.push(off);
+        sim.units[slot] = Unit {
+            officer: oid,
+            slot: slot as u8,
+            x: cx as u8,
+            y: cy as u8,
+            target: NONE,
+            tx: cx as u8,
+            ty: cy as u8,
+            order: NONE,
+            status: status::FIELD,
+            flags: unit_flag::VISIBLE,
+            mode: ai_mode::ATTACK_NEAREST,
+            morale: 85,
+            mp: max_mp(&off).min(255) as u8,
+        };
+        sim.unit_at[cy * st.width + cx] = slot as u8;
+        spawned += 1;
+    }
+}
+
+/// Advances `parent` by EXACTLY 1 full MAIN.EXE turn (player actions -> NPCs -> enemy phase -> next regen).
+pub fn step_full_turn(
+    parent: &RolloutState,
+    actions: &[DirectAction],
+    inp: &PlannerInput,
+    ctx: &BattleCtx,
+    sc: &mut AiScratch,
+    seed: u32,
+) -> RolloutState {
+    let st = &inp.st;
+    let mut next = parent.clone();
+    next.sim.rng = Rng::new(seed);
+    next.depth = parent.depth.saturating_add(1);
+    let depth = next.depth;
+
+    if next.won_turn > 0 || next.vip_dead_turn > 0 {
+        return next;
+    }
+
+    // 1) Execute player DirectActions in exact order
+    for act in actions {
+        let s = act.slot;
+        if (s as usize) >= PLAYER_SLOTS || next.sim.units[s as usize].status != status::FIELD {
+            continue;
+        }
+        let pre_item = if act.kind == DirectKind::Item && act.id < 8 {
+            next.sim.officer_of(s).items[act.id as usize]
+        } else {
+            NONE
+        };
+        let (handled, left) = execute_direct_unit(st, &mut next.sim, sc, act);
+        if handled {
+            if act.kind == DirectKind::Item && pre_item != NONE {
+                if healing_item_spec(pre_item).is_some() {
+                    next.items_used += 1;
+                } else if (0x22..=0x2a).contains(&pre_item) {
+                    next.tactic_books_used += 1;
+                }
+            }
+            for &ls in left.as_slice() {
+                unit_leaves(st, &mut next.sim, ls);
+            }
+        }
+
+        // Check scenario events after unit action (8ad2)
+        let u_now = next.sim.units[s as usize];
+        if u_now.status == status::FIELD {
+            let ux = u_now.x as usize;
+            let uy = u_now.y as usize;
+            let tidx = uy * st.width + ux;
+
+            // Escape exit check
+            if ctx.escape_cells[tidx] && ctx.can_trigger_exit(inp, s) {
+                next.won_turn = depth;
+                next.won_by_early_exit = true;
+                break;
+            }
+            // Ambush check
+            if ctx.ambush_cells[tidx] {
+                next.ambush_popped = true;
+            }
+            // Treasure / Switch check
+            let oid = u_now.officer as usize;
+            let my_id = if oid < st.officer_ids.len() { st.officer_ids[oid] } else { oid as u16 };
+            for tr in &inp.treasures {
+                if tr.x == u_now.x && tr.y == u_now.y && (tr.who_officer == NONE_U16 || tr.who_officer == my_id) {
+                    if tr.is_switch {
+                        next.switch_activated = true;
+                    } else {
+                        next.treasure_collected = true;
+                    }
+                }
+            }
+            // Duel / Defection adjacency check
+            for d in &inp.duels {
+                if d.ally_slot == s && next.sim.units[d.enemy_slot as usize].status == status::FIELD {
+                    let eu = next.sim.units[d.enemy_slot as usize];
+                    if manhattan(ux, uy, eu.x as usize, eu.y as usize) == 1 {
+                        if d.is_defect {
+                            next.defect_triggered = true;
+                        } else {
+                            next.duel_triggered = true;
+                        }
+                        if d.gives_duel_exp {
+                            next.duel_bonus_exp += 100;
+                        }
+                        unit_leaves(st, &mut next.sim, d.enemy_slot);
+                        if d.ends_battle {
+                            next.won_turn = depth;
+                        }
+                    }
+                }
+            }
+        }
+        if next.won_turn > 0 || check_combat_won(&next.sim, inp, ctx) {
+            if next.won_turn == 0 {
+                next.won_turn = depth;
+            }
+            break;
+        }
+        if check_vip_dead(&next.sim, ctx) {
+            next.vip_dead_turn = depth;
+            break;
+        }
+    }
+
+    // 2) Allied non-controllable NPCs
+    if next.won_turn == 0 && next.vip_dead_turn == 0 {
+        let mut order = [0u8; 30];
+        let n_ord = action_order(st, &mut next.sim, true, &mut order);
+        for i in 0..n_ord {
+            let s = order[i];
+            if st.is_controllable(s) || next.sim.units[s as usize].status != status::FIELD {
+                continue;
+            }
+            let (_, left) = ai_take_turn(st, &mut next.sim, sc, s);
+            for &ls in left.as_slice() {
+                unit_leaves(st, &mut next.sim, ls);
+            }
+            if check_combat_won(&next.sim, inp, ctx) {
+                next.won_turn = depth;
+                break;
+            }
+            if check_vip_dead(&next.sim, ctx) {
+                next.vip_dead_turn = depth;
+                break;
+            }
+        }
+    }
+
+    // 3) Enemy turn start & phase
+    if next.won_turn == 0 && next.vip_dead_turn == 0 {
+        run_side_turn_start(st, &mut next.sim, false);
+        let mut order = [0u8; 30];
+        let n_ord = action_order(st, &mut next.sim, false, &mut order);
+        for i in 0..n_ord {
+            let s = order[i];
+            if next.sim.units[s as usize].status != status::FIELD {
+                continue;
+            }
+            let (_, left) = ai_take_turn(st, &mut next.sim, sc, s);
+            for &ls in left.as_slice() {
+                unit_leaves(st, &mut next.sim, ls);
+            }
+            if check_vip_dead(&next.sim, ctx) {
+                next.vip_dead_turn = depth;
+                break;
+            }
+            if check_combat_won(&next.sim, inp, ctx) {
+                next.won_turn = depth;
+                break;
+            }
+        }
+    }
+
+    // Measure post-enemy-phase VIP min HP & ally deaths BEFORE next-turn player regen!
+    let mut new_deaths_this_turn = 0u8;
+    for &s in &ctx.tracked_ours {
+        let u = &next.sim.units[s as usize];
+        if u.status != status::FIELD {
+            let bit = 1u16 << s;
+            if (next.dead_ally_mask & bit) == 0 {
+                next.dead_ally_mask |= bit;
+                new_deaths_this_turn += 1;
+            }
+            if ctx.is_vip(s) {
+                next.vip_min_hp_ratio = 0.0;
+                if next.vip_dead_turn == 0 {
+                    next.vip_dead_turn = depth;
+                }
+            }
+        } else if ctx.is_vip(s) {
+            let o = next.sim.officer_of(s);
+            let mh = max_hp(o).max(1) as f32;
+            let r = (o.hp as f32) / mh;
+            if r < next.vip_min_hp_ratio {
+                next.vip_min_hp_ratio = r;
+            }
+        }
+    }
+    if depth == 1 {
+        next.ally_deaths_t1 = new_deaths_this_turn;
+    }
+
+    // 4) Next-turn player regen & flag reset
+    if next.won_turn == 0 && next.vip_dead_turn == 0 {
+        run_side_turn_start(st, &mut next.sim, true);
+    }
+
+    // Recompute summary metrics
+    let mut end_enemies = 0usize;
+    let mut end_enemy_hp = 0i32;
+    for s in PLAYER_SLOTS..UNIT_SLOTS {
+        if next.sim.units[s].status == status::FIELD {
+            end_enemies += 1;
+            end_enemy_hp += next.sim.officer_of(s as u8).hp as i32;
+        }
+    }
+    next.enemies_killed = (ctx.init_enemy_count as i32 - end_enemies as i32).max(0);
+    let hp_removed = (ctx.init_enemy_hp - end_enemy_hp).max(0) as f32;
+    let avg_foe_bar = if ctx.init_enemy_count > 0 {
+        ((ctx.init_enemy_hp as f32) / (ctx.init_enemy_count as f32)).max(450.0)
+    } else {
+        600.0
+    };
+    next.enemy_hp_bars_removed = hp_removed / avg_foe_bar;
+
+    if ctx.boss_slot != NONE && ctx.init_boss_hp > 0 {
+        let cur_bhp = if next.sim.units[ctx.boss_slot as usize].status == status::FIELD {
+            next.sim.officer_of(ctx.boss_slot).hp as i32
+        } else {
+            0
+        };
+        next.boss_dmg_ratio = ((ctx.init_boss_hp - cur_bhp).max(0) as f32) / (ctx.init_boss_hp as f32);
+    }
+
+    let mut w_exp = (next.duel_bonus_exp as f32) * 1.1;
+    let mut hp_sum = 0.0f32;
+    let mut concave_sum = 0.0f32;
+    let mut def_sum = 0.0f32;
+    let mut alive_cnt = 0usize;
+    let mut prog_sum = 0i32;
+    let exclude_vip_prog = ctx.tracked_ours.len() >= 2 && ctx.init_enemy_count > 0;
+    for &s in &ctx.tracked_ours {
+        let u = &next.sim.units[s as usize];
+        let o = next.sim.officer_of(s);
+        let cur_exp = (o.level as i32) * 100 + (o.exp as i32);
+        let diff = (cur_exp - ctx.init_unit_exp[s as usize]).max(0) as f32;
+        w_exp += diff * inp.exp_weights[s as usize];
+        let track_prog = !(exclude_vip_prog && ctx.is_vip(s));
+        if u.status == status::FIELD {
+            alive_cnt += 1;
+            let mh = max_hp(o).max(1) as f32;
+            let r = (o.hp as f32) / mh;
+            hp_sum += r;
+            concave_sum += r.max(0.0).sqrt();
+            def_sum += terrain_defence(st.terrain_at(u.x as usize, u.y as usize)) as f32;
+            if track_prog {
+                if let Some(ref pm) = ctx.progress_map {
+                    let d = pm[u.y as usize * st.width + u.x as usize];
+                    if d < 0xffff {
+                        prog_sum += d as i32;
+                    }
+                }
+            }
+        } else if track_prog {
+            // Dead ally keeps its initial distance so dying NEVER creates fake combat_progress!
+            let d0 = ctx.init_unit_dist[s as usize];
+            if d0 < 0xffff {
+                prog_sum += d0 as i32;
+            }
+        }
+    }
+    next.weighted_exp_gained = w_exp;
+    next.end_avg_hp_ratio = if alive_cnt > 0 { hp_sum / (alive_cnt as f32) } else { 0.0 };
+    next.concave_hp_sum = concave_sum;
+    next.end_terrain_def_avg = if alive_cnt > 0 { def_sum / (alive_cnt as f32) } else { 0.0 };
+    next.combat_progress = ctx.init_progress_sum - prog_sum;
+
+    if let Some(ref emap) = ctx.escape_map {
+        if ctx.leader_slot != NONE && next.sim.units[ctx.leader_slot as usize].status == status::FIELD {
+            let lu = &next.sim.units[ctx.leader_slot as usize];
+            let d = emap[lu.y as usize * st.width + lu.x as usize] as i32;
+            if d < 0xffff && ctx.init_escape_dist < 0xffff {
+                next.escape_progress = ctx.init_escape_dist - d;
+            }
+        }
+    }
+
+    next
+}
+
+/// Clean Lexicographic Evaluator — strictly separates Tier 0 (VIP/Win) >> Tier 1 (Survival/Kills/Tempo)
+/// >> Tier 2 (HP/Terrain/Events) >> Tier 3 (EXP). Zero reward-hacking!
+pub fn evaluate_rollout(
+    node: &RolloutState,
+    inp: &PlannerInput,
+    ctx: &BattleCtx,
+    escape_committed: bool,
+    safe_farm_mode: bool,
+    boss_rush: bool,
+) -> f64 {
+    let dead_allies = node.dead_ally_mask.count_ones() as f64;
+    let hold_boss_cleanup = ctx.hold_boss_cleanup;
+    let urgent_finish = boss_rush
+        || hold_boss_cleanup
+        || ctx.rem_turns <= ctx.finish_buffer + 6
+        || escape_committed
+        || (ctx.boss_actively_charging && (ctx.total_team_hp_items >= 4 || ctx.init_enemy_count <= 8))
+        || (ctx.pace_tight && ctx.avg_squad_hp_ratio >= 0.72 && ctx.init_enemy_count <= 8);
+
+    // Tier 0A: VIP Death -> Absolute Rejection
+    if node.vip_dead_turn > 0 {
+        return -10_000_000.0 + (node.vip_dead_turn as f64) * 100_000.0 - dead_allies * 10_000.0;
+    }
+
+    // Tier 0B: Victory
+    if node.won_turn > 0 {
+        let suppress_early_exit = node.won_by_early_exit && !escape_committed && inp.preferred_victory != 1;
+        let suppress_farm_win = (safe_farm_mode || ctx.safe_farm_allowed)
+            && !urgent_finish
+            && !escape_committed
+            && !node.won_by_early_exit;
+        if suppress_early_exit {
+            return -65_000.0;
+        }
+        if suppress_farm_win {
+            return -45_000.0;
+        }
+        return 1_000_000.0
+            - dead_allies * (if urgent_finish { 11_000.0 } else { 46_000.0 })
+            - (node.won_turn as f64) * (if ctx.rem_turns <= 4 { 20_000.0 } else { 3_500.0 })
+            + (if node.defect_triggered { 28_000.0 } else { 0.0 })
+            + (node.weighted_exp_gained as f64) * 45.0
+            + (node.enemies_killed as f64) * 2_000.0;
+    }
+
+    let mut sc = 0.0f64;
+
+    // Tier 1A: Resource-Aware Ally Preservation + VIP Crit-Cliff & Post-Leaf Trap/Isolation Protection
+    let ally_death_pen = if escape_committed {
+        6_000.0
+    } else if boss_rush || hold_boss_cleanup || ctx.rem_turns <= ctx.finish_buffer + 4 {
+        16_000.0
+    } else if urgent_finish {
+        24_000.0
+    } else {
+        62_000.0
+    };
+    sc -= dead_allies * ally_death_pen;
+    sc -= (node.ally_deaths_t1 as f64) * (if escape_committed { 2_000.0 } else if hold_boss_cleanup { 5_000.0 } else { 15_000.0 });
+    sc += (node.vip_min_hp_ratio as f64) * (if escape_committed { 22_000.0 } else { 8_500.0 });
+    if !escape_committed && !boss_rush && node.vip_min_hp_ratio < 0.48 {
+        sc -= ((0.48 - node.vip_min_hp_ratio) as f64) * 60_000.0;
+    }
+
+    // Post-leaf next-turn VIP trap, frontline-exposure & escort-isolation guard!
+    if ctx.leader_slot != NONE && node.sim.units[ctx.leader_slot as usize].status == status::FIELD {
+        let lu = &node.sim.units[ctx.leader_slot as usize];
+        let lo = node.sim.officer_of(ctx.leader_slot);
+        let lhp_r = (lo.hp as f32) / (max_hp(lo).max(1) as f32);
+        let mut threats_next = 0i32;
+        for es in PLAYER_SLOTS..UNIT_SLOTS {
+            let eu = &node.sim.units[es];
+            if eu.status != status::FIELD || (eu.flags & unit_flag::CONFUSED) != 0 {
+                continue;
+            }
+            let eo = node.sim.officer_of(es as u8);
+            let reach = (if eu.mode == ai_mode::HOLD { 0 } else { move_points(eo, &inp.st.items) as usize })
+                + if CLASS_RANGE[eo.cls as usize] >= 2 { 2 } else { 1 };
+            let d = manhattan(lu.x as usize, lu.y as usize, eu.x as usize, eu.y as usize);
+            if d <= reach {
+                threats_next += 1;
+            }
+        }
+        let mut min_guard_d = 99usize;
+        let mut front_min_d = 0xffffu16;
+        let mut alive_guards = 0usize;
+        for &os in &ctx.tracked_ours {
+            if ctx.is_vip(os) {
+                continue;
+            }
+            let ou = &node.sim.units[os as usize];
+            if ou.status != status::FIELD {
+                continue;
+            }
+            alive_guards += 1;
+            let gd = manhattan(lu.x as usize, lu.y as usize, ou.x as usize, ou.y as usize);
+            if gd < min_guard_d {
+                min_guard_d = gd;
+            }
+            if let Some(ref pm) = ctx.progress_map {
+                let d = pm[ou.y as usize * inp.st.width + ou.x as usize];
+                if d < front_min_d {
+                    front_min_d = d;
+                }
+            }
+        }
+        if !escape_committed {
+            if threats_next >= 2 && (alive_guards >= 2 || lhp_r < 0.85) {
+                sc -= ((threats_next - 1) as f64) * (if lhp_r < 0.55 { 24_000.0 } else if lhp_r < 0.85 { 11_000.0 } else { 4_800.0 });
+            } else if threats_next >= 1 && lhp_r < 0.48 {
+                sc -= 18_000.0;
+            }
+            if alive_guards >= 2 && min_guard_d > 5 {
+                sc -= ((min_guard_d - 5) as f64) * 2_000.0;
+            }
+            if alive_guards >= 2 && threats_next >= 1 {
+                if let Some(ref pm) = ctx.progress_map {
+                    let vip_d = pm[lu.y as usize * inp.st.width + lu.x as usize];
+                    if front_min_d < 0xffff && vip_d < front_min_d {
+                        sc -= 4_200.0;
+                    }
+                }
+            }
+        } else if threats_next >= 2 && lhp_r < 0.65 {
+            sc -= ((threats_next - 1) as f64) * 9_500.0;
+        }
+    }
+
+    // Tier 1B: Objective & Combat Tempo
+    if escape_committed {
+        // Pure breakout priority: advancing VIP toward exit strictly dominates standing still to chip enemies!
+        sc += (node.escape_progress as f64) * 26_000.0;
+        if node.escape_progress > 0 {
+            sc += 24_000.0;
+        } else {
+            sc -= 12_000.0;
+        }
+        sc += (node.enemies_killed as f64) * 4_500.0;
+        sc += (node.enemy_hp_bars_removed as f64) * 1_800.0;
+        sc += (node.concave_hp_sum as f64) * 2_400.0;
+        if node.ambush_popped {
+            sc -= 3_500.0;
+        }
+        sc -= (node.items_used as f64) * 500.0;
+        return sc;
+    }
+
+    if safe_farm_mode {
+        // Inside HARD-GATED SAFE_FARM: protect sandbag, reward pure weighted EXP & zero deaths!
+        let sb_dead = ctx.sandbag_slot != NONE
+            && node.sim.units[ctx.sandbag_slot as usize].status != status::FIELD;
+        if sb_dead {
+            sc -= 55_000.0;
+        }
+        sc += (node.concave_hp_sum as f64) * (ctx.hp_shadow_price as f64);
+        sc += (node.enemies_killed as f64) * (if ctx.init_enemy_count <= 1 { 0.0 } else { 16_000.0 });
+        sc += (node.weighted_exp_gained as f64) * 320.0;
+        sc -= (node.items_used as f64) * (if ctx.total_team_hp_items <= 6 { 1_800.0 } else { 500.0 });
+        sc -= (node.tactic_books_used as f64) * 15.0;
+        sc += (node.end_terrain_def_avg as f64) * 30.0;
+        return sc;
+    }
+
+    // PURE COMBAT / BOSS_RUSH MODE: Zero sandbag/farm distortion!
+    let passive_garrison = ctx.nearby_charging_enemies == 0 && ctx.avg_squad_hp_ratio >= 0.78;
+    sc += (node.enemies_killed as f64) * 20_000.0;
+    sc += (node.enemy_hp_bars_removed as f64) * (if hold_boss_cleanup && ctx.boss_on_rec { 12_500.0 } else { 7_500.0 });
+    sc += (node.boss_dmg_ratio as f64)
+        * (if boss_rush || ctx.rem_turns <= ctx.finish_buffer + 4 {
+            75_000.0
+        } else if hold_boss_cleanup {
+            55_000.0
+        } else if ctx.boss_actively_charging || (passive_garrison && ctx.pace_ratio >= 0.52) {
+            24_000.0
+        } else {
+            10_500.0
+        });
+
+    // Tier 2: Concave HP, Events, Terrain, Anti-Stall
+    let breach_push = boss_rush
+        || hold_boss_cleanup
+        || (ctx.pace_tight && ctx.avg_squad_hp_ratio >= 0.72)
+        || (passive_garrison && ctx.pace_ratio >= 0.56)
+        || ctx.rem_turns <= ctx.finish_buffer + 5;
+    let hp_price = if hold_boss_cleanup {
+        (ctx.hp_shadow_price as f64) * 0.45
+    } else if breach_push {
+        (ctx.hp_shadow_price as f64) * 0.58
+    } else {
+        ctx.hp_shadow_price as f64
+    };
+    sc += (node.concave_hp_sum as f64) * hp_price;
+    if node.defect_triggered {
+        sc += 28_000.0;
+    }
+    if node.duel_triggered {
+        sc += 12_000.0;
+    }
+    if node.switch_activated {
+        sc += 28_000.0;
+    }
+    if node.treasure_collected {
+        sc += 3_500.0;
+    }
+    if node.ambush_popped {
+        sc -= if ctx.nearby_charging_enemies >= 1 { 20_000.0 } else { 5_000.0 };
+    }
+
+    // Non-healing stall killer: strictly forbids standing still outside passive garrisons!
+    let zero_dmg = node.enemies_killed == 0 && node.enemy_hp_bars_removed < 0.12;
+    let passive_stall = zero_dmg
+        && node.combat_progress <= 0
+        && node.end_avg_hp_ratio <= ctx.avg_squad_hp_ratio + 0.02
+        && !node.switch_activated
+        && !node.duel_triggered;
+    if passive_stall {
+        sc -= if hold_boss_cleanup { 38_000.0 } else if breach_push { 16_000.0 } else if ctx.pace_tight { 9_000.0 } else { 4_800.0 };
+    } else if hold_boss_cleanup && zero_dmg && node.boss_dmg_ratio < 0.04 && !node.switch_activated {
+        // Even if shuffling 1 tile forward, dealing ZERO damage to a stationary HOLD boss garrison guarantees timeout!
+        sc -= 18_000.0;
+    }
+
+    let prog_w = if boss_rush || ctx.rem_turns <= ctx.finish_buffer + 5 {
+        620.0
+    } else if breach_push {
+        480.0
+    } else if ctx.pace_tight || passive_garrison {
+        340.0
+    } else {
+        160.0
+    };
+    sc += (node.combat_progress as f64) * prog_w;
+    sc += (node.end_terrain_def_avg as f64) * (if urgent_finish { 18.0 } else { 48.0 });
+    sc -= (node.items_used as f64) * (if ctx.total_team_hp_items <= 6 { 1_500.0 } else if ctx.total_team_hp_items <= 12 { 500.0 } else { 220.0 });
+    sc -= (node.tactic_books_used as f64) * 18.0;
+
+    // Tier 3: Clean EXP Tiebreaker (STRICTLY 0 when stalling with zero damage & zero progress!)
+    let exp_w = if zero_dmg && node.combat_progress <= 0 {
+        0.0
+    } else if (ctx.pace_tight || breach_push) && zero_dmg {
+        0.0
+    } else {
+        26.0
+    };
+    sc += (node.weighted_exp_gained as f64) * exp_w;
+
+    sc
+}

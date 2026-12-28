@@ -43,6 +43,7 @@ const prepMode = args.prep ?? 'none';
 const aiMode = args.mode ?? 'direct';
 const continueOnFail = args['continue-on-fail'] !== undefined;
 const dumpSelfplayPath = args['dump-selfplay'] ? String(args['dump-selfplay']) : '';
+const dumpNnue = args['dump-nnue'] !== undefined;
 const dumpSnapshotsPath = args['dump-snapshots'] ? String(args['dump-snapshots']) : '';
 const verbose = args.verbose !== undefined;
 const trace = args.trace !== undefined;
@@ -62,6 +63,7 @@ try {
       contents: `
         export { Playthrough } from './src/native/dev/playthrough.ts';
         export { planDirectTurn, extractStateValueFeatures } from './src/directplanner.ts';
+        export { extractNnueFeaturesWasm } from './src/wasmplanner.ts';
         export { executeDirectUnit, DirectKind } from './src/direct.ts';
         export { analyzeStageIntel } from './src/stageintel.ts';
         export { maxHp, maxMp, tryCure } from './src/engine/battle/rules.ts';
@@ -439,7 +441,7 @@ try {
           (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
         return score(b) - score(a) || b.strength + b.intelligence - (a.strength + a.intelligence) || a.index - b.index;
       });
-    const cohort = new Set(eligible.slice(0, 10).map((o) => o.index));
+    const cohort = new Set(eligible.slice(0, 6).map((o) => o.index));
     const leader = roster.find((o) => o.index === 0);
     if (leader && leader.dyn.level < 99) cohort.add(0);
     return cohort;
@@ -687,15 +689,22 @@ try {
 
         const bs = sceneToBattleState(sc, g, seq);
         const intel = m.analyzeStageIntel(bs, g.vm.stage);
-        if (dumpSelfplayPath && bs.ours.length > 0 && bs.enemies.length > 0) {
-          const fv = m.extractStateValueFeatures(bs, sc.b.map.terrain, {
-            stageIntel: intel,
-            items: sc.b.s.items,
-          });
-          selfplaySamples.push({
-            turn: sc.b.info.turn + 1,
-            f: Array.from(fv, (v) => Math.round(v * 10000) / 10000),
-          });
+        if ((dumpSelfplayPath || dumpNnue) && bs.ours.length > 0 && bs.enemies.length > 0) {
+          const fv = dumpNnue
+            ? m.extractNnueFeaturesWasm(bs, sc.b.map.terrain, {
+                stageIntel: intel,
+                items: sc.b.s.items,
+              })
+            : m.extractStateValueFeatures(bs, sc.b.map.terrain, {
+                stageIntel: intel,
+                items: sc.b.s.items,
+              });
+          if (fv) {
+            selfplaySamples.push({
+              turn: sc.b.info.turn + 1,
+              f: Array.from(fv, (v) => Math.round(v * 10000) / 10000),
+            });
+          }
         }
         const squadAvgLv = bs.ours.length ? bs.ours.reduce((s, u) => s + u.level, 0) / bs.ours.length : 1;
         const priorityOfficers = bs.ours
@@ -823,6 +832,17 @@ try {
             exp: o.dyn.exp,
           }))
           .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+      }
+      if (dumpNnue && selfplaySamples.length > 0) {
+        const y = wonByAi ? 1 : 0;
+        const isTimeout = !wonByAi && aiFailedReason.startsWith('시간초과');
+        const totalT = Math.max(1, report.turns);
+        for (const sp of selfplaySamples) {
+          const healthyTimeout = isTimeout && sp.f[3] > 0.72 && sp.f[0] >= 0.35;
+          const timeW = 0.35 + 0.65 * Math.min(1, sp.turn / totalT);
+          const w = Math.round((healthyTimeout ? timeW * 0.25 : timeW) * 1000) / 1000;
+          console.log(`NNUE_ROW ${JSON.stringify({ b: report.idx, y, w, f: sp.f })}`);
+        }
       }
       if (dumpSelfplayPath && selfplaySamples.length > 0) {
         const battleKey = `${prepMode}:${seed}:b${report.idx}:m${report.map}`;
