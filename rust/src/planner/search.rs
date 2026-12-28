@@ -9,6 +9,7 @@ use crate::engine::types::*;
 use crate::planner::candidates::*;
 use crate::planner::context::*;
 use crate::planner::nnue;
+use crate::planner::roles::*;
 use crate::planner::sim::*;
 
 /// Evaluates a rollout leaf combining Lexicographic score + Phase 3 NNUE long-horizon value!
@@ -274,9 +275,17 @@ fn eval_plan_lookahead(
 ) -> (f64, RolloutState) {
     let mut node = step_full_turn(root, first_turn, inp, ctx, sc_buf, seed);
     *sims_run += 1;
+    let mut spawned = [false; 64];
     for d in 1..lookahead_turns {
         if node.won_turn > 0 || node.vip_dead_turn > 0 {
             break;
+        }
+        let sim_turn_1 = (inp.turn as usize) + 1 + d;
+        for (ri, rein) in inp.turn_reinforcements.iter().enumerate() {
+            if ri < 64 && !spawned[ri] && (rein.turn as usize) == sim_turn_1 {
+                spawned[ri] = true;
+                inject_reinforcements(&inp.st, &mut node.sim, rein);
+            }
         }
         let next_style = choose_adaptive_follow_style(
             &node,
@@ -374,8 +383,14 @@ fn run_coordinate_ascent(
     }
 
     let plan_slots: Vec<u8> = init_plan.iter().map(|a| a.slot).collect();
+    let vip_goal_map = if ctx.leader_slot != NONE && root.sim.units[ctx.leader_slot as usize].status == status::FIELD {
+        let vmt = root.sim.move_type_of(&root.sim.units[ctx.leader_slot as usize]);
+        goal_maps[vmt].as_deref()
+    } else {
+        None
+    };
+    let role_plan = build_squad_role_plan(inp, &root.sim, ctx, &tm, style, &plan_slots, &enemy_slots, vip_goal_map);
     let escort_center = compute_vip_rear_anchor(st, &root.sim, ctx, &tm, &plan_slots, &enemy_slots);
-    let mut vip_threat_pairs: Vec<(usize, u8)> = Vec::new();
     let mut vip_pos = None;
     let mut vip_hp_ratio = 1.0f32;
     if ctx.leader_slot != NONE && root.sim.units[ctx.leader_slot as usize].status == status::FIELD {
@@ -383,17 +398,12 @@ fn run_coordinate_ascent(
         let lo = root.sim.officer_of(ctx.leader_slot);
         vip_pos = Some((lu.x as usize, lu.y as usize));
         vip_hp_ratio = (lo.hp as f32) / (crate::engine::rules::max_hp(lo).max(1) as f32);
-        for &es in &enemy_slots {
-            let eu = &root.sim.units[es as usize];
-            let d = manhattan(eu.x as usize, eu.y as usize, lu.x as usize, lu.y as usize);
-            if (eu.flags & unit_flag::CONFUSED) == 0 && d <= 6 {
-                vip_threat_pairs.push((d, es));
-            }
-        }
     }
-    vip_threat_pairs.sort_by_key(|x| x.0);
-    let vip_threateners: Vec<u8> = vip_threat_pairs.into_iter().map(|x| x.1).collect();
-    let focus_slot = pick_focus_target(&root.sim, ctx, &plan_slots, &vip_threateners, style);
+    let focus_slot = if role_plan.focus_target != NONE {
+        role_plan.focus_target
+    } else {
+        pick_focus_target(inp, &root.sim, ctx, &plan_slots, &role_plan.vip_pursuers, style)
+    };
 
     let mut grid_buf = vec![NONE; st.width * st.height];
     let mut vip_front_dist = 0xffffu16;
@@ -423,7 +433,8 @@ fn run_coordinate_ascent(
             vip_front_dist,
             bait_slot: NONE,
             focus_slot,
-            vip_threateners: &vip_threateners,
+            vip_threateners: &role_plan.vip_pursuers,
+            role_plan: &role_plan,
         };
         let k_lim = if ctx.is_vip(a.slot) { 11 } else { 7 };
         let raw = generate_unit_candidates(
@@ -556,8 +567,8 @@ fn run_coordinate_ascent(
                         let Some(h_pos) = best_plan.iter().position(|a| a.slot == *helper_slot) else {
                             continue;
                         };
-                        for &h_cand in h_cands.iter().take(4) {
-                            if h_cand.kind == DirectKind::Wait {
+                        for &h_cand in h_cands.iter().take(5) {
+                            if h_cand == best_plan[h_pos] {
                                 continue;
                             }
                             let mut trial = best_plan.clone();
@@ -859,6 +870,40 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             let rep = if leaf2.vip_dead_turn > 0 && leaf1.vip_dead_turn == 0 { leaf2 } else { leaf1 };
             esc_cands.push((PolicyStyle::Escape, rh_plan, cvar_sc, rep));
         }
+        let ph_plan = generate_seed_plan(inp, &inp.sim, &ctx, PolicyStyle::Phalanx, &mut sc_buf);
+        if !ph_plan.is_empty() && !esc_cands.iter().any(|(_, p, _, _)| p == &ph_plan) {
+            let (sc1, leaf1) = eval_plan_lookahead(
+                &root,
+                &ph_plan,
+                PolicyStyle::Escape,
+                inp,
+                &ctx,
+                true,
+                false,
+                false,
+                lookahead_turns,
+                base_seed,
+                &mut sc_buf,
+                &mut sims_run,
+            );
+            let (sc2, leaf2) = eval_plan_lookahead(
+                &root,
+                &ph_plan,
+                PolicyStyle::Escape,
+                inp,
+                &ctx,
+                true,
+                false,
+                false,
+                lookahead_turns,
+                second_seed,
+                &mut sc_buf,
+                &mut sims_run,
+            );
+            let cvar_sc = ((sc1 + sc2) * 0.5) * 0.65 + sc1.min(sc2) * 0.35;
+            let rep = if leaf2.vip_dead_turn > 0 && leaf1.vip_dead_turn == 0 { leaf2 } else { leaf1 };
+            esc_cands.push((PolicyStyle::Escape, ph_plan, cvar_sc, rep));
+        }
         let all_esc_kill_vip = esc_cands.is_empty() || esc_cands.iter().all(|(_, _, _, l)| l.vip_dead_turn > 0);
         if all_esc_kill_vip && !all_combat_kills_vip && inp.preferred_victory != 1 {
             // Never commit suicide into an escape ambush when combat keeps VIP alive!
@@ -960,6 +1005,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
 
     let mut best_idx = 0usize;
     let mut best_final_sc = f64::NEG_INFINITY;
+    let mut best_v_dead = u32::MAX;
     let mut best_exp = 0i32;
     let mut best_win_pct = 50u8;
 
@@ -1007,12 +1053,346 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         if blended > best_final_sc {
             best_final_sc = blended;
             best_idx = idx;
+            best_v_dead = v_dead;
             best_exp = exp_g;
             best_win_pct = wpct;
         }
     }
 
-    let (win_style, win_actions, _) = finalists.swap_remove(best_idx);
+    let (win_style, mut win_actions, _) = finalists.swap_remove(best_idx);
+
+    // Stage 3B: Post-MC Emergency Joint 2-Unit VIP Rescue (runs ONLY when best plan still loses VIP on >=1 MC seed!)
+    // Handles vacatable ally-tile retreat chains, {VIP retreat + Healer/ZOC/Kill}, and {2-ally Focus-Fire Kill on killer}.
+    if best_v_dead > 0 && ctx.leader_slot != NONE {
+        let vip_slot = ctx.leader_slot;
+        if let Some(vip_pos_idx) = win_actions.iter().position(|a| a.slot == vip_slot) {
+            let is_farm = win_style == PolicyStyle::SafeFarm && !escape_committed;
+            let enemy_slots = get_alive_enemies(&root.sim);
+            let tm = compute_threat_map(st, &root.sim, &enemy_slots);
+            let plan_slots: Vec<u8> = win_actions.iter().map(|a| a.slot).collect();
+            let goals: Vec<(usize, usize)> = if escape_committed && !inp.escape_coords.is_empty() {
+                inp.escape_coords.iter().map(|&(x, y)| (x as usize, y as usize)).collect()
+            } else {
+                enemy_slots.iter().map(|&es| (root.sim.units[es as usize].x as usize, root.sim.units[es as usize].y as usize)).collect()
+            };
+            let mut goal_maps: [Option<Vec<u16>>; 4] = [None, None, None, None];
+            for &s in &plan_slots {
+                let mt = root.sim.move_type_of(&root.sim.units[s as usize]);
+                if goal_maps[mt].is_none() && !goals.is_empty() {
+                    goal_maps[mt] = Some(distance_map_to(st, &goals, mt, false, None));
+                }
+            }
+            let vmt = root.sim.move_type_of(&root.sim.units[vip_slot as usize]);
+            let role_plan = build_squad_role_plan(
+                inp,
+                &root.sim,
+                &ctx,
+                &tm,
+                if escape_committed { PolicyStyle::Escape } else { PolicyStyle::RegroupHeal },
+                &plan_slots,
+                &enemy_slots,
+                goal_maps[vmt].as_deref(),
+            );
+            let escort_center = compute_vip_rear_anchor(st, &root.sim, &ctx, &tm, &plan_slots, &enemy_slots);
+            let lu = &root.sim.units[vip_slot as usize];
+            let lo = root.sim.officer_of(vip_slot);
+            let vip_pos = Some((lu.x as usize, lu.y as usize));
+            let vip_hp_ratio = (lo.hp as f32) / (crate::engine::rules::max_hp(lo).max(1) as f32);
+            let mut grid_buf = vec![NONE; st.width * st.height];
+
+            // Identify up to 3 exact failing MC seeds for ultra-fast screening
+            let mut fail_seeds: Vec<u32> = Vec::with_capacity(3);
+            for &sd in &seeds_7 {
+                let (_, lf) = eval_plan_lookahead(
+                    &root,
+                    &win_actions,
+                    win_style,
+                    inp,
+                    &ctx,
+                    escape_committed,
+                    is_farm,
+                    boss_rush,
+                    verify_turns,
+                    sd,
+                    &mut sc_buf,
+                    &mut sims_run,
+                );
+                if lf.vip_dead_turn > 0 {
+                    fail_seeds.push(sd);
+                    if fail_seeds.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if fail_seeds.is_empty() {
+                fail_seeds.push(seeds_7[0]);
+            }
+
+            // Build expanded VIP emergency candidates (RegroupHeal + Escape + vacatable ally tiles!)
+            let mut vip_emerg: Vec<DirectAction> = Vec::with_capacity(20);
+            let v_uctx = UnitGenCtx {
+                goal_dist: goal_maps[vmt].as_deref(),
+                rec_dist: None,
+                switch_dist: None,
+                switch_target: None,
+                escort_center,
+                vip_pos,
+                vip_hp_ratio,
+                vip_front_dist: 0xffff,
+                bait_slot: NONE,
+                focus_slot: role_plan.vip_pursuers.first().copied().unwrap_or(NONE),
+                vip_threateners: &role_plan.vip_pursuers,
+                role_plan: &role_plan,
+            };
+            for &st_style in &[PolicyStyle::RegroupHeal, if escape_committed { PolicyStyle::Escape } else { PolicyStyle::Phalanx }] {
+                for c in generate_unit_candidates(inp, &root.sim, &ctx, &tm, st_style, vip_slot, &v_uctx, &mut grid_buf, 10) {
+                    if !vip_emerg.contains(&c.action) {
+                        vip_emerg.push(c.action);
+                    }
+                }
+            }
+            // Add safest vacatable ally-occupied tiles reachable by VIP (vacate-chain retreat!)
+            let _ = reachable_tiles(st, &root.sim, vip_slot, &mut grid_buf);
+            let mut vacate_tiles: Vec<(f32, usize, usize, u8)> = Vec::new();
+            for y in 0..st.height {
+                for x in 0..st.width {
+                    let idx = y * st.width + x;
+                    if grid_buf[idx] == NONE {
+                        continue;
+                    }
+                    let occ = root.sim.unit_at[idx];
+                    if occ != NONE && occ != vip_slot && side_of(occ) && plan_slots.contains(&occ) {
+                        let (dmg, _, atk_c) = estimate_cell_damage(st, &root.sim, &tm, vip_slot, x, y, NONE);
+                        let tdef = terrain_defence(st.terrain[idx]) as f32;
+                        let vsc = -(dmg as f32) - (atk_c as f32) * 600.0 + tdef * 12.0;
+                        vacate_tiles.push((vsc, x, y, occ));
+                    }
+                }
+            }
+            vacate_tiles.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for &(_, vx, vy, _) in vacate_tiles.iter().take(4) {
+                let act = DirectAction { slot: vip_slot, dest_x: vx as u8, dest_y: vy as u8, kind: DirectKind::Wait, id: 0, target: NONE };
+                if !vip_emerg.contains(&act) {
+                    vip_emerg.push(act);
+                }
+            }
+
+            // Pick top 6 most relevant helpers (closest to VIP, healers, or occupying vacatable tiles)
+            let mut helpers: Vec<(i32, u8)> = Vec::new();
+            for &s in &plan_slots {
+                if s == vip_slot {
+                    continue;
+                }
+                let hu = &root.sim.units[s as usize];
+                let d_vip = manhattan(hu.x as usize, hu.y as usize, lu.x as usize, lu.y as usize) as i32;
+                let occ_vac = vacate_tiles.iter().take(4).any(|&(_, _, _, oc)| oc == s);
+                let ho = root.sim.officer_of(s);
+                let is_hl = ho.cls == CLASS_BAND || ho.cls == CLASS_SUPPLY || ho.cls == CLASS_SORCERER;
+                let prio = d_vip - if occ_vac { 10 } else { 0 } - if is_hl { 3 } else { 0 };
+                helpers.push((prio, s));
+            }
+            helpers.sort_by_key(|x| x.0);
+            let top_helpers: Vec<u8> = helpers.into_iter().take(6).map(|x| x.1).collect();
+            let killer_focus = role_plan.vip_pursuers.first().copied().unwrap_or(role_plan.focus_target);
+
+            let mut helper_cands: Vec<(u8, Vec<DirectAction>)> = Vec::with_capacity(top_helpers.len());
+            for &hs in &top_helpers {
+                let hmt = root.sim.move_type_of(&root.sim.units[hs as usize]);
+                let h_uctx = UnitGenCtx {
+                    goal_dist: goal_maps[hmt].as_deref(),
+                    rec_dist: None,
+                    switch_dist: None,
+                    switch_target: None,
+                    escort_center,
+                    vip_pos,
+                    vip_hp_ratio,
+                    vip_front_dist: 0xffff,
+                    bait_slot: NONE,
+                    focus_slot: killer_focus,
+                    vip_threateners: &role_plan.vip_pursuers,
+                    role_plan: &role_plan,
+                };
+                let mut acts: Vec<DirectAction> = Vec::with_capacity(8);
+                for &hst in &[if escape_committed { PolicyStyle::Escape } else { PolicyStyle::Assault }, PolicyStyle::RegroupHeal] {
+                    for c in generate_unit_candidates(inp, &root.sim, &ctx, &tm, hst, hs, &h_uctx, &mut grid_buf, 5) {
+                        if !acts.contains(&c.action) {
+                            acts.push(c.action);
+                        }
+                    }
+                }
+                acts.truncate(7);
+                helper_cands.push((hs, acts));
+            }
+
+            let try_rescue_candidate = |trial: &[DirectAction],
+                                            win_actions: &mut Vec<DirectAction>,
+                                            best_v_dead: &mut u32,
+                                            best_final_sc: &mut f64,
+                                            best_exp: &mut i32,
+                                            best_win_pct: &mut u8,
+                                            sc_buf: &mut AiScratch,
+                                            sims_run: &mut u32|
+             -> bool {
+                let Some(ordered) = resolve_execution_order(st, &root.sim, trial) else {
+                    return false;
+                };
+                // Fast screen on exact failing seeds first!
+                let mut f_dead = 0u32;
+                for &fsd in &fail_seeds {
+                    let (_, lf) = eval_plan_lookahead(
+                        &root,
+                        &ordered,
+                        win_style,
+                        inp,
+                        &ctx,
+                        escape_committed,
+                        is_farm,
+                        boss_rush,
+                        verify_turns,
+                        fsd,
+                        sc_buf,
+                        sims_run,
+                    );
+                    if lf.vip_dead_turn > 0 {
+                        f_dead += 1;
+                    }
+                }
+                if f_dead >= fail_seeds.len() as u32 {
+                    return false;
+                }
+                // Promising! Full 7-seed verification!
+                let (mc_sc, v_dead, _, exp_g, wpct) = verify_multi_seed(
+                    &root,
+                    &ordered,
+                    win_style,
+                    inp,
+                    &ctx,
+                    escape_committed,
+                    is_farm,
+                    boss_rush,
+                    verify_turns,
+                    &seeds_7,
+                    sc_buf,
+                    sims_run,
+                );
+                if v_dead < *best_v_dead || (v_dead == *best_v_dead && mc_sc > *best_final_sc + 500.0) {
+                    *win_actions = ordered;
+                    *best_v_dead = v_dead;
+                    *best_final_sc = mc_sc;
+                    *best_exp = exp_g;
+                    *best_win_pct = wpct;
+                    return v_dead == 0;
+                }
+                false
+            };
+
+            let mut rescued_zero = false;
+            // Phase 3B-1: Single-unit VIP emergency retreats/heals
+            for &vc in vip_emerg.iter().take(12) {
+                if vc == win_actions[vip_pos_idx] {
+                    continue;
+                }
+                let mut trial = win_actions.clone();
+                trial[vip_pos_idx] = vc;
+                if try_rescue_candidate(
+                    &trial,
+                    &mut win_actions,
+                    &mut best_v_dead,
+                    &mut best_final_sc,
+                    &mut best_exp,
+                    &mut best_win_pct,
+                    &mut sc_buf,
+                    &mut sims_run,
+                ) {
+                    rescued_zero = true;
+                    break;
+                }
+            }
+            // Phase 3B-2: 2-Unit Joint {VIP move/vacate + Helper heal/ZOC/kill/vacate}
+            if !rescued_zero {
+                let mut budget = 75usize;
+                'joint_vh: for &vc in vip_emerg.iter().take(8) {
+                    let occ = root.sim.unit_at[vc.dest_y as usize * st.width + vc.dest_x as usize];
+                    let needs_vacate = occ != NONE && occ != vip_slot && side_of(occ);
+                    for (hs, h_acts) in &helper_cands {
+                        if needs_vacate && *hs != occ {
+                            continue;
+                        }
+                        let Some(h_pos) = win_actions.iter().position(|a| a.slot == *hs) else {
+                            continue;
+                        };
+                        for &hc in h_acts.iter().take(5) {
+                            if hc == win_actions[h_pos] && vc == win_actions[vip_pos_idx] {
+                                continue;
+                            }
+                            if needs_vacate && hc.dest_x == vc.dest_x && hc.dest_y == vc.dest_y {
+                                continue;
+                            }
+                            if budget == 0 {
+                                break 'joint_vh;
+                            }
+                            budget -= 1;
+                            let mut trial = win_actions.clone();
+                            trial[vip_pos_idx] = vc;
+                            trial[h_pos] = hc;
+                            if try_rescue_candidate(
+                                &trial,
+                                &mut win_actions,
+                                &mut best_v_dead,
+                                &mut best_final_sc,
+                                &mut best_exp,
+                                &mut best_win_pct,
+                                &mut sc_buf,
+                                &mut sims_run,
+                            ) {
+                                rescued_zero = true;
+                                break 'joint_vh;
+                            }
+                        }
+                    }
+                }
+            }
+            // Phase 3B-3: 2-Ally Atomic Focus-Fire Kill on VIP's nearest pursuer!
+            if !rescued_zero && killer_focus != NONE && helper_cands.len() >= 2 {
+                let mut hitters: Vec<(u8, DirectAction)> = Vec::new();
+                for (hs, h_acts) in &helper_cands {
+                    if let Some(hit) = h_acts.iter().find(|a| {
+                        (a.kind == DirectKind::Attack || a.kind == DirectKind::Tactic) && a.target == killer_focus
+                    }) {
+                        hitters.push((*hs, *hit));
+                    }
+                }
+                'joint_ff: for i in 0..hitters.len() {
+                    for j in (i + 1)..hitters.len() {
+                        let (s1, a1) = hitters[i];
+                        let (s2, a2) = hitters[j];
+                        let (Some(p1), Some(p2)) = (
+                            win_actions.iter().position(|a| a.slot == s1),
+                            win_actions.iter().position(|a| a.slot == s2),
+                        ) else {
+                            continue;
+                        };
+                        let mut trial = win_actions.clone();
+                        trial[p1] = a1;
+                        trial[p2] = a2;
+                        if try_rescue_candidate(
+                            &trial,
+                            &mut win_actions,
+                            &mut best_v_dead,
+                            &mut best_final_sc,
+                            &mut best_exp,
+                            &mut best_win_pct,
+                            &mut sc_buf,
+                            &mut sims_run,
+                        ) {
+                            break 'joint_ff;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let phase = match win_style {
         PolicyStyle::Escape => PhaseKind::Escape,
         PolicyStyle::SafeFarm => PhaseKind::Farm,

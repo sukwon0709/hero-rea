@@ -28,6 +28,7 @@ pub struct RolloutState {
     pub enemies_killed: i32,
     pub enemy_hp_bars_removed: f32,
     pub boss_dmg_ratio: f32,
+    pub boss_hp_dealt_raw: f32,
     pub weighted_exp_gained: f32,
     pub combat_progress: i32,
     pub escape_progress: i32,
@@ -67,6 +68,7 @@ impl RolloutState {
             enemies_killed: 0,
             enemy_hp_bars_removed: 0.0,
             boss_dmg_ratio: 0.0,
+            boss_hp_dealt_raw: 0.0,
             weighted_exp_gained: 0.0,
             combat_progress: 0,
             escape_progress: 0,
@@ -385,6 +387,23 @@ pub fn step_full_turn(
         }
     }
 
+    // Record raw player-phase boss damage BEFORE enemy terrain regen (+20% HP/turn on castle/fort) erases chip hits!
+    if ctx.boss_slot != NONE && ctx.init_boss_hp > 0 {
+        let pre_bhp = if parent.sim.units[ctx.boss_slot as usize].status == status::FIELD {
+            parent.sim.officer_of(ctx.boss_slot).hp as i32
+        } else {
+            0
+        };
+        let post_bhp = if next.sim.units[ctx.boss_slot as usize].status == status::FIELD {
+            next.sim.officer_of(ctx.boss_slot).hp as i32
+        } else {
+            0
+        };
+        if pre_bhp > post_bhp {
+            next.boss_hp_dealt_raw += ((pre_bhp - post_bhp) as f32) / (ctx.init_boss_hp as f32);
+        }
+    }
+
     // 3) Enemy turn start & phase
     if next.won_turn == 0 && next.vip_dead_turn == 0 {
         run_side_turn_start(st, &mut next.sim, false);
@@ -477,13 +496,27 @@ pub fn step_full_turn(
     let mut def_sum = 0.0f32;
     let mut alive_cnt = 0usize;
     let mut prog_sum = 0i32;
+    let mut lv_sum = 0.0f32;
+    let mut lv_cnt = 0.0f32;
+    for &s in &ctx.tracked_ours {
+        if next.sim.units[s as usize].status == status::FIELD {
+            lv_sum += next.sim.officer_of(s).level as f32;
+            lv_cnt += 1.0;
+        }
+    }
+    let avg_lv = if lv_cnt > 0.0 { lv_sum / lv_cnt } else { 1.0 };
     let exclude_vip_prog = ctx.tracked_ours.len() >= 2 && ctx.init_enemy_count > 0;
     for &s in &ctx.tracked_ours {
         let u = &next.sim.units[s as usize];
         let o = next.sim.officer_of(s);
         let cur_exp = (o.level as i32) * 100 + (o.exp as i32);
         let diff = (cur_exp - ctx.init_unit_exp[s as usize]).max(0) as f32;
-        w_exp += diff * inp.exp_weights[s as usize];
+        let vip_catchup = if ctx.is_vip(s) && ((o.level as f32) < avg_lv + 1.5 || o.level < 35) {
+            1.55
+        } else {
+            1.0
+        };
+        w_exp += diff * inp.exp_weights[s as usize] * vip_catchup;
         let track_prog = !(exclude_vip_prog && ctx.is_vip(s));
         if u.status == status::FIELD {
             alive_cnt += 1;
@@ -704,6 +737,30 @@ pub fn evaluate_rollout(
         } else {
             10_500.0
         });
+    if hold_boss_cleanup && ctx.boss_on_rec && ctx.boss_slot != NONE && node.sim.units[ctx.boss_slot as usize].status == status::FIELD {
+        sc += (node.boss_hp_dealt_raw as f64) * 18_000.0;
+        let bu = &node.sim.units[ctx.boss_slot as usize];
+        let mut ready_attackers = 0i32;
+        for &os in &ctx.tracked_ours {
+            if ctx.is_vip(os) {
+                continue;
+            }
+            let ou = &node.sim.units[os as usize];
+            if ou.status != status::FIELD {
+                continue;
+            }
+            let oo = node.sim.officer_of(os);
+            if oo.cls == CLASS_BAND || oo.cls == CLASS_SUPPLY {
+                continue;
+            }
+            let d = manhattan(ou.x as usize, ou.y as usize, bu.x as usize, bu.y as usize);
+            let strike_r = if CLASS_RANGE[oo.cls as usize] >= 2 || oo.cls == CLASS_SORCERER { 2 } else { 1 };
+            if d <= strike_r + 1 && (oo.hp as f32) >= (max_hp(oo).max(1) as f32) * 0.45 {
+                ready_attackers += 1;
+            }
+        }
+        sc += (ready_attackers.min(4) as f64) * 3_200.0;
+    }
 
     // Tier 2: Concave HP, Events, Terrain, Anti-Stall
     let breach_push = boss_rush
@@ -736,7 +793,7 @@ pub fn evaluate_rollout(
     }
 
     // Non-healing stall killer: strictly forbids standing still outside passive garrisons!
-    let zero_dmg = node.enemies_killed == 0 && node.enemy_hp_bars_removed < 0.12;
+    let zero_dmg = node.enemies_killed == 0 && node.enemy_hp_bars_removed < 0.12 && node.boss_hp_dealt_raw < 0.08;
     let passive_stall = zero_dmg
         && node.combat_progress <= 0
         && node.end_avg_hp_ratio <= ctx.avg_squad_hp_ratio + 0.02
