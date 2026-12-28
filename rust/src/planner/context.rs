@@ -778,24 +778,34 @@ pub fn build_battle_ctx(inp: &PlannerInput) -> BattleCtx {
                 let su = &sim.units[sandbag_slot as usize];
                 manhattan(su.x as usize, su.y as usize, rx, ry) <= 8
             }));
-    let has_farm_sustain = total_team_hp_items >= 2
+    let has_farm_sustain = total_team_hp_items >= 1
         || (has_area_heal && has_band_unit && enemy_slots.len() <= 2 && rem_turns > finish_buffer + 8);
+    let hard_rec_boss_sb = sandbag_slot != NONE
+        && sandbag_slot == boss_slot
+        && boss_on_rec
+        && sim.units[boss_slot as usize].mode == ai_mode::HOLD
+        && max_hp(sim.officer_of(boss_slot)) >= 1200;
+    let farm_min_rem = finish_buffer + if hard_rec_boss_sb { 14 } else { 4 };
     let safe_farm_allowed = inp.allow_farm_now
         && !pace_tight
         && !npc_threatens_boss
         && !boss_actively_charging
         && has_farm_sustain
         && sandbag_slot != NONE
-        && rem_turns > finish_buffer + 4
+        && rem_turns > farm_min_rem
         && avg_squad_hp_ratio >= 0.65
         && (enemy_slots.len() <= 2
             || (enemy_slots.len() <= 5 && nearby_charging_enemies <= 1 && sb_on_or_near_rec));
     let hold_boss_cleanup = !safe_farm_allowed
         && nearby_charging_enemies == 0
-        && boss_slot != NONE
-        && !inp.rout_victory_only
-        && (rem_turns <= finish_buffer + 14
-            || (enemy_slots.len() <= 6 && our_slots.len() >= enemy_slots.len() + 1));
+        && !enemy_slots.is_empty()
+        && ((boss_slot != NONE
+            && !inp.rout_victory_only
+            && (rem_turns <= finish_buffer + 14
+                || (enemy_slots.len() <= 6 && our_slots.len() >= enemy_slots.len() + 1)))
+            || (inp.rout_victory_only
+                && enemy_slots.len() <= 3
+                && (rem_turns <= finish_buffer + 14 || our_slots.len() >= enemy_slots.len() + 1)));
 
     // Snapshot totals for TurnDelta measurement
     let init_enemy_hp: i32 = enemy_slots.iter().map(|&es| sim.officer_of(es).hp as i32).sum();
