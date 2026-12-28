@@ -749,14 +749,23 @@ export function buildBattleContext(
   if (bossSlot === NONE && ai.units[PLAYER_SLOTS]?.status === Status.Field) bossSlot = PLAYER_SLOTS;
   if (bossSlot === NONE && enemySlots.length > 0) bossSlot = enemySlots[0];
 
+  const controllableOfficerIds = new Set<number>();
+  for (const s of ourSlots) {
+    const u = ai.units[s];
+    if (u && u.status === Status.Field) {
+      const oid = cs.officerIds?.[u.officer] ?? u.officer;
+      controllableOfficerIds.add(oid);
+    }
+  }
   const escapeCells = new Set<number>();
   const escapeCoords: [number, number][] = [];
   let anyAllyExit = false;
   const exitOfficers = new Set<number>();
   if (intel?.exits) {
     for (const z of intel.exits) {
+      if (z.officer !== undefined && z.officer !== 0x400 && !controllableOfficerIds.has(z.officer)) continue;
       if (z.officer === 0x400) anyAllyExit = true;
-      else exitOfficers.add(z.officer);
+      else if (z.officer !== undefined) exitOfficers.add(z.officer);
       for (let y = z.y1; y <= z.y2; y++) {
         for (let x = z.x1; x <= z.x2; x++) {
           if (x >= 0 && y >= 0 && x < ai.width && y < ai.height) {
@@ -770,11 +779,11 @@ export function buildBattleContext(
   const canUnitTriggerExit = (stAi: AiState, stCs: CombatState, slot: number): boolean => {
     if (escapeCells.size === 0) return false;
     if (anyAllyExit) return slot < PLAYER_SLOTS;
-    if (isVipSlot(stAi, stCs, slot)) return true;
     const u = stAi.units[slot];
     if (!u || u.status !== Status.Field) return false;
     const oid = stCs.officerIds?.[u.officer] ?? -1;
-    return exitOfficers.has(oid);
+    if (exitOfficers.has(oid)) return true;
+    return exitOfficers.size === 0 && isVipSlot(stAi, stCs, slot);
   };
   const hasMultipleVictory = Boolean(intel?.hasCombatVictory && escapeCoords.length > 0 && intel?.preferredVictory !== 'exit');
 

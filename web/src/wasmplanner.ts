@@ -276,6 +276,17 @@ export function encodePlannerInput(
     }
   }
 
+  // Exact controllable slot bitmask eligible to trigger exit victory (0 = fallback to leader/anyAllyExit)
+  let exitActorMask = 0;
+  if (ctx.escapeCoords.length > 0) {
+    for (let s = 0; s < PLAYER_SLOTS; s++) {
+      if (controllable.has(s) && ctx.canUnitTriggerExit(ai, cs, s)) {
+        exitActorMask |= 1 << s;
+      }
+    }
+  }
+  w.u16(exitActorMask);
+
   return { bytes: w.finish(), officerNames };
 }
 

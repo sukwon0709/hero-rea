@@ -193,6 +193,8 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         turn_reinforcements.push(ReinInfo { turn: turn_r, spawn_count, spawn_coords });
     }
 
+    let exit_actor_mask = r.u16().unwrap_or(0);
+
     let st = StaticData {
         width,
         height,
@@ -221,6 +223,7 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         preferred_victory,
         rout_victory_only,
         any_ally_exit,
+        exit_actor_mask,
         has_multiple_victory,
         allow_farm_now,
         vip_officer_ids,

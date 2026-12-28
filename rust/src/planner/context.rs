@@ -83,6 +83,7 @@ pub struct PlannerInput {
     pub preferred_victory: u8, // 0 = auto, 1 = exit, 2 = combat
     pub rout_victory_only: bool,
     pub any_ally_exit: bool,
+    pub exit_actor_mask: u16,
     pub has_multiple_victory: bool,
     pub allow_farm_now: bool,
     pub vip_officer_ids: Vec<u16>,
@@ -153,7 +154,7 @@ pub fn distance_map_to(
     if goals.is_empty() {
         return dist;
     }
-    let mut buckets: [Vec<usize>; 32] = core::array::from_fn(|_| Vec::new());
+    let mut buckets: [Vec<usize>; 64] = core::array::from_fn(|_| Vec::new());
     let mut active = 0usize;
     for &(gx, gy) in goals {
         if gx < w && gy < h {
@@ -167,7 +168,7 @@ pub fn distance_map_to(
     }
     let mut cur_d = 0u16;
     while active > 0 {
-        let b = (cur_d as usize) & 31;
+        let b = (cur_d as usize) & 63;
         while let Some(idx) = buckets[b].pop() {
             active -= 1;
             if dist[idx] != cur_d {
@@ -195,7 +196,7 @@ pub fn distance_map_to(
             let edge_cost = if cur_d == 0 && step_from == 0xff {
                 1u16
             } else {
-                step_from as u16
+                (step_from as u16).min(60)
             };
             let nd = cur_d.saturating_add(edge_cost);
             for dir in 0..4usize {
@@ -210,17 +211,106 @@ pub fn distance_map_to(
                 }
                 if nd < dist[ni] {
                     dist[ni] = nd;
-                    buckets[(nd as usize) & 31].push(ni);
+                    buckets[(nd as usize) & 63].push(ni);
                     active += 1;
                 }
             }
         }
         cur_d = cur_d.wrapping_add(1);
-        if cur_d > 600 {
+        if cur_d > 2400 {
             break;
         }
     }
     dist
+}
+
+/// Builds a threat-weighted extra-cost grid for flanking ESCAPE Dijkstra:
+/// - `zero_items == true` (0..=14): deep flanking around enemy clusters, ZOC walls, reinforcements, and ambushes.
+/// - `zero_items == false` (0..=5): main's lighter detour budget so item-backed squads break out without timing out.
+pub fn build_escape_threat_cost(
+    inp: &PlannerInput,
+    sim: &SimState,
+    ambush_cells: &[bool],
+    tm: &ThreatMap,
+    enemy_slots: &[u8],
+    goals: &[(usize, usize)],
+    zero_items: bool,
+) -> Vec<u8> {
+    let st = &inp.st;
+    let w = st.width;
+    let h = st.height;
+    let n = w * h;
+    let mut extra = vec![0u8; n];
+    let cap: u8 = if zero_items { 14 } else { 5 };
+    let amb_c: u8 = if zero_items { 4 } else { 3 };
+    let occ_c: u8 = if zero_items { 12 } else { 5 };
+    let zoc_c: u8 = if zero_items { 3 } else { 2 };
+    let rein_c: u8 = if zero_items { 5 } else { 2 };
+    for i in 0..n {
+        let mut c = 0u8;
+        if ambush_cells[i] {
+            c = c.saturating_add(amb_c);
+        }
+        let cnt = tm.cell_enemy_count[i];
+        if zero_items {
+            if cnt >= 3 {
+                c = c.saturating_add(6);
+            } else if cnt == 2 {
+                c = c.saturating_add(4);
+            } else if cnt == 1 {
+                c = c.saturating_add(2);
+            }
+        } else if cnt > 0 {
+            c = c.saturating_add(cnt.min(3));
+        }
+        extra[i] = c.min(cap);
+    }
+    for &es in enemy_slots {
+        let eu = &sim.units[es as usize];
+        if eu.status != status::FIELD {
+            continue;
+        }
+        let eidx = eu.y as usize * w + eu.x as usize;
+        extra[eidx] = occ_c;
+        if (eu.flags & unit_flag::CONFUSED) == 0 {
+            for dir in 0..4usize {
+                if let Some((nx, ny)) = neighbour(st, eu.x as usize, eu.y as usize, dir) {
+                    let ni = ny * w + nx;
+                    extra[ni] = extra[ni].saturating_add(zoc_c).min(cap);
+                }
+            }
+        }
+    }
+    if !inp.turn_reinforcements.is_empty() {
+        let cur_t1 = (inp.turn as i32) + 1;
+        for rein in &inp.turn_reinforcements {
+            let dt = (rein.turn as i32) - cur_t1;
+            if dt >= 0 && dt <= 2 {
+                for &(rx, ry) in &rein.spawn_coords {
+                    let rxi = rx as usize;
+                    let ryi = ry as usize;
+                    let y0 = ryi.saturating_sub(2);
+                    let y1 = (ryi + 2).min(h - 1);
+                    let x0 = rxi.saturating_sub(2);
+                    let x1 = (rxi + 2).min(w - 1);
+                    for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            if manhattan(x, y, rxi, ryi) <= 2 {
+                                let idx = y * w + x;
+                                extra[idx] = extra[idx].saturating_add(rein_c).min(cap);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &(gx, gy) in goals {
+        if gx < w && gy < h {
+            extra[gy * w + gx] = 0;
+        }
+    }
+    extra
 }
 
 /// Fast per-enemy threat precomputation for candidate scoring.
@@ -470,6 +560,12 @@ impl BattleCtx {
 
     #[inline]
     pub fn can_trigger_exit(&self, inp: &PlannerInput, slot: u8) -> bool {
+        if (slot as usize) >= PLAYER_SLOTS {
+            return false;
+        }
+        if inp.exit_actor_mask != 0 {
+            return ((inp.exit_actor_mask >> slot) & 1) != 0;
+        }
         inp.any_ally_exit || slot == self.leader_slot || self.is_vip(slot)
     }
 }
@@ -676,24 +772,35 @@ pub fn build_battle_ctx(inp: &PlannerInput) -> BattleCtx {
         (enemy_slots.len() as i32 / 2).clamp(2, 6)
     };
 
-    // Escape distance map & turns needed
+    let slot_can_exit = |os: u8| -> bool {
+        if inp.exit_actor_mask != 0 {
+            ((inp.exit_actor_mask >> os) & 1) != 0
+        } else {
+            inp.any_ally_exit || os == inp.leader_slot || ((vip_mask >> os) & 1) != 0
+        }
+    };
+
+    // Escape distance map (raw for turn budget & monotonic rollout escape_progress across ALL exit-eligible units!)
     let mut escape_map = None;
     let mut escape_turns_needed = 999i32;
     let mut init_escape_dist = 0xffffi32;
-    if !esc_goals.is_empty() && inp.leader_slot != NONE && sim.units[inp.leader_slot as usize].status == status::FIELD {
-        let lu = &sim.units[inp.leader_slot as usize];
-        let lmt = sim.move_type_of(lu);
-        let emap = distance_map_to(st, &esc_goals, lmt, false, None);
-        let ld = emap[lu.y as usize * w + lu.x as usize] as i32;
-        init_escape_dist = ld;
-        let lmv = (move_points(sim.officer_of(inp.leader_slot), &st.items) as i32).max(2);
-        if ld < 0xffff {
-            escape_turns_needed = (ld + lmv - 1) / lmv;
-        }
-        if inp.any_ally_exit {
+    let primary_escaper = our_slots
+        .iter()
+        .copied()
+        .find(|&os| slot_can_exit(os) && sim.units[os as usize].status == status::FIELD);
+    if !esc_goals.is_empty() {
+        if let Some(pes) = primary_escaper {
+            let pmt = sim.move_type_of(&sim.units[pes as usize]);
+            let emap = distance_map_to(st, &esc_goals, pmt, false, None);
             for &os in &our_slots {
+                if !slot_can_exit(os) || sim.units[os as usize].status != status::FIELD {
+                    continue;
+                }
                 let ou = &sim.units[os as usize];
                 let d = emap[ou.y as usize * w + ou.x as usize] as i32;
+                if d < init_escape_dist {
+                    init_escape_dist = d;
+                }
                 if d < 0xffff {
                     let mv = (move_points(sim.officer_of(os), &st.items) as i32).max(2);
                     let t = (d + mv - 1) / mv;
@@ -702,10 +809,22 @@ pub fn build_battle_ctx(inp: &PlannerInput) -> BattleCtx {
                     }
                 }
             }
+            escape_map = Some(emap);
         }
-        escape_map = Some(emap);
     }
-    let escape_reachable = escape_turns_needed < 999 && escape_turns_needed <= rem_turns.max(1);
+    let exit_proven_inactive = our_slots.iter().any(|&os| {
+        if !slot_can_exit(os) {
+            return false;
+        }
+        let ou = &sim.units[os as usize];
+        ou.status == status::FIELD && escape_cells[ou.y as usize * w + ou.x as usize]
+    });
+    if exit_proven_inactive {
+        for c in &mut escape_cells {
+            *c = false;
+        }
+    }
+    let escape_reachable = !exit_proven_inactive && escape_turns_needed < 999 && escape_turns_needed <= rem_turns.max(1);
 
     // Progress distance map toward boss or enemies
     let mut progress_map = None;

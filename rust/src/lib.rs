@@ -125,6 +125,7 @@ mod tests {
             preferred_victory: 0,
             rout_victory_only: false,
             any_ally_exit: false,
+            exit_actor_mask: 0,
             has_multiple_victory: false,
             allow_farm_now: true,
             vip_officer_ids: vec![0],

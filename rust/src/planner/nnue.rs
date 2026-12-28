@@ -150,12 +150,17 @@ pub fn extract_features(node: &RolloutState, inp: &PlannerInput, ctx: &BattleCtx
         .sum();
 
     let esc_dist = if let Some(ref emap) = ctx.escape_map {
-        if vip_alive {
-            let d = emap[(vip_y as usize) * st.width + (vip_x as usize)];
-            if d < 0xffff { (d as f32) / 30.0 } else { 1.0 }
-        } else {
-            1.0
+        let mut best_d = 0xffffu16;
+        for &os in &ctx.tracked_ours {
+            if ctx.can_trigger_exit(inp, os) && sim.units[os as usize].status == status::FIELD {
+                let u = &sim.units[os as usize];
+                let d = emap[(u.y as usize) * st.width + (u.x as usize)];
+                if d < best_d {
+                    best_d = d;
+                }
+            }
         }
+        if best_d < 0xffff { (best_d as f32) / 30.0 } else { 1.0 }
     } else {
         1.0
     };
