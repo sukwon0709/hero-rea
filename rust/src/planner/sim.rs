@@ -548,12 +548,18 @@ pub fn step_full_turn(
     next.combat_progress = ctx.init_progress_sum - prog_sum;
 
     if let Some(ref emap) = ctx.escape_map {
-        if ctx.leader_slot != NONE && next.sim.units[ctx.leader_slot as usize].status == status::FIELD {
-            let lu = &next.sim.units[ctx.leader_slot as usize];
-            let d = emap[lu.y as usize * st.width + lu.x as usize] as i32;
-            if d < 0xffff && ctx.init_escape_dist < 0xffff {
-                next.escape_progress = ctx.init_escape_dist - d;
+        let mut best_d = 0xffffi32;
+        for &os in &ctx.tracked_ours {
+            if ctx.can_trigger_exit(inp, os) && next.sim.units[os as usize].status == status::FIELD {
+                let ou = &next.sim.units[os as usize];
+                let d = emap[ou.y as usize * st.width + ou.x as usize] as i32;
+                if d < best_d {
+                    best_d = d;
+                }
             }
+        }
+        if best_d < 0xffff && ctx.init_escape_dist < 0xffff {
+            next.escape_progress = ctx.init_escape_dist - best_d;
         }
     }
 
@@ -586,7 +592,23 @@ pub fn evaluate_rollout(
 
     // Tier 0B: Victory
     if node.won_turn > 0 {
-        let suppress_early_exit = node.won_by_early_exit && !escape_committed && inp.preferred_victory != 1;
+        let cur_foes = get_alive_enemies(&node.sim).len();
+        let boss_near_exit = ctx.boss_slot != NONE
+            && inp.sim.units[ctx.boss_slot as usize].status == status::FIELD
+            && inp.escape_coords.iter().any(|&(ex, ey)| {
+                manhattan(
+                    inp.sim.units[ctx.boss_slot as usize].x as usize,
+                    inp.sim.units[ctx.boss_slot as usize].y as usize,
+                    ex as usize,
+                    ey as usize,
+                ) <= 2
+            });
+        let suppress_early_exit = node.won_by_early_exit
+            && !escape_committed
+            && inp.preferred_victory != 1
+            && ctx.rem_turns > ctx.finish_buffer + 5
+            && cur_foes > 3
+            && !boss_near_exit;
         let suppress_farm_win = (safe_farm_mode || ctx.safe_farm_allowed)
             && !urgent_finish
             && !escape_committed
@@ -619,7 +641,11 @@ pub fn evaluate_rollout(
     };
     sc -= dead_allies * ally_death_pen;
     sc -= (node.ally_deaths_t1 as f64) * (if escape_committed { 2_000.0 } else if hold_boss_cleanup { 5_000.0 } else { 15_000.0 });
-    sc += (node.vip_min_hp_ratio as f64) * (if escape_committed { 22_000.0 } else { 8_500.0 });
+    sc += (node.vip_min_hp_ratio as f64) * (if escape_committed {
+        if ctx.total_team_hp_items == 0 { 28_000.0 } else { 22_000.0 }
+    } else {
+        8_500.0
+    });
     if !escape_committed && !boss_rush && node.vip_min_hp_ratio < 0.48 {
         sc -= ((0.48 - node.vip_min_hp_ratio) as f64) * 60_000.0;
     }
@@ -683,23 +709,39 @@ pub fn evaluate_rollout(
                     }
                 }
             }
-        } else if threats_next >= 2 && lhp_r < 0.65 {
-            sc -= ((threats_next - 1) as f64) * 9_500.0;
+        } else if threats_next >= 2 {
+            let esc_clock_tight = ctx.total_team_hp_items == 0 && ctx.rem_turns <= ctx.escape_turns_needed + 4;
+            let per_threat = if esc_clock_tight {
+                if lhp_r < 0.55 { 14_000.0 } else { 0.0 }
+            } else if ctx.total_team_hp_items == 0 {
+                if lhp_r < 0.55 { 22_000.0 } else if lhp_r < 0.80 { 12_000.0 } else { 5_500.0 }
+            } else if lhp_r < 0.65 {
+                11_000.0
+            } else {
+                3_500.0
+            };
+            sc -= ((threats_next - 1) as f64) * per_threat;
+        } else if ctx.total_team_hp_items == 0 && threats_next >= 1 && lhp_r < 0.48 && ctx.rem_turns > ctx.escape_turns_needed + 3 {
+            sc -= 14_000.0;
         }
     }
 
     // Tier 1B: Objective & Combat Tempo
     if escape_committed {
-        // Pure breakout priority: advancing VIP toward exit strictly dominates standing still to chip enemies!
-        sc += (node.escape_progress as f64) * 26_000.0;
+        // Breakout priority balanced against 0-item VIP survival!
+        let esc_step_w = if ctx.total_team_hp_items == 0 { 25_000.0 } else { 26_000.0 };
+        sc += (node.escape_progress as f64) * esc_step_w;
         if node.escape_progress > 0 {
-            sc += 24_000.0;
+            sc += if ctx.total_team_hp_items == 0 { 22_000.0 } else { 24_000.0 };
         } else {
             sc -= 12_000.0;
         }
         sc += (node.enemies_killed as f64) * 4_500.0;
         sc += (node.enemy_hp_bars_removed as f64) * 1_800.0;
         sc += (node.concave_hp_sum as f64) * 2_400.0;
+        if node.switch_activated {
+            sc += 28_000.0;
+        }
         if node.ambush_popped {
             sc -= 3_500.0;
         }
@@ -761,6 +803,32 @@ pub fn evaluate_rollout(
         }
         sc += (ready_attackers.min(4) as f64) * 3_200.0;
     }
+    if hold_boss_cleanup && ctx.has_band_unit {
+        let mut band_mp_pairs = 0i32;
+        for &os in &ctx.tracked_ours {
+            let ou = &node.sim.units[os as usize];
+            if ou.status != status::FIELD {
+                continue;
+            }
+            let oo = node.sim.officer_of(os);
+            if oo.cls == CLASS_BAND || oo.cls == CLASS_SUPPLY {
+                continue;
+            }
+            if max_mp(oo) >= 12 && ou.mp < 16 {
+                for &bs in &ctx.tracked_ours {
+                    let bu = &node.sim.units[bs as usize];
+                    if bu.status == status::FIELD
+                        && node.sim.officer_of(bs).cls == CLASS_BAND
+                        && manhattan(ou.x as usize, ou.y as usize, bu.x as usize, bu.y as usize) == 1
+                    {
+                        band_mp_pairs += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        sc += (band_mp_pairs.min(3) as f64) * 950.0;
+    }
 
     // Tier 2: Concave HP, Events, Terrain, Anti-Stall
     let breach_push = boss_rush
@@ -815,8 +883,28 @@ pub fn evaluate_rollout(
     } else {
         160.0
     };
+    let zero_items = ctx.total_team_hp_items == 0;
     sc += (node.combat_progress as f64) * prog_w;
-    sc += (node.end_terrain_def_avg as f64) * (if urgent_finish { 18.0 } else { 48.0 });
+    sc += (node.end_terrain_def_avg as f64) * (if urgent_finish { 18.0 } else if zero_items { 88.0 } else { 48.0 });
+    if zero_items && !hold_boss_cleanup && !boss_rush && !ctx.pace_tight {
+        let mut rec_shuttle_val = 0.0f64;
+        for &os in &ctx.tracked_ours {
+            let ou = &node.sim.units[os as usize];
+            if ou.status != status::FIELD {
+                continue;
+            }
+            let oo = node.sim.officer_of(os);
+            let hp_r = (oo.hp as f32) / (max_hp(oo).max(1) as f32);
+            let on_rec = on_recovery_terrain(&inp.st, ou.x as usize, ou.y as usize);
+            let tdef = terrain_defence(inp.st.terrain_at(ou.x as usize, ou.y as usize));
+            if on_rec && hp_r < 0.85 {
+                rec_shuttle_val += if ctx.is_vip(os) { 820.0 } else { 480.0 };
+            } else if on_rec || tdef >= 20 {
+                rec_shuttle_val += 180.0;
+            }
+        }
+        sc += rec_shuttle_val;
+    }
     sc -= (node.items_used as f64) * (if ctx.total_team_hp_items <= 6 { 1_500.0 } else if ctx.total_team_hp_items <= 12 { 500.0 } else { 220.0 });
     sc -= (node.tactic_books_used as f64) * 18.0;
 

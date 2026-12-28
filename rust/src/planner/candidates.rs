@@ -163,6 +163,13 @@ pub fn generate_unit_candidates(
         .iter()
         .filter(|d| d.ally_slot == slot && sim.units[d.enemy_slot as usize].status == status::FIELD)
         .collect();
+    let has_active_defect = my_duels.iter().any(|d| d.is_defect);
+    let vip_solo_combatant = vip
+        && !ctx.tracked_ours.iter().any(|&os| {
+            os != slot
+                && sim.units[os as usize].status == status::FIELD
+                && !matches!(sim.officer_of(os).cls, CLASS_BAND | CLASS_SUPPLY)
+        });
 
     let my_treasure = inp.treasures.iter().find(|tr| {
         !tr.is_switch
@@ -263,9 +270,12 @@ pub fn generate_unit_candidates(
         PolicyStyle::RegroupHeal => 1.15,
     };
 
-    // Band `+` cross aura bonus helper (adjacent to allies needing MP / Band units)
+    // Band `+` cross aura bonus helper (adjacent to ANY ally needing MP / Band units — includes Lord & combat casters!)
+    let my_max_mp = max_mp(o).min(255) as u8;
+    let my_needs_mp = !is_band && my_max_mp >= 8 && u.mp < my_max_mp;
+    let my_mp_starved = !is_band && my_max_mp >= 12 && u.mp < 16;
     let band_cross_bonus = |tx: usize, ty: usize| -> f32 {
-        if is_escape || (is_boss_strike && ctx.pace_tight) {
+        if is_escape || (is_boss_strike && ctx.pace_tight && !my_mp_starved) {
             return 0.0;
         }
         let mut bonus = 0.0f32;
@@ -278,10 +288,20 @@ pub fn generate_unit_candidates(
                 continue;
             }
             let no = sim.officer_of(ns);
-            if is_band && (no.cls == CLASS_BAND || no.cls == CLASS_SUPPLY || no.cls == CLASS_SORCERER || sim.units[ns as usize].mp < max_mp(no).min(255) as u8) {
-                bonus += if is_farm { 160.0 } else { 55.0 };
-            } else if !is_band && no.cls == CLASS_BAND && (is_supply || o.cls == CLASS_SORCERER) {
-                bonus += if is_farm { 160.0 } else { 65.0 };
+            let nmax = max_mp(no).min(255) as u8;
+            let nmp = sim.units[ns as usize].mp;
+            if is_band {
+                if nmax >= 12 && nmp < 16 {
+                    bonus += if ctx.hold_boss_cleanup { 380.0 } else if is_farm { 220.0 } else { 190.0 };
+                } else if nmax >= 8 && (nmp < nmax || no.cls == CLASS_BAND || no.cls == CLASS_SUPPLY || no.cls == CLASS_SORCERER) {
+                    bonus += if is_farm { 160.0 } else { 75.0 };
+                }
+            } else if no.cls == CLASS_BAND {
+                if my_mp_starved {
+                    bonus += if ctx.hold_boss_cleanup { 360.0 } else if is_farm { 210.0 } else { 180.0 };
+                } else if my_needs_mp || is_supply || o.cls == CLASS_SORCERER {
+                    bonus += if is_farm { 160.0 } else { 75.0 };
+                }
             }
         }
         bonus
@@ -297,13 +317,29 @@ pub fn generate_unit_candidates(
         && hp_ratio >= 0.72
         && (is_boss_strike || style == PolicyStyle::Assault);
 
+    let boss_in_or_near_exit = ctx.boss_slot != NONE
+        && sim.units[ctx.boss_slot as usize].status == status::FIELD
+        && inp.escape_coords.iter().any(|&(ex, ey)| {
+            manhattan(
+                sim.units[ctx.boss_slot as usize].x as usize,
+                sim.units[ctx.boss_slot as usize].y as usize,
+                ex as usize,
+                ey as usize,
+            ) <= 2
+        });
+    let suppress_exit_tile = !is_escape
+        && inp.preferred_victory != 1
+        && alive_enemies.len() > 3
+        && ctx.rem_turns > ctx.finish_buffer + 5
+        && !boss_in_or_near_exit;
+
     for &(tx, ty) in &tiles {
         let tidx = ty * st.width + tx;
         if ctx.escape_cells[tidx] {
-            if !can_exit {
+            if !can_exit && is_escape && inp.escape_coords.len() <= 2 {
                 continue;
             }
-            if !is_escape && inp.preferred_victory != 1 && !alive_enemies.is_empty() {
+            if can_exit && suppress_exit_tile {
                 continue;
             }
         }
@@ -369,7 +405,14 @@ pub fn generate_unit_candidates(
                 } else {
                     2_400.0 + ((attackers - 2) as f32) * 850.0
                 };
-            } else if vip && attackers >= 1 && ctx.tracked_ours.len() >= 3 && !is_escape && !vip_safe_farm_chip {
+            } else if vip
+                && attackers >= 1
+                && ctx.tracked_ours.len() >= 3
+                && !is_escape
+                && !vip_safe_farm_chip
+                && !(vip_solo_combatant && (is_boss_strike || ctx.hold_boss_cleanup))
+                && !(has_active_defect && alive_enemies.len() <= 2)
+            {
                 pos_sc -= 720.0;
             }
             pos_sc -= eff_dmg * (if vip { if is_escape { 0.55 } else if vip_safe_farm_chip { 0.20 } else { 0.70 } } else if is_support { 0.50 } else if is_baiter { 0.12 } else { threat_w });
@@ -438,15 +481,31 @@ pub fn generate_unit_candidates(
             }
         }
 
-        pos_sc += t_def * (if attackers > 0 { if zero_items { 7.6 } else { 6.0 } } else { if zero_items { 2.8 } else { 2.0 } });
-        if is_rec && (hp_ratio < 0.90 || u.morale < 75) {
-            pos_sc += if zero_items && hp_ratio < 0.72 {
-                580.0
-            } else if hp_ratio < 0.60 {
-                420.0
+        let needs_rec_shuttle = zero_items
+            && !is_escape
+            && !is_farm
+            && !is_boss_strike
+            && !ctx.hold_boss_cleanup
+            && !ctx.pace_tight
+            && ((vip && hp_ratio < 0.72) || (!vip && hp_ratio < 0.54));
+
+        let zero_item_fortress = zero_items && !is_escape && !is_boss_strike && !ctx.hold_boss_cleanup && !ctx.pace_tight;
+        pos_sc += t_def
+            * (if attackers > 0 {
+                if zero_item_fortress { 11.5 } else { 6.0 }
+            } else if zero_item_fortress {
+                4.2
             } else {
-                180.0
-            };
+                2.0
+            });
+        if is_rec {
+            if needs_rec_shuttle && attackers == 0 {
+                pos_sc += 820.0; // Park wounded 0-item unit on safe village/fort to heal +20% HP/turn!
+            } else if zero_item_fortress && (hp_ratio < 0.92 || attackers > 0) {
+                pos_sc += if hp_ratio < 0.75 { 680.0 } else { 340.0 };
+            } else if hp_ratio < 0.90 || u.morale < 75 {
+                pos_sc += if hp_ratio < 0.60 { 420.0 } else { 180.0 };
+            }
         }
         pos_sc += band_cross_bonus(tx, ty);
 
@@ -476,7 +535,15 @@ pub fn generate_unit_candidates(
                 }
             }
         } else if ctx.ambush_cells[tidx] && alive_enemies.len() >= 2 && !is_boss_strike {
-            pos_sc -= if vip { 2_400.0 } else if ctx.nearby_charging_enemies >= 1 { 1_500.0 } else { 280.0 };
+            pos_sc -= if is_escape {
+                260.0 // Prefer short flank around ambush, NEVER freeze VIP at the escape choke!
+            } else if vip {
+                2_400.0
+            } else if ctx.nearby_charging_enemies >= 1 {
+                1_500.0
+            } else {
+                280.0
+            };
         }
         if vip && !is_escape && !inp.turn_reinforcements.is_empty() {
             let cur_t1 = (inp.turn as i32) + 1;
@@ -491,26 +558,61 @@ pub fn generate_unit_candidates(
             }
         }
 
-        // Dijkstra progress toward primary objective
+        // Dijkstra progress toward primary objective (balanced 0..=14 threat-weighted Dijkstra in ESCAPE)
         let mut prog = 0i32;
         if let Some(gd) = uctx.goal_dist {
             let nd = gd[tidx];
             if nd < 0xffff && my_dist < 0xffff {
-                prog = (my_dist as i32) - (nd as i32);
+                let raw_p = (my_dist as i32) - (nd as i32);
+                prog = if is_escape { raw_p.clamp(-10, 10) } else { raw_p };
+            }
+            // In ESCAPE mode, prevent non-exiter escorts from body-blocking narrow bridges directly ahead of the escaper!
+            if is_escape && !can_exit && !inp.any_ally_exit && nd < 0xffff {
+                if let Some((vx, vy)) = uctx.vip_pos {
+                    let vip_d = gd[vy * st.width + vx];
+                    if vip_d < 0xffff && nd < vip_d && manhattan(tx, ty, vx, vy) <= 3 {
+                        let mut passable_n = 0u8;
+                        let vmt = if ctx.leader_slot != NONE {
+                            sim.move_type_of(&sim.units[ctx.leader_slot as usize])
+                        } else {
+                            0
+                        };
+                        for dir in 0..4usize {
+                            if let Some((nx, ny)) = neighbour(st, tx, ty, dir) {
+                                if move_cost(vmt, st.terrain_at(nx, ny)) < 100 {
+                                    passable_n += 1;
+                                }
+                            }
+                        }
+                        if passable_n <= 2 {
+                            pos_sc -= 520.0; // Vacate narrow choke/bridge so escaper can sprint through!
+                        }
+                    }
+                }
             }
         }
         let prog_mult = if zero_enemy_ambush {
             if matches_zero_ambush { 280.0 } else { 0.0 }
         } else if is_escape {
             if can_exit {
-                680.0
+                580.0
+            } else if vip {
+                0.0 // Non-exiter VIP (e.g. #23 신야1 where another officer holds the exit) MUST strictly evade enemies!
+            } else if zero_items && !is_band && !is_supply && uctx.vip_threateners.is_empty() {
+                260.0 // 0-item vanguard escorts sprint ahead along escape corridor to clear blockers & absorb ambushes!
             } else if !uctx.vip_threateners.is_empty() {
-                45.0
+                if zero_items { 80.0 } else { 32.0 }
             } else {
-                180.0
+                if zero_items { 140.0 } else { 120.0 }
             }
+        } else if needs_rec_shuttle {
+            0.0 // Wounded 0-item unit rotates back to recovery terrain while healthy allies hold the line!
         } else if is_boss_strike {
-            if vip { 14.0 } else { 215.0 }
+            if vip {
+                if vip_solo_combatant { 125.0 } else { 14.0 }
+            } else {
+                215.0
+            }
         } else if is_farm {
             if vip && hp_ratio >= 0.72 { 38.0 } else { 12.0 }
         } else if is_regroup {
@@ -519,7 +621,7 @@ pub fn generate_unit_candidates(
             if is_baiter { 55.0 } else { 14.0 }
         } else if style == PolicyStyle::Assault {
             if vip {
-                18.0
+                if vip_solo_combatant && ctx.hold_boss_cleanup { 110.0 } else { 18.0 }
             } else if passive_siege_breach {
                 155.0
             } else if ctx.nearby_charging_enemies == 0 {
@@ -528,11 +630,13 @@ pub fn generate_unit_candidates(
                 58.0
             }
         } else {
-            // Phalanx: tight defensive march when enemies are charging; steady advance against passive garrisons!
+            // Phalanx: on 0-item vs charging wave, anchor on high-DEF/village terrain instead of marching onto open plains!
             if vip {
-                14.0
+                if vip_solo_combatant && ctx.hold_boss_cleanup { 95.0 } else { 14.0 }
             } else if ctx.nearby_charging_enemies == 0 && ctx.avg_squad_hp_ratio >= 0.72 {
                 105.0
+            } else if zero_items && ctx.nearby_charging_enemies >= 2 && !ctx.pace_tight {
+                8.0
             } else {
                 32.0
             }
@@ -540,7 +644,7 @@ pub fn generate_unit_candidates(
 
         // Generalized BREACHER pull-edge positioning (strictly Dijkstra — never Manhattan through castle walls!)
         let mut role_pull = 0.0f32;
-        if is_breacher && my_breach_dist < 0xffff {
+        if is_breacher && !needs_rec_shuttle && my_breach_dist < 0xffff {
             if let Some(bd) = uctx.role_plan.breach_edge_dist.as_deref() {
                 let nd = bd[tidx];
                 if nd < 0xffff {
@@ -548,32 +652,59 @@ pub fn generate_unit_candidates(
                 }
             }
         }
+        // Active duel / defection approach gradient when distance > 1 (prevents recruitable-defect timeouts!)
+        if !is_escape && !lethal && !my_duels.is_empty() {
+            let mut best_duel_pull = 0.0f32;
+            for d in &my_duels {
+                if d.ends_battle && is_farm {
+                    continue;
+                }
+                let eu = &sim.units[d.enemy_slot as usize];
+                let d_prev = manhattan(u.x as usize, u.y as usize, eu.x as usize, eu.y as usize) as i32;
+                let d_now = manhattan(tx, ty, eu.x as usize, eu.y as usize) as i32;
+                if d_prev > 1 && (d.is_defect || d_prev <= 10) {
+                    let mult = if d.is_defect && (alive_enemies.len() <= 3 || ctx.hold_boss_cleanup) {
+                        340.0
+                    } else if d.is_defect {
+                        180.0
+                    } else {
+                        115.0
+                    };
+                    let pull = ((d_prev - d_now) as f32) * mult;
+                    if pull > best_duel_pull {
+                        best_duel_pull = pull;
+                    }
+                }
+            }
+            role_pull += best_duel_pull;
+        }
 
         // Action-tile forward tie-breaker (vital so ESCAPE VIP moves + self-heals on the same turn!)
         let act_prog_bonus = if is_escape && can_exit {
-            (prog as f32) * 560.0
+            (prog as f32) * 460.0
         } else if is_boss_strike && !vip {
             (prog as f32) * 38.0
-        } else if !is_farm && !is_regroup && !vip {
+        } else if !is_farm && !is_regroup && !needs_rec_shuttle && !vip {
             (prog as f32) * 18.0
         } else {
             0.0
         };
 
-        // RegroupHeal recovery shuttle gradient
+        // Per-unit & RegroupHeal recovery-terrain shuttle gradient (works in ALL combat styles on 0-item!)
         let mut rec_pull = 0.0f32;
-        if is_regroup && hp_ratio < 0.80 {
+        if (is_regroup && hp_ratio < 0.80) || needs_rec_shuttle {
             if let Some(rd) = uctx.rec_dist {
                 let nd = rd[tidx];
                 if nd < 0xffff && my_rec_dist < 0xffff {
-                    rec_pull = ((my_rec_dist as i32) - (nd as i32)) as f32 * 130.0;
+                    let mult = if needs_rec_shuttle { 175.0 } else { 130.0 };
+                    rec_pull = ((my_rec_dist as i32) - (nd as i32)) as f32 * mult;
                 }
             }
         }
 
-        // Switch Dijkstra routing (castle gates / drawbridges like #46 허창2!)
+        // Switch Dijkstra routing (castle gates / drawbridges like #43 완2 & #46 허창2 — active even in ESCAPE for non-VIP!)
         let mut switch_pull = 0.0f32;
-        if !is_escape && !vip && uctx.switch_target.is_some() {
+        if !vip && uctx.switch_target.is_some() {
             if let Some(sd) = uctx.switch_dist {
                 let nd = sd[tidx];
                 if nd < 0xffff && my_sw_dist < 0xffff {
@@ -584,7 +715,23 @@ pub fn generate_unit_candidates(
 
         // VIP cohesion, frontline screen & ANTI-CORNER-TRAP guard!
         let mut vip_pos_adj = 0.0f32;
-        if vip && !is_escape && !zero_enemy_ambush && !is_farm {
+        if is_escape && vip && !can_exit {
+            // Non-exiter VIP in ESCAPE: strictly flee incoming threats & shelter on high-DEF/recovery terrain!
+            if attackers == 0 {
+                vip_pos_adj += 1_500.0;
+            } else {
+                vip_pos_adj -= eff_dmg * 2.2 + (attackers as f32) * 750.0;
+            }
+            if is_rec {
+                vip_pos_adj += 550.0;
+            }
+        } else if vip
+            && !is_escape
+            && !zero_enemy_ambush
+            && !is_farm
+            && !(has_active_defect && alive_enemies.len() <= 2)
+            && !(vip_solo_combatant && (is_boss_strike || ctx.hold_boss_cleanup))
+        {
             if let Some((cx, cy)) = uctx.escort_center {
                 let d_prev = manhattan(u.x as usize, u.y as usize, cx, cy) as i32;
                 let d_now = manhattan(tx, ty, cx, cy) as i32;
@@ -629,11 +776,26 @@ pub fn generate_unit_candidates(
             } else if let Some((px, py)) = vip_nearest_pursuer {
                 let d_prev = manhattan(u.x as usize, u.y as usize, px, py) as i32;
                 let d_now = manhattan(tx, ty, px, py) as i32;
-                let p_near_vip = uctx.vip_pos.map_or(false, |(vx, vy)| manhattan(vx, vy, px, py) <= 6);
+                let p_near_vip = uctx.vip_pos.map_or(false, |(vx, vy)| manhattan(vx, vy, px, py) <= 8);
                 if p_near_vip && d_now == 1 {
                     rescue_pull += 1_750.0;
-                } else if p_near_vip && d_prev <= 9 {
-                    rescue_pull += ((d_prev - d_now) as f32) * 220.0;
+                } else if p_near_vip && d_prev <= 18 {
+                    rescue_pull += ((d_prev - d_now) as f32) * (if d_prev <= 9 { 220.0 } else { 150.0 });
+                }
+            }
+            if !can_exit && rescue_pull == 0.0 {
+                if let Some((vx, vy)) = uctx.vip_pos {
+                    let is_behind_vip = uctx.goal_dist.map_or(true, |gd| {
+                        let vd = gd[vy * st.width + vx];
+                        vd == 0xffff || my_dist > vd.saturating_add(2)
+                    });
+                    if is_behind_vip || !uctx.vip_threateners.is_empty() {
+                        let d_prev = manhattan(u.x as usize, u.y as usize, vx, vy) as i32;
+                        let d_now = manhattan(tx, ty, vx, vy) as i32;
+                        if d_prev > 4 && d_now < d_prev {
+                            rescue_pull += ((d_prev - d_now) as f32) * 140.0;
+                        }
+                    }
                 }
             }
             if has_hp_heal_cap && (uctx.vip_hp_ratio < 0.78 || (ctx.leader_slot != NONE && uctx.role_plan.is_in_danger(ctx.leader_slot, sim.officer_of(ctx.leader_slot).hp, true))) {
@@ -670,7 +832,7 @@ pub fn generate_unit_candidates(
         let move_sc = pos_sc + (prog as f32) * prog_mult + role_pull + rec_pull + switch_pull + vip_pos_adj + rescue_pull;
 
         // --- Category 0: SPECIAL OBJECTIVES (Exit, Duel/Defection, Switch, Treasure) ---
-        if is_escape && can_exit && ctx.escape_cells[tidx] {
+        if can_exit && ctx.escape_cells[tidx] && !suppress_exit_tile {
             offer(ScoredAction {
                 action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Wait, id: 0, target: NONE },
                 score: 50_000.0,
@@ -779,9 +941,10 @@ pub fn generate_unit_candidates(
                     false,
                 );
                 let kills = dmg >= eo.hp;
-                let protected_defect = inp.duels.iter().any(|d| {
-                    d.is_defect && d.enemy_slot == es && sim.units[d.ally_slot as usize].status == status::FIELD
-                });
+                let protected_defect = ctx.rem_turns > 3
+                    && inp.duels.iter().any(|d| {
+                        d.is_defect && d.enemy_slot == es && sim.units[d.ally_slot as usize].status == status::FIELD
+                    });
                 if protected_defect {
                     continue;
                 }
@@ -807,7 +970,20 @@ pub fn generate_unit_candidates(
                     if raw_c >= (o.hp as f32) * (if vip { 0.65 } else { 0.92 }) {
                         continue;
                     }
-                    counter_pen = raw_c * ((eo.force as f32) / 150.0).min(1.0) * 0.65;
+                    if zero_items && is_farm && (raw_c >= (o.hp as f32) * 0.35 || hp_ratio < 0.70) {
+                        continue;
+                    }
+                    let c_mult = if zero_items && !is_boss_strike && !ctx.hold_boss_cleanup {
+                        1.05
+                    } else {
+                        0.65
+                    };
+                    counter_pen = raw_c * ((eo.force as f32) / 150.0).min(1.0) * c_mult;
+                    if needs_rec_shuttle {
+                        counter_pen += 1_100.0; // Wounded 0-item unit: take free ranged/kills only, never suicide into counters!
+                    } else if zero_items && !is_boss_strike && !ctx.hold_boss_cleanup && raw_c >= (o.hp as f32) * 0.40 {
+                        counter_pen += 420.0;
+                    }
                 }
 
                 let raw_exp = combat_exp(true, o.level, eo.level, kills, es) as i32;
@@ -826,7 +1002,13 @@ pub fn generate_unit_candidates(
                     }
                     if is_escape && !vip {
                         if inp.escape_coords.iter().any(|&(ex, ey)| manhattan(eu.x as usize, eu.y as usize, ex as usize, ey as usize) <= 2) {
-                            sc += if kills { 1_900.0 } else { 950.0 };
+                            sc += if kills { 2_200.0 } else { 1_150.0 };
+                        } else if let (Some((vx, vy)), Some(gd)) = (uctx.vip_pos, uctx.goal_dist) {
+                            let vip_d = gd[vy * st.width + vx];
+                            let foe_d = gd[eu.y as usize * st.width + eu.x as usize];
+                            if vip_d < 0xffff && foe_d < vip_d && manhattan(eu.x as usize, eu.y as usize, vx, vy) <= 11 {
+                                sc += if kills { 2_400.0 } else { 1_250.0 };
+                            }
                         }
                     }
                 }
@@ -837,11 +1019,11 @@ pub fn generate_unit_candidates(
                 }
                 if kills {
                     let (dmg_wo, _, atk_wo) = estimate_cell_damage(st, sim, tm, slot, tx, ty, es);
-                    if lethal && (dmg_wo as f32) < (o.hp as f32) * 0.85 {
-                        sc += 4_400.0;
+                    if lethal && (dmg_wo as f32) < (o.hp as f32) * (if vip { 0.50 } else { 0.85 }) {
+                        sc += if vip { 15_000.0 } else { 4_400.0 };
                     }
                     if vip && !is_escape && atk_wo == 0 {
-                        sc += 1_450.0; // Safe zero-threat VIP kill finisher!
+                        sc += 2_200.0; // Refund single-attacker penalty + reward 100% zero-threat VIP kill finisher!
                     }
                     let wins_now = alive_enemies.len() <= 1 || (es == ctx.boss_slot && !inp.rout_victory_only);
                     sc += if wins_now { 6_500.0 } else { 1_450.0 };
@@ -894,9 +1076,10 @@ pub fn generate_unit_candidates(
                         est_dmg /= 2;
                     }
                     let kills = est_dmg >= eo.hp as i32;
-                    let protected_defect = inp.duels.iter().any(|d| {
-                        d.is_defect && d.enemy_slot == es && sim.units[d.ally_slot as usize].status == status::FIELD
-                    });
+                    let protected_defect = ctx.rem_turns > 3
+                        && inp.duels.iter().any(|d| {
+                            d.is_defect && d.enemy_slot == es && sim.units[d.ally_slot as usize].status == status::FIELD
+                        });
                     if protected_defect {
                         continue;
                     }
@@ -1168,9 +1351,10 @@ pub fn generate_unit_candidates(
                     if !tactic_terrain_ok(elem, st.terrain_at(eu.x as usize, eu.y as usize)) {
                         continue;
                     }
-                    let protected_defect = inp.duels.iter().any(|d| {
-                        d.is_defect && d.enemy_slot == es && sim.units[d.ally_slot as usize].status == status::FIELD
-                    });
+                    let protected_defect = ctx.rem_turns > 3
+                        && inp.duels.iter().any(|d| {
+                            d.is_defect && d.enemy_slot == es && sim.units[d.ally_slot as usize].status == status::FIELD
+                        });
                     if protected_defect {
                         continue;
                     }
@@ -1375,13 +1559,26 @@ pub fn compute_vip_rear_anchor(
     Some((cx, cy))
 }
 
-/// Builds a fast, clean sequential seed team plan for a given `PolicyStyle`.
+/// Builds a fast, clean sequential seed team plan for a given `PolicyStyle` (flank_escape=true by default).
 pub fn generate_seed_plan(
     inp: &PlannerInput,
     base_sim: &SimState,
     ctx: &BattleCtx,
     style: PolicyStyle,
     sc_buf: &mut AiScratch,
+) -> Vec<DirectAction> {
+    generate_seed_plan_with_escape(inp, base_sim, ctx, style, sc_buf, true)
+}
+
+/// Builds a sequential seed team plan with selectable ESCAPE corridor mode (`flank_escape = true` uses 0..=14
+/// threat-flanking Dijkstra; `false` uses raw shortest-path Direct Sprint Dijkstra).
+pub fn generate_seed_plan_with_escape(
+    inp: &PlannerInput,
+    base_sim: &SimState,
+    ctx: &BattleCtx,
+    style: PolicyStyle,
+    sc_buf: &mut AiScratch,
+    flank_escape: bool,
 ) -> Vec<DirectAction> {
     let st = &inp.st;
     let mut sim = base_sim.clone();
@@ -1419,12 +1616,23 @@ pub fn generate_seed_plan(
 
     let mut goal_maps: [Option<Vec<u16>>; 4] = [None, None, None, None];
     let mut rec_maps: [Option<Vec<u16>>; 4] = [None, None, None, None];
-    let safe_rec: Vec<(usize, usize)> = if style == PolicyStyle::RegroupHeal {
-        ctx.all_rec_coords
+    let want_rec_maps = style == PolicyStyle::RegroupHeal || ctx.total_team_hp_items <= 2;
+    let safe_rec: Vec<(usize, usize)> = if want_rec_maps && !ctx.all_rec_coords.is_empty() {
+        let mut r0: Vec<(usize, usize)> = ctx
+            .all_rec_coords
             .iter()
             .copied()
             .filter(|&(rx, ry)| tm.cell_enemy_count[ry * st.width + rx] == 0)
-            .collect()
+            .collect();
+        if r0.is_empty() {
+            r0 = ctx
+                .all_rec_coords
+                .iter()
+                .copied()
+                .filter(|&(rx, ry)| tm.cell_enemy_count[ry * st.width + rx] <= 1)
+                .collect();
+        }
+        r0
     } else {
         Vec::new()
     };
@@ -1458,35 +1666,12 @@ pub fn generate_seed_plan(
         }
     }
 
-    // Threat-penalized escape corridor map for VIP in ESCAPE mode (skirts around enemy clusters & ambushes!)
-    let mut vip_escape_extra: Option<Vec<u8>> = None;
-    if style == PolicyStyle::Escape && !goals.is_empty() {
-        let mut extra = vec![0u8; st.width * st.height];
-        for i in 0..extra.len() {
-            if ctx.ambush_cells[i] {
-                extra[i] = extra[i].saturating_add(3).min(5);
-            }
-            let cnt = tm.cell_enemy_count[i];
-            if cnt > 0 {
-                extra[i] = extra[i].saturating_add(cnt.min(3)).min(5);
-            }
-        }
-        for &es in &enemy_slots {
-            let eu = &sim.units[es as usize];
-            for dir in 0..4usize {
-                if let Some((nx, ny)) = neighbour(st, eu.x as usize, eu.y as usize, dir) {
-                    let ni = ny * st.width + nx;
-                    extra[ni] = extra[ni].saturating_add(2).min(5);
-                }
-            }
-        }
-        for &(gx, gy) in &goals {
-            if gx < st.width && gy < st.height {
-                extra[gy * st.width + gx] = 0;
-            }
-        }
-        vip_escape_extra = Some(extra);
-    }
+    // Threat-weighted escape corridor map for VIP in ESCAPE mode (flanking vs direct shortest-path sprint!)
+    let vip_escape_extra: Option<Vec<u8>> = if flank_escape && style == PolicyStyle::Escape && !goals.is_empty() {
+        Some(build_escape_threat_cost(inp, &sim, &ctx.ambush_cells, &tm, &enemy_slots, &goals, ctx.total_team_hp_items == 0))
+    } else {
+        None
+    };
 
     for &s in &our_slots {
         let mt = sim.move_type_of(&sim.units[s as usize]);
@@ -1498,7 +1683,7 @@ pub fn generate_seed_plan(
             }
             goal_maps[mt] = Some(m);
         }
-        if style == PolicyStyle::RegroupHeal && rec_maps[mt].is_none() && !safe_rec.is_empty() {
+        if want_rec_maps && rec_maps[mt].is_none() && !safe_rec.is_empty() {
             rec_maps[mt] = Some(distance_map_to(st, &safe_rec, mt, false, None));
         }
     }

@@ -23,7 +23,7 @@ fn eval_leaf(
     boss_rush: bool,
 ) -> f64 {
     let mut sc = evaluate_rollout(node, inp, ctx, escape_committed, safe_farm_mode, boss_rush);
-    if node.won_turn == 0 && node.vip_dead_turn == 0 && nnue::IS_TRAINED {
+    if node.won_turn == 0 && node.vip_dead_turn == 0 && !escape_committed && nnue::IS_TRAINED {
         let win_p = nnue::evaluate_state(node, inp, ctx);
         sc += ((win_p - 0.5) as f64) * 14_000.0;
     }
@@ -57,33 +57,34 @@ fn run_macro_playout(
         if cur_ours == 0 || cur_foes == 0 {
             break;
         }
-        let style = match mode {
-            3 => PolicyStyle::Escape,
-            4 => if step < 2 { PolicyStyle::Phalanx } else { PolicyStyle::Escape },
+        let (style, flank_esc) = match mode {
+            3 => (PolicyStyle::Escape, true),
+            5 => (PolicyStyle::Escape, false),
+            4 => if step < 2 { (PolicyStyle::Phalanx, true) } else { (PolicyStyle::Escape, true) },
             2 => if ctx.boss_slot != NONE && state.sim.units[ctx.boss_slot as usize].status == status::FIELD {
-                PolicyStyle::BossStrike
+                (PolicyStyle::BossStrike, true)
             } else {
-                PolicyStyle::Assault
+                (PolicyStyle::Assault, true)
             },
             1 => {
                 if cur_foes >= cur_ours + 3 {
-                    PolicyStyle::BaitSafe
+                    (PolicyStyle::BaitSafe, true)
                 } else {
-                    PolicyStyle::Phalanx
+                    (PolicyStyle::Phalanx, true)
                 }
             }
             _ => {
                 let rem_left = (ctx.rem_turns - step as i32).max(1);
                 if ctx.boss_slot != NONE && !inp.rout_victory_only && (rem_left <= ctx.finish_buffer + 2 || cur_foes <= 2) {
-                    PolicyStyle::BossStrike
+                    (PolicyStyle::BossStrike, true)
                 } else if cur_foes > cur_ours + 2 {
-                    PolicyStyle::Phalanx
+                    (PolicyStyle::Phalanx, true)
                 } else {
-                    PolicyStyle::Assault
+                    (PolicyStyle::Assault, true)
                 }
             }
         };
-        let plan = generate_seed_plan(inp, &state.sim, ctx, style, sc_buf);
+        let plan = generate_seed_plan_with_escape(inp, &state.sim, ctx, style, sc_buf, flank_esc);
         if plan.is_empty() {
             break;
         }
@@ -138,7 +139,8 @@ fn decide_macro_directive(
             if prev_map == inp.map_id
                 && inp.turn == prev_turn.saturating_add(1)
                 && ctx.escape_reachable
-                && projected >= (our_cnt * 2).max(12)
+                && (projected >= (our_cnt * 2).max(12)
+                    || (ctx.total_team_hp_items == 0 && projected >= our_cnt + 3))
             {
                 LAST_ESCAPE_LOCK.store(((inp.map_id as u32) << 16) | (inp.turn as u32), Ordering::Relaxed);
                 return MacroDirective::Escape;
@@ -174,21 +176,37 @@ fn decide_macro_directive(
         d_hopeless = dv || (!dw && dd >= 3);
     }
 
+    let zero_items = ctx.total_team_hp_items == 0;
     let outnumbered = projected >= (if inp.rout_victory_only { 12 } else { 18 }).max(((our_cnt * 11) + 4) / 5);
     let has_beans = ctx.total_team_hp_items >= 4;
     let all_combat_hopeless =
         ((c_vip_dead && d_vip_dead) && (!has_beans || outnumbered || (our_cnt <= 2 && ctx.init_enemy_count >= 5)))
-            || (outnumbered && combat_hopeless && d_hopeless);
+            || (outnumbered && combat_hopeless && d_hopeless)
+            || (zero_items && !c_won && combat_hopeless && d_hopeless && projected >= our_cnt + 3);
 
     if ctx.escape_reachable
         && (all_combat_hopeless
             || (inp.rout_victory_only && outnumbered && (!c_won || c_vip_dead)))
     {
         let esc_turns = ((ctx.escape_turns_needed as usize) + 6).max(max_turns).min(22);
-        let (_, e_exit, e_vip_dead, _, e_dead, e_prog, e_exp) =
+        let (_, mut e_exit, mut e_vip_dead, _, mut e_dead, mut e_prog, mut e_exp) =
             run_macro_playout(inp, ctx, 3, esc_turns, seed, sc_buf, sims_run);
-        let escape_viable = (!e_vip_dead && (e_exit || e_prog >= 1))
+        let mut escape_viable = (!e_vip_dead && (e_exit || e_prog >= 1))
             || (outnumbered && (c_vip_dead || inp.rout_victory_only) && e_prog >= 2);
+        if !escape_viable {
+            let (_, d_exit, d_vdead, _, d_dead, d_prog, d_exp) =
+                run_macro_playout(inp, ctx, 5, esc_turns, seed, sc_buf, sims_run);
+            escape_viable = (!d_vdead && (d_exit || d_prog >= 1))
+                || (outnumbered && (c_vip_dead || inp.rout_victory_only) && d_prog >= 2);
+            if escape_viable {
+                e_exit = d_exit;
+                e_vip_dead = d_vdead;
+                e_dead = d_dead;
+                e_prog = d_prog;
+                e_exp = d_exp;
+            }
+        }
+        let _ = (e_exit, e_vip_dead, e_prog);
         if escape_viable {
             let next_rein = inp.turn_reinforcements.first().map_or(999i32, |r| r.turn as i32);
             if has_rein && next_rein - (inp.turn as i32) >= 3 && ctx.rem_turns >= ctx.escape_turns_needed + 6 {
@@ -266,6 +284,7 @@ fn eval_plan_lookahead(
     inp: &PlannerInput,
     ctx: &BattleCtx,
     escape_committed: bool,
+    flank_escape: bool,
     safe_farm_mode: bool,
     boss_rush: bool,
     lookahead_turns: usize,
@@ -297,7 +316,7 @@ fn eval_plan_lookahead(
             boss_rush,
             d,
         );
-        let next_plan = generate_seed_plan(inp, &node.sim, ctx, next_style, sc_buf);
+        let next_plan = generate_seed_plan_with_escape(inp, &node.sim, ctx, next_style, sc_buf, flank_escape);
         if next_plan.is_empty() {
             break;
         }
@@ -320,6 +339,7 @@ fn run_coordinate_ascent(
     inp: &PlannerInput,
     ctx: &BattleCtx,
     escape_committed: bool,
+    flank_escape: bool,
     safe_farm_mode: bool,
     boss_rush: bool,
     seeds: &[u32],
@@ -340,16 +360,47 @@ fn run_coordinate_ascent(
     } else {
         enemy_slots.iter().map(|&es| (root.sim.units[es as usize].x as usize, root.sim.units[es as usize].y as usize)).collect()
     };
+    let vip_escape_extra = if escape_committed && flank_escape && !goals.is_empty() {
+        Some(build_escape_threat_cost(inp, &root.sim, &ctx.ambush_cells, &tm, &enemy_slots, &goals, ctx.total_team_hp_items == 0))
+    } else {
+        None
+    };
     let mut goal_maps: [Option<Vec<u16>>; 4] = [None, None, None, None];
     for a in init_plan {
         let mt = root.sim.move_type_of(&root.sim.units[a.slot as usize]);
         if goal_maps[mt].is_none() && !goals.is_empty() {
-            let mut m = distance_map_to(st, &goals, mt, false, None);
+            let mut m = distance_map_to(st, &goals, mt, false, vip_escape_extra.as_deref());
             let u = &root.sim.units[a.slot as usize];
             if m[u.y as usize * st.width + u.x as usize] == 0xffff {
-                m = distance_map_to(st, &goals, mt, true, None);
+                m = distance_map_to(st, &goals, mt, true, vip_escape_extra.as_deref());
             }
             goal_maps[mt] = Some(m);
+        }
+    }
+
+    let mut rec_maps: [Option<Vec<u16>>; 4] = [None, None, None, None];
+    if (style == PolicyStyle::RegroupHeal || ctx.total_team_hp_items <= 2) && !ctx.all_rec_coords.is_empty() {
+        let mut safe_rec: Vec<(usize, usize)> = ctx
+            .all_rec_coords
+            .iter()
+            .copied()
+            .filter(|&(x, y)| tm.cell_enemy_count[y * st.width + x] == 0)
+            .collect();
+        if safe_rec.is_empty() {
+            safe_rec = ctx
+                .all_rec_coords
+                .iter()
+                .copied()
+                .filter(|&(x, y)| tm.cell_enemy_count[y * st.width + x] <= 1)
+                .collect();
+        }
+        if !safe_rec.is_empty() {
+            for a in init_plan {
+                let mt = root.sim.move_type_of(&root.sim.units[a.slot as usize]);
+                if rec_maps[mt].is_none() {
+                    rec_maps[mt] = Some(distance_map_to(st, &safe_rec, mt, false, None));
+                }
+            }
         }
     }
 
@@ -424,7 +475,7 @@ fn run_coordinate_ascent(
         let mt = root.sim.move_type_of(&root.sim.units[a.slot as usize]);
         let uctx = UnitGenCtx {
             goal_dist: goal_maps[mt].as_deref(),
-            rec_dist: None,
+            rec_dist: rec_maps[mt].as_deref(),
             switch_dist: if a.slot == switch_slot { switch_dist_map.as_deref() } else { None },
             switch_target: if a.slot == switch_slot { active_switch } else { None },
             escort_center,
@@ -479,6 +530,7 @@ fn run_coordinate_ascent(
                     inp,
                     ctx,
                     escape_committed,
+                    flank_escape,
                     safe_farm_mode,
                     boss_rush,
                     depth,
@@ -498,7 +550,13 @@ fn run_coordinate_ascent(
 
     let mut best_plan = init_plan.to_vec();
     let mut best_score = eval_plan_depth(&best_plan, 1, sc_buf, sims_run);
-    let vip_ca_depth = if ctx.rem_turns >= 2 { 2usize } else { 1usize };
+    let vip_ca_depth = if ctx.total_team_hp_items == 0 && ctx.rem_turns >= 3 && ctx.tracked_ours.len() <= 8 {
+        3usize
+    } else if ctx.rem_turns >= 2 {
+        2usize
+    } else {
+        1usize
+    };
 
     for _round in 0..rounds {
         let mut improved_any = false;
@@ -604,6 +662,7 @@ fn verify_multi_seed(
     inp: &PlannerInput,
     ctx: &BattleCtx,
     escape_committed: bool,
+    flank_escape: bool,
     safe_farm_mode: bool,
     boss_rush: bool,
     verify_turns: usize,
@@ -625,6 +684,7 @@ fn verify_multi_seed(
             inp,
             ctx,
             escape_committed,
+            flank_escape,
             safe_farm_mode,
             boss_rush,
             verify_turns,
@@ -745,13 +805,13 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     };
 
     // Stage 1: 2-Seed CVaR Adaptive Closed-Loop 3-4 Turn Lookahead (eliminates 1-seed crit/dodge overfitting!)
-    let mut candidates: Vec<(PolicyStyle, Vec<DirectAction>, f64, RolloutState)> = Vec::new();
+    let mut candidates: Vec<(PolicyStyle, bool, Vec<DirectAction>, f64, RolloutState)> = Vec::new();
     for &style in &styles {
         let plan = generate_seed_plan(inp, &inp.sim, &ctx, style, &mut sc_buf);
         if plan.is_empty() {
             continue;
         }
-        if candidates.iter().any(|(_, p, _, _)| p == &plan) {
+        if candidates.iter().any(|(_, _, p, _, _)| p == &plan) {
             continue;
         }
         let is_farm = style == PolicyStyle::SafeFarm;
@@ -762,6 +822,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             inp,
             &ctx,
             false,
+            true,
             is_farm,
             boss_rush,
             lookahead_turns,
@@ -776,6 +837,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             inp,
             &ctx,
             false,
+            true,
             is_farm,
             boss_rush,
             lookahead_turns,
@@ -789,11 +851,11 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         } else {
             leaf1
         };
-        candidates.push((style, plan, cvar_sc, rep_leaf));
+        candidates.push((style, true, plan, cvar_sc, rep_leaf));
     }
 
-    let all_combat_kills_vip = !candidates.is_empty() && candidates.iter().all(|(_, _, _, l)| l.vip_dead_turn > 0);
-    let any_combat_wins = candidates.iter().any(|(_, _, _, l)| l.won_turn > 0 && l.vip_dead_turn == 0);
+    let all_combat_kills_vip = !candidates.is_empty() && candidates.iter().all(|(_, _, _, _, l)| l.vip_dead_turn > 0);
+    let any_combat_wins = candidates.iter().any(|(_, _, _, _, l)| l.won_turn > 0 && l.vip_dead_turn == 0);
     let mut escape_committed = ctx.escape_reachable
         && (inp.preferred_victory == 1
             || (macro_dir == MacroDirective::Escape && !any_combat_wins)
@@ -801,8 +863,8 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             || (ctx.tracked_ours.len() == 1 && !any_combat_wins));
 
     if escape_committed && !inp.escape_coords.is_empty() {
-        let esc_plan = generate_seed_plan(inp, &inp.sim, &ctx, PolicyStyle::Escape, &mut sc_buf);
-        let mut esc_cands: Vec<(PolicyStyle, Vec<DirectAction>, f64, RolloutState)> = Vec::new();
+        let esc_plan = generate_seed_plan_with_escape(inp, &inp.sim, &ctx, PolicyStyle::Escape, &mut sc_buf, true);
+        let mut esc_cands: Vec<(PolicyStyle, bool, Vec<DirectAction>, f64, RolloutState)> = Vec::new();
         if !esc_plan.is_empty() {
             let (sc1, leaf1) = eval_plan_lookahead(
                 &root,
@@ -811,6 +873,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 inp,
                 &ctx,
                 true,
+                true,
                 false,
                 false,
                 lookahead_turns,
@@ -825,6 +888,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 inp,
                 &ctx,
                 true,
+                true,
                 false,
                 false,
                 lookahead_turns,
@@ -834,16 +898,55 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             );
             let cvar_sc = ((sc1 + sc2) * 0.5) * 0.65 + sc1.min(sc2) * 0.35;
             let rep = if leaf2.vip_dead_turn > 0 && leaf1.vip_dead_turn == 0 { leaf2 } else { leaf1 };
-            esc_cands.push((PolicyStyle::Escape, esc_plan, cvar_sc, rep));
+            esc_cands.push((PolicyStyle::Escape, true, esc_plan, cvar_sc, rep));
+        }
+        // Dual-Path ESCAPE: also evaluate pure shortest-path Direct Sprint (`flank_escape = false`) across ALL lookahead turns
+        // so the simulator picks direct breakout when flanking loops away from narrow exits and flanking when boxed in!
+        let esc_direct = generate_seed_plan_with_escape(inp, &inp.sim, &ctx, PolicyStyle::Escape, &mut sc_buf, false);
+        if !esc_direct.is_empty() && !esc_cands.iter().any(|(_, _, p, _, _)| p == &esc_direct) {
+            let (sc1, leaf1) = eval_plan_lookahead(
+                &root,
+                &esc_direct,
+                PolicyStyle::Escape,
+                inp,
+                &ctx,
+                true,
+                false,
+                false,
+                false,
+                lookahead_turns,
+                base_seed,
+                &mut sc_buf,
+                &mut sims_run,
+            );
+            let (sc2, leaf2) = eval_plan_lookahead(
+                &root,
+                &esc_direct,
+                PolicyStyle::Escape,
+                inp,
+                &ctx,
+                true,
+                false,
+                false,
+                false,
+                lookahead_turns,
+                second_seed,
+                &mut sc_buf,
+                &mut sims_run,
+            );
+            let cvar_sc = ((sc1 + sc2) * 0.5) * 0.65 + sc1.min(sc2) * 0.35;
+            let rep = if leaf2.vip_dead_turn > 0 && leaf1.vip_dead_turn == 0 { leaf2 } else { leaf1 };
+            esc_cands.push((PolicyStyle::Escape, false, esc_direct, cvar_sc, rep));
         }
         let rh_plan = generate_seed_plan(inp, &inp.sim, &ctx, PolicyStyle::RegroupHeal, &mut sc_buf);
-        if !rh_plan.is_empty() && !esc_cands.iter().any(|(_, p, _, _)| p == &rh_plan) {
+        if !rh_plan.is_empty() && !esc_cands.iter().any(|(_, _, p, _, _)| p == &rh_plan) {
             let (sc1, leaf1) = eval_plan_lookahead(
                 &root,
                 &rh_plan,
                 PolicyStyle::Escape,
                 inp,
                 &ctx,
+                true,
                 true,
                 false,
                 false,
@@ -859,6 +962,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 inp,
                 &ctx,
                 true,
+                true,
                 false,
                 false,
                 lookahead_turns,
@@ -868,16 +972,17 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             );
             let cvar_sc = ((sc1 + sc2) * 0.5) * 0.65 + sc1.min(sc2) * 0.35;
             let rep = if leaf2.vip_dead_turn > 0 && leaf1.vip_dead_turn == 0 { leaf2 } else { leaf1 };
-            esc_cands.push((PolicyStyle::Escape, rh_plan, cvar_sc, rep));
+            esc_cands.push((PolicyStyle::Escape, true, rh_plan, cvar_sc, rep));
         }
         let ph_plan = generate_seed_plan(inp, &inp.sim, &ctx, PolicyStyle::Phalanx, &mut sc_buf);
-        if !ph_plan.is_empty() && !esc_cands.iter().any(|(_, p, _, _)| p == &ph_plan) {
+        if !ph_plan.is_empty() && !esc_cands.iter().any(|(_, _, p, _, _)| p == &ph_plan) {
             let (sc1, leaf1) = eval_plan_lookahead(
                 &root,
                 &ph_plan,
                 PolicyStyle::Escape,
                 inp,
                 &ctx,
+                true,
                 true,
                 false,
                 false,
@@ -893,6 +998,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 inp,
                 &ctx,
                 true,
+                true,
                 false,
                 false,
                 lookahead_turns,
@@ -902,9 +1008,9 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             );
             let cvar_sc = ((sc1 + sc2) * 0.5) * 0.65 + sc1.min(sc2) * 0.35;
             let rep = if leaf2.vip_dead_turn > 0 && leaf1.vip_dead_turn == 0 { leaf2 } else { leaf1 };
-            esc_cands.push((PolicyStyle::Escape, ph_plan, cvar_sc, rep));
+            esc_cands.push((PolicyStyle::Escape, true, ph_plan, cvar_sc, rep));
         }
-        let all_esc_kill_vip = esc_cands.is_empty() || esc_cands.iter().all(|(_, _, _, l)| l.vip_dead_turn > 0);
+        let all_esc_kill_vip = esc_cands.is_empty() || esc_cands.iter().all(|(_, _, _, _, l)| l.vip_dead_turn > 0);
         if all_esc_kill_vip && !all_combat_kills_vip && inp.preferred_victory != 1 {
             // Never commit suicide into an escape ambush when combat keeps VIP alive!
             escape_committed = false;
@@ -915,19 +1021,19 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         }
     }
 
-    candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+    candidates.sort_by(|a, b| b.3.total_cmp(&a.3));
 
     // Stage 2: TRUE Unit-Level Coordinate Ascent + 2-Unit Emergency Rescue on top 2 plans!
     let ca_seeds = [base_seed, second_seed];
     let ca_rounds = if ctx.tracked_ours.len() <= 8 { 2 } else { 1 };
-    let mut finalists: Vec<(PolicyStyle, Vec<DirectAction>, f64)> = Vec::new();
+    let mut finalists: Vec<(PolicyStyle, bool, Vec<DirectAction>, f64)> = Vec::new();
 
     for i in 0..candidates.len().min(3) {
-        let (style, ref plan, sc, _) = candidates[i];
-        finalists.push((style, plan.clone(), sc));
+        let (style, flank_esc, ref plan, sc, _) = candidates[i];
+        finalists.push((style, flank_esc, plan.clone(), sc));
     }
     for i in 0..candidates.len().min(2) {
-        let (style, ref plan, _, _) = candidates[i];
+        let (style, flank_esc, ref plan, _, _) = candidates[i];
         let is_farm = style == PolicyStyle::SafeFarm && !escape_committed;
         let (improved, _) = run_coordinate_ascent(
             &root,
@@ -936,6 +1042,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             inp,
             &ctx,
             escape_committed,
+            flank_esc,
             is_farm,
             boss_rush,
             &ca_seeds,
@@ -943,7 +1050,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             &mut sc_buf,
             &mut sims_run,
         );
-        if !finalists.iter().any(|(_, p, _)| p == &improved) {
+        if !finalists.iter().any(|(_, _, p, _)| p == &improved) {
             let (l1, _) = eval_plan_lookahead(
                 &root,
                 &improved,
@@ -951,6 +1058,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 inp,
                 &ctx,
                 escape_committed,
+                flank_esc,
                 is_farm,
                 boss_rush,
                 lookahead_turns,
@@ -965,6 +1073,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 inp,
                 &ctx,
                 escape_committed,
+                flank_esc,
                 is_farm,
                 boss_rush,
                 lookahead_turns,
@@ -973,7 +1082,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 &mut sims_run,
             );
             let l_sc = ((l1 + l2) * 0.5) * 0.65 + l1.min(l2) * 0.35;
-            finalists.push((style, improved, l_sc));
+            finalists.push((style, flank_esc, improved, l_sc));
         }
     }
 
@@ -1001,7 +1110,11 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         135791u32.wrapping_add(t * 23),
         246802u32.wrapping_add(t * 41),
     ];
-    let verify_turns = 2usize.min(lookahead_turns);
+    let verify_turns = if escape_committed && ctx.tracked_ours.len() <= 8 {
+        3usize.min(lookahead_turns)
+    } else {
+        2usize.min(lookahead_turns)
+    };
 
     let mut best_idx = 0usize;
     let mut best_final_sc = f64::NEG_INFINITY;
@@ -1009,7 +1122,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     let mut best_exp = 0i32;
     let mut best_win_pct = 50u8;
 
-    for (idx, (style, plan, lookahead_sc)) in finalists.iter().enumerate() {
+    for (idx, (style, flank_esc, plan, lookahead_sc)) in finalists.iter().enumerate() {
         let is_farm = *style == PolicyStyle::SafeFarm && !escape_committed;
         let (mut mc_sc, mut v_dead, min_vhp, mut exp_g, mut wpct) = verify_multi_seed(
             &root,
@@ -1018,6 +1131,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             inp,
             &ctx,
             escape_committed,
+            *flank_esc,
             is_farm,
             boss_rush,
             verify_turns,
@@ -1033,6 +1147,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 inp,
                 &ctx,
                 escape_committed,
+                *flank_esc,
                 is_farm,
                 boss_rush,
                 verify_turns,
@@ -1059,7 +1174,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         }
     }
 
-    let (win_style, mut win_actions, _) = finalists.swap_remove(best_idx);
+    let (win_style, win_flank_esc, mut win_actions, _) = finalists.swap_remove(best_idx);
 
     // Stage 3B: Post-MC Emergency Joint 2-Unit VIP Rescue (runs ONLY when best plan still loses VIP on >=1 MC seed!)
     // Handles vacatable ally-tile retreat chains, {VIP retreat + Healer/ZOC/Kill}, and {2-ally Focus-Fire Kill on killer}.
@@ -1075,14 +1190,47 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             } else {
                 enemy_slots.iter().map(|&es| (root.sim.units[es as usize].x as usize, root.sim.units[es as usize].y as usize)).collect()
             };
+            let vip_escape_extra = if escape_committed && win_flank_esc && !goals.is_empty() {
+                Some(build_escape_threat_cost(inp, &root.sim, &ctx.ambush_cells, &tm, &enemy_slots, &goals, ctx.total_team_hp_items == 0))
+            } else {
+                None
+            };
             let mut goal_maps: [Option<Vec<u16>>; 4] = [None, None, None, None];
             for &s in &plan_slots {
                 let mt = root.sim.move_type_of(&root.sim.units[s as usize]);
                 if goal_maps[mt].is_none() && !goals.is_empty() {
-                    goal_maps[mt] = Some(distance_map_to(st, &goals, mt, false, None));
+                    let mut m = distance_map_to(st, &goals, mt, false, vip_escape_extra.as_deref());
+                    let u = &root.sim.units[s as usize];
+                    if m[u.y as usize * st.width + u.x as usize] == 0xffff {
+                        m = distance_map_to(st, &goals, mt, true, vip_escape_extra.as_deref());
+                    }
+                    goal_maps[mt] = Some(m);
                 }
             }
             let vmt = root.sim.move_type_of(&root.sim.units[vip_slot as usize]);
+            let v_rec_map: Option<Vec<u16>> = if !ctx.all_rec_coords.is_empty() {
+                let mut safe_rec: Vec<(usize, usize)> = ctx
+                    .all_rec_coords
+                    .iter()
+                    .copied()
+                    .filter(|&(x, y)| tm.cell_enemy_count[y * st.width + x] == 0)
+                    .collect();
+                if safe_rec.is_empty() {
+                    safe_rec = ctx
+                        .all_rec_coords
+                        .iter()
+                        .copied()
+                        .filter(|&(x, y)| tm.cell_enemy_count[y * st.width + x] <= 1)
+                        .collect();
+                }
+                if safe_rec.is_empty() {
+                    None
+                } else {
+                    Some(distance_map_to(st, &safe_rec, vmt, false, None))
+                }
+            } else {
+                None
+            };
             let role_plan = build_squad_role_plan(
                 inp,
                 &root.sim,
@@ -1110,6 +1258,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                     inp,
                     &ctx,
                     escape_committed,
+                    win_flank_esc,
                     is_farm,
                     boss_rush,
                     verify_turns,
@@ -1132,7 +1281,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             let mut vip_emerg: Vec<DirectAction> = Vec::with_capacity(20);
             let v_uctx = UnitGenCtx {
                 goal_dist: goal_maps[vmt].as_deref(),
-                rec_dist: None,
+                rec_dist: v_rec_map.as_deref(),
                 switch_dist: None,
                 switch_target: None,
                 escort_center,
@@ -1246,6 +1395,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                         inp,
                         &ctx,
                         escape_committed,
+                        win_flank_esc,
                         is_farm,
                         boss_rush,
                         verify_turns,
@@ -1268,6 +1418,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                     inp,
                     &ctx,
                     escape_committed,
+                    win_flank_esc,
                     is_farm,
                     boss_rush,
                     verify_turns,
