@@ -393,21 +393,71 @@ export function evaluateBeamNode(
   sc += concaveHpSum * (escapeCommitted ? 2_500 : ctx.hpShadowPrice);
   sc += node.vipMinHpRatio * (escapeCommitted ? 18_000 : 5_500);
 
+  const sbUnit = ctx.sandbagSlot !== NONE ? ai.units[ctx.sandbagSlot] : undefined;
+  const sbOnRec = Boolean(sbUnit && sbUnit.status === Status.Field && onRecoveryTerrain(ai, sbUnit.x, sbUnit.y));
+  const sbOnOrNearRec = Boolean(
+    sbOnRec ||
+      (sbUnit &&
+        sbUnit.status === Status.Field &&
+        sbUnit.mode !== AiMode.Hold &&
+        ctx.allRecCoords.length > 0 &&
+        ctx.allRecCoords.some(
+          ([rx, ry]) =>
+            manhattan(sbUnit.x, sbUnit.y, rx, ry) <=
+            (sbUnit.mode === AiMode.Wait
+              ? Math.max(6, movePoints(ai.officers[sbUnit.officer], ai.items) + 2)
+              : Math.max(8, movePoints(ai.officers[sbUnit.officer], ai.items) + 4)),
+        )),
+  );
+  const hasFarmSustain =
+    ctx.totalTeamHpItems > 0 || ctx.hasAreaHealNow || ctx.hasBandUnit;
   const farmWindowOpen =
     !escapeCommitted &&
     !paceTight &&
     ctx.allowFarmNow &&
-    ctx.remTurns > ctx.finishBuffer + 2 &&
+    hasFarmSustain &&
+    ctx.remTurns > ctx.finishBuffer + 1 &&
     ctx.sandbagSlot !== NONE &&
-    snap.initEnemyCount <= 2;
+    (snap.initEnemyCount <= 2 ||
+      ctx.nearbyEnemies <= 2 ||
+      (sbOnOrNearRec &&
+        ctx.nearbyChargingEnemies <= 1 &&
+        snap.initEnemyCount <= 5 &&
+        ctx.avgSquadHpRatio >= 0.65) ||
+      (sbOnRec && ctx.nearbyChargingEnemies === 0 && ctx.nearbyEnemies <= 3));
 
   const bossOnRec =
     ctx.bossSlot !== NONE &&
     ai.units[ctx.bossSlot]?.status === Status.Field &&
     onRecoveryTerrain(ai, ai.units[ctx.bossSlot].x, ai.units[ctx.bossSlot].y);
   const regenBossCleanup =
-    bossOnRec && !escapeCommitted && !farmWindowOpen && (snap.initEnemyCount <= 3 || ctx.remTurns <= ctx.finishBuffer + 6);
+    bossOnRec &&
+    !escapeCommitted &&
+    !farmWindowOpen &&
+    (!hasFarmSustain || !ctx.allowFarmNow || paceTight || ctx.npcThreatensBoss || ctx.remTurns <= ctx.finishBuffer + 5) &&
+    (snap.initEnemyCount <= 3 || ctx.remTurns <= ctx.finishBuffer + 6);
+  const sandbagKilled =
+    farmWindowOpen && ctx.sandbagSlot !== NONE && ai.units[ctx.sandbagSlot]?.status !== Status.Field;
+  const sandbagNearlyKilled =
+    farmWindowOpen &&
+    sbOnOrNearRec &&
+    node.policyChain[0] !== 'FARM' &&
+    ctx.remTurns > ctx.finishBuffer + 2 &&
+    sbUnit !== undefined &&
+    sbUnit.status === Status.Field &&
+    ai.officers[sbUnit.officer].hp < Math.max(140, Math.trunc(maxHp(ai.officers[sbUnit.officer]) * 0.16));
   sc += node.enemiesKilled * (escapeCommitted ? 4_000 : farmWindowOpen && snap.initEnemyCount <= 1 ? 0 : 18_500);
+  if (sandbagKilled) sc -= 38_000;
+  else if (sandbagNearlyKilled) sc -= 22_000;
+  if (
+    farmWindowOpen &&
+    (ctx.sandbagSlot === ctx.bossSlot ||
+      (sbOnOrNearRec && ctx.avgSquadHpRatio >= 0.65 && ctx.nearbyChargingEnemies <= 1)) &&
+    ctx.remTurns > ctx.finishBuffer + 2 &&
+    node.policyChain[0] === 'BOSS_STRIKE'
+  ) {
+    sc -= 32_000;
+  }
   sc +=
     node.enemyHpBarsRemoved *
     (escapeCommitted ? 1_500 : farmWindowOpen ? (snap.initEnemyCount <= 1 ? 0 : 1_500) : regenBossCleanup ? 11_000 : 6_500);
@@ -422,7 +472,14 @@ export function evaluateBeamNode(
           : regenBossCleanup
             ? 35_000
             : ctx.bossActivelyCharging
-              ? 18_000
+              ? hasFarmSustain &&
+                ctx.allowFarmNow &&
+                !paceTight &&
+                ctx.remTurns > ctx.finishBuffer + 6 &&
+                snap.initEnemyCount >= 4 &&
+                ctx.avgSquadHpRatio >= 0.65
+                ? 4_000
+                : 18_000
               : 8_000);
 
   // Exact Scenario Events
@@ -431,35 +488,80 @@ export function evaluateBeamNode(
   if (node.switchActivated) sc += 22_000;
   if (node.treasureCollected) sc += 3_500;
   if (node.ambushPopped) {
-    sc -= escapeCommitted
-      ? 2_500
-      : ctx.nearbyChargingEnemies >= 1
-        ? 24_000
-        : paceTight && ctx.paceRatio >= 0.85
-          ? 2_000
-          : 6_000;
+    const safeAmbushFarm =
+      !escapeCommitted &&
+      ctx.allowFarmNow &&
+      !paceTight &&
+      ctx.totalTeamHpItems >= 6 &&
+      ctx.avgSquadHpRatio >= 0.72 &&
+      ctx.nearbyChargingEnemies === 0 &&
+      ctx.remTurns >= 14 &&
+      snap.initEnemyCount <= 7 &&
+      ctx.ambushAreaSpawnCount > 0 &&
+      ctx.ambushAreaSpawnCount <= Math.max(6, snap.trackedOurs.length + 2) &&
+      node.deadAllySlots.length === 0 &&
+      node.vipMinHpRatio >= 0.70;
+    sc += safeAmbushFarm
+      ? 4_500
+      : -(escapeCommitted
+          ? 2_500
+          : ctx.nearbyChargingEnemies >= 1
+            ? 24_000
+            : paceTight && ctx.paceRatio >= 0.85
+              ? 2_000
+              : 6_000);
   }
 
   // Tier 1 (Turn-Pace Constraint) vs Tier 3 (EXP & Resource Optimization)
   // When behind turn pace, lock out Tier 3 EXP reward hacking while letting battered 0-item squads recover on villages.
   const isFarmNode = !escapeCommitted && !paceTight && node.policyChain[0] === 'FARM';
+  const activeSafeRecFarm =
+    isFarmNode &&
+    farmWindowOpen &&
+    sbOnRec &&
+    node.deadAllySlots.length === 0 &&
+    node.vipMinHpRatio >= 0.65 &&
+    node.weightedExpGained >= 10;
   const zeroCombatDmg = node.enemiesKilled === 0 && node.enemyHpBarsRemoved < 0.12;
   const healthyPassiveFront = ctx.nearbyChargingEnemies === 0 && ctx.avgSquadHpRatio >= 0.80;
   const idleStall = paceTight && healthyPassiveFront && zeroCombatDmg && node.combatProgress <= 0;
   sc -= node.itemsUsed * (ctx.totalTeamHpItems <= 8 ? 2_200 : 750);
+  sc -= (node.tacticBooksUsed ?? 0) * 20;
   sc +=
     node.weightedExpGained *
-    (escapeCommitted ? 6 : isFarmNode ? (farmWindowOpen ? 120 : 62) : paceTight && zeroCombatDmg ? 0 : 28);
+    (escapeCommitted
+      ? 6
+      : isFarmNode
+        ? farmWindowOpen
+          ? sbOnRec
+            ? 295
+            : sbOnOrNearRec
+              ? 240
+              : 170
+          : 75
+        : paceTight && zeroCombatDmg
+          ? 0
+          : 28);
+  if (activeSafeRecFarm) sc += 1_400;
   if (idleStall) {
     // Explicit turn-waste cost ONLY for healthy squads stalling with zero damage/advance on passive fronts when behind pace
     sc -= Math.min(9_000, Math.round(Math.max(0.15, ctx.paceRatio - 0.65) * 14_000));
+  } else if (
+    !escapeCommitted &&
+    !farmWindowOpen &&
+    healthyPassiveFront &&
+    zeroCombatDmg &&
+    node.combatProgress <= 0 &&
+    node.weightedExpGained < 8
+  ) {
+    sc -= 2_200;
   }
 
   // Objective Progress & Leaf Terrain + Self-Play Value Function V_theta(s)
   if (escapeCommitted) {
     sc += node.escapeProgress * 16_000;
     if (node.policyChain[0] === 'ESCAPE' && node.escapeProgress > 0) sc += 22_000;
-  } else {
+  } else if (!(farmWindowOpen && sbOnOrNearRec)) {
     const progW = timeoutImminent ? 520 : paceTight && healthyPassiveFront ? 190 : 110;
     sc += node.combatProgress * progW;
   }
@@ -493,6 +595,7 @@ export function stepFullTurn(
     deadAllySlots: number[];
     allyDeathsT1: number;
     itemsUsed: number;
+    tacticBooksUsed?: number;
     ambushPopped: boolean;
     duelTriggered: boolean;
     defectTriggered: boolean;
@@ -519,6 +622,7 @@ export function stepFullTurn(
   const deadAllySlots = parentMeta.deadAllySlots.slice();
   let allyDeathsT1 = parentMeta.allyDeathsT1;
   let itemsUsed = parentMeta.itemsUsed;
+  let tacticBooksUsed = parentMeta.tacticBooksUsed ?? 0;
   let ambushPopped = parentMeta.ambushPopped;
   let duelTriggered = parentMeta.duelTriggered;
   let defectTriggered = parentMeta.defectTriggered;
@@ -550,10 +654,13 @@ export function stepFullTurn(
     return bossDead || (enemiesNow.length === 0 && ctx.escapeCoords.length === 0);
   };
 
-  const checkPlayerStepTriggers = (act: DirectAction): boolean => {
+  const checkPlayerStepTriggers = (act: DirectAction, usedItemId: number): boolean => {
     const u = ai.units[act.slot];
     if (u.status !== Status.Field) return false;
-    if (act.kind === DirectKind.Item) itemsUsed++;
+    if (act.kind === DirectKind.Item) {
+      if (usedItemId >= 0x22 && usedItemId <= 0x2a) tacticBooksUsed++;
+      else itemsUsed++;
+    }
     const key = u.y * ai.width + u.x;
     if (ctx.ambushCells.has(key) && getAliveEnemies(ai).length >= 2) ambushPopped = true;
     for (const tr of ctx.treasures) {
@@ -622,8 +729,15 @@ export function stepFullTurn(
   // 1) Player phase
   for (const act of plan) {
     if (vipDeadTurn > 0 || wonTurn > 0) break;
+    let usedItemId = NONE;
+    if (act.kind === DirectKind.Item) {
+      const pu = ai.units[act.slot];
+      if (pu && pu.status === Status.Field) {
+        usedItemId = ai.officers[pu.officer]?.items[act.id] ?? NONE;
+      }
+    }
     executeDirectUnit(ai, cs, act, onLeave);
-    if (checkPlayerStepTriggers(act)) break;
+    if (checkPlayerStepTriggers(act, usedItemId)) break;
   }
 
   // 2) Allied green NPCs
@@ -710,10 +824,12 @@ export function stepFullTurn(
     escapeProgress = bestAnyAllyEscProg;
   }
 
+  const hasSustainStep =
+    ctx.totalTeamHpItems > 0 || ctx.hasAreaHealNow || ctx.hasBandUnit;
   const wonEarlyWhileFarmable =
     wonTurn > 0 &&
     ctx.allowFarmNow &&
-    ctx.remTurns > ctx.finishBuffer + 2 &&
+    ctx.remTurns > ctx.finishBuffer + (hasSustainStep ? 1 : 2) &&
     !ctx.npcThreatensBoss &&
     (snap.initEnemyCount > 1 || ctx.sandbagSlot !== NONE);
 
@@ -730,6 +846,7 @@ export function stepFullTurn(
     deadAllySlots,
     allyDeathsT1,
     itemsUsed,
+    tacticBooksUsed,
     ambushPopped,
     duelTriggered,
     defectTriggered,
@@ -781,23 +898,38 @@ export function continuationPoliciesFor(
   const rootPol = node.policyChain[0];
   if (rootPol === 'ESCAPE') return isLastDepth ? ['ESCAPE'] : ['ESCAPE', 'REGROUP_HEAL'];
   if (rootPol === 'FARM') {
-    const spareTurns = ctx.remTurns - node.depth > ctx.finishBuffer + 2;
+    const spareTurns = ctx.remTurns - node.depth > ctx.finishBuffer + 1;
     if (spareTurns) return isLastDepth ? ['FARM'] : ['FARM', 'TERRAIN_PHALANX'];
     return isLastDepth ? ['FARM', 'ASSAULT'] : ['FARM', 'TERRAIN_PHALANX', 'ASSAULT'];
   }
 
   const curEnemies = getAliveEnemies(node.state.ai).length;
+  const hasSustainCont =
+    ctx.totalTeamHpItems > 0 || ctx.hasAreaHealNow || ctx.hasBandUnit;
+  const farmContOpen =
+    hasSustainCont &&
+    ctx.allowFarmNow &&
+    !ctx.paceTight &&
+    !ctx.npcThreatensBoss &&
+    !ctx.bossActivelyCharging &&
+    ctx.sandbagSlot !== NONE &&
+    ctx.remTurns - node.depth > ctx.finishBuffer + 2 &&
+    curEnemies <= 3 &&
+    ctx.avgSquadHpRatio >= 0.65;
   const wantBoss =
+    !farmContOpen &&
     ctx.bossSlot !== NONE &&
     node.state.ai.units[ctx.bossSlot]?.status === Status.Field &&
     (ctx.remTurns - node.depth <= ctx.finishBuffer + 6 || curEnemies <= 4 || ctx.bossActivelyCharging);
 
   if (isLastDepth) {
-    const out: PolicyId[] = ['ASSAULT', 'REGROUP_HEAL'];
+    const out: PolicyId[] = farmContOpen ? ['FARM', 'ASSAULT', 'REGROUP_HEAL'] : ['ASSAULT', 'REGROUP_HEAL'];
     if (wantBoss) out.push('BOSS_STRIKE');
     return out;
   }
-  const out: PolicyId[] = ['TERRAIN_PHALANX', 'ASSAULT', 'REGROUP_HEAL'];
+  const out: PolicyId[] = farmContOpen
+    ? ['FARM', 'TERRAIN_PHALANX', 'ASSAULT', 'REGROUP_HEAL']
+    : ['TERRAIN_PHALANX', 'ASSAULT', 'REGROUP_HEAL'];
   if (wantBoss) out.push('BOSS_STRIKE');
   return out;
 }

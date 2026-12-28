@@ -283,12 +283,13 @@ export function decideMacroDirective(
     return lastMacroCache.decision;
   }
 
-  // Reuse cached decision for up to 3 turns unless battlefield state shifted significantly
+  // Reuse cached decision for up to 3 turns unless battlefield state shifted significantly or approaching finish window
   if (
     lastMacroCache &&
     lastMacroCache.map === bs.map &&
     bs.turn > lastMacroCache.turn &&
     bs.turn - lastMacroCache.turn <= 3 &&
+    (lastMacroCache.decision.directive === 'BOSS_RUSH' || ctx.remTurns > ctx.finishBuffer + 3) &&
     enemyCount < lastMacroCache.enemyCount + 3 &&
     ourCount > lastMacroCache.ourCount - 2 &&
     !(lastMacroCache.decision.directive === 'ESCAPE' && !escapeReachable)
@@ -326,8 +327,9 @@ export function decideMacroDirective(
   }
   const allCombatKillsVip = combatRes.vipDead && (!defenseRes || defenseRes.vipDead);
   const outnumbered = projectedEnemies >= Math.max(20, Math.ceil(ourCount * 2.4));
+  const hasBeanReserve = ctx.totalTeamHpItems >= 4;
   const allCombatHopeless =
-    allCombatKillsVip ||
+    (allCombatKillsVip && (!hasBeanReserve || outnumbered || (ourCount <= 2 && enemyCount >= 5))) ||
     (outnumbered &&
       combatHopeless &&
       (!defenseRes || defenseRes.vipDead || (!defenseRes.won && defenseRes.deadAllies >= 3)));
@@ -384,8 +386,9 @@ export function decideMacroDirective(
 
   const escapeViable = Boolean(
     escapeRes &&
+      (!hasBeanReserve || projectedEnemies >= Math.max(8, ourCount + 2) || enemyCount > ourCount + 1) &&
       (!escapeRes.vipDead
-        ? escapeRes.won || (outnumbered && allCombatKillsVip && escapeRes.escapeProgress >= 5)
+        ? escapeRes.wonByExit || (outnumbered && allCombatKillsVip && escapeRes.escapeProgress >= 5)
         : allCombatMassacre && escapeRes.escapeProgress >= 5),
   );
 
@@ -412,7 +415,21 @@ export function decideMacroDirective(
       directive = 'ESCAPE';
       tag = escapeRes.won ? `거시:탈출(${escapeRes.wonTurn}턴)` : '거시:탈출돌파';
     }
-  } else if (bossRushRes && !bossRushRes.vipDead && bossRushRes.won && bossRushRes.deadAllies <= 1) {
+  } else if (
+    bossRushRes &&
+    !bossRushRes.vipDead &&
+    bossRushRes.won &&
+    bossRushRes.deadAllies <= 1 &&
+    !(
+      (ctx.totalTeamHpItems >= 2 || ctx.hasBandUnit || ctx.hasAreaHealNow) &&
+      enemyCount <= 8 &&
+      ctx.allowFarmNow &&
+      !ctx.paceTight &&
+      !ctx.npcThreatensBoss &&
+      ctx.sandbagSlot !== NONE &&
+      ctx.remTurns > Math.max(ctx.finishBuffer + 1, bossRushRes.wonTurn + 1)
+    )
+  ) {
     directive = 'BOSS_RUSH';
     tag = `거시:보스돌파(${bossRushRes.wonTurn}턴)`;
   } else if (combatRes.won) {

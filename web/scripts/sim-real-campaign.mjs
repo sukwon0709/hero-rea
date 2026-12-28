@@ -230,6 +230,7 @@ try {
   ]);
 
   const battleReports = [];
+  let finalBattleRoster = null;
   const capturedSnapshots = [];
   const tStart = Date.now();
 
@@ -319,8 +320,8 @@ try {
     // 2c) Convert high-level/high-intel non-caster into 요술사 (cls 15) using legally owned 둔갑천서 (0x00) for AoE & #30@18/#33@20!
     while (roster.filter((o) => o.dyn.cls === 15).length < 5) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intel >= 65 && o.strength < 90 && o.dyn.level < 90)
-        .sort((a, b) => b.dyn.level - a.dyn.level || b.intel - a.intel)[0];
+        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intelligence >= 65 && o.strength < 90 && o.dyn.level < 90)
+        .sort((a, b) => b.dyn.level - a.dyn.level || b.intelligence - a.intelligence)[0];
       if (!candidate || !consumeOwnedItem(0x00)) break;
       candidate.dyn.cls = 15;
     }
@@ -349,7 +350,7 @@ try {
       if (!vipIds.has(o.index)) continue;
       const wantHealId = o.dyn.level >= 32 ? 0x20 : o.dyn.level >= 16 ? 0x1f : 0x1e;
       const wantPrice = wantHealId === 0x20 ? ricePrice : wantHealId === 0x1f ? barleyPrice : beanPrice;
-      const targetCount = 4;
+      const targetCount = o.index === 0 ? (state.progress.chapter === 0 ? 2 : 3) : state.progress.chapter === 0 ? 2 : state.progress.chapter === 1 ? 3 : 4;
       const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
       for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 40; k++) {
         const free = o.dyn.items.indexOf(0xff);
@@ -357,8 +358,8 @@ try {
         o.dyn.items[free] = wantHealId;
         state.progress.money -= wantPrice;
       }
-      // Carry 1 술 (5g) on VIPs for emergency confusion/morale-rout recovery!
-      if (!o.dyn.items.includes(0x1b) && state.progress.money >= liquorPrice + 30) {
+      // Carry 1 술 (5g) on VIPs from chapter 2+ for emergency confusion/morale-rout recovery!
+      if (state.progress.chapter >= 2 && !o.dyn.items.includes(0x1b) && state.progress.money >= liquorPrice + 30) {
         const free = o.dyn.items.indexOf(0xff);
         if (free >= 0) {
           o.dyn.items[free] = 0x1b;
@@ -378,14 +379,14 @@ try {
             : 0x1e;
       const wantPrice = wantHealId === 0x20 ? ricePrice : wantHealId === 0x1f ? barleyPrice : beanPrice;
       const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
-      const targetCount = rank < 16 ? 3 : 2;
+      const targetCount = state.progress.chapter <= 1 ? 2 : rank < 16 ? 3 : 2;
       for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 50; k++) {
         const free = o.dyn.items.indexOf(0xff);
         if (free < 0) break;
         o.dyn.items[free] = wantHealId;
         state.progress.money -= wantPrice;
       }
-      if (rank < 12 && !o.dyn.items.includes(0x1b) && state.progress.money >= liquorPrice + 120) {
+      if (state.progress.chapter >= 2 && rank < 12 && !o.dyn.items.includes(0x1b) && state.progress.money >= liquorPrice + 120) {
         const free = o.dyn.items.indexOf(0xff);
         if (free >= 0) {
           o.dyn.items[free] = 0x1b;
@@ -393,20 +394,32 @@ try {
         }
       }
     }
-    // Equip leader (<Lv.35) and low-level officers with cheap 초열서 (5g) for safe range-2 EXP catch-up!
+    // Equip low-level officers with cheap 5g 초열서 (0x28, ~120-165 chip dmg) in Ch0-Ch1; leader <Lv.5 gets up to 2 range-2 화룡서 (0x29) for safe catch-up!
+    const dragonBookPrice = state.items[0x29]?.price || 10;
     for (const o of sortedForBeans) {
       if (o.dyn.cls === m.CLASS_BAND || o.dyn.cls === m.CLASS_SUPPLY) continue;
       const isLeader = o.index === 0;
-      if (!isLeader && o.dyn.level >= 16) continue;
+      if (!isLeader && o.dyn.level >= 18) continue;
       if (isLeader && o.dyn.level >= 35) continue;
-      const wantBooks = isLeader ? 3 : 1;
+      const wantDragon =
+        isLeader &&
+        ((state.progress.chapter <= 1 && o.dyn.level < 5) || (state.progress.chapter >= 2 && o.dyn.level < 16)) &&
+        state.progress.money >= 100;
+      const maxDragon = state.progress.chapter <= 1 ? 2 : 4;
+      const wantBooks = state.progress.chapter <= 1 ? 6 : isLeader ? 4 : 3;
+      const reserveGold = state.progress.chapter <= 1 ? 15 : isLeader ? 40 : 50;
       const books = o.dyn.items.filter((id) => id >= 0x22 && id <= 0x2a).length;
-      const reserveGold = isLeader ? 40 : 240;
-      for (let b = books; b < wantBooks && state.progress.money >= fireBookPrice + reserveGold; b++) {
+      let dragons = o.dyn.items.filter((id) => id === 0x29).length;
+      for (let b = books; b < wantBooks; b++) {
+        const useDragon = wantDragon && dragons < maxDragon;
+        const bookId = useDragon ? 0x29 : 0x28;
+        const bookPrice = useDragon ? dragonBookPrice : fireBookPrice;
+        if (state.progress.money < bookPrice + reserveGold) break;
         const free = o.dyn.items.indexOf(0xff);
         if (free < 0) break;
-        o.dyn.items[free] = 0x28;
-        state.progress.money -= fireBookPrice;
+        o.dyn.items[free] = bookId;
+        state.progress.money -= bookPrice;
+        if (useDragon) dragons++;
       }
     }
   }
@@ -415,7 +428,7 @@ try {
   function selectLv99Cohort(state) {
     const roster = m.rosterOfficers(state);
     const eligible = roster
-      .filter((o) => o.dyn.level < 99 && !(o.intel === 94 && o.dyn.level >= 98))
+      .filter((o) => o.dyn.level < 99 && !(o.intelligence === 94 && o.dyn.level >= 98))
       .sort((a, b) => {
         const score = (o) =>
           o.dyn.level * 2.5 +
@@ -424,7 +437,7 @@ try {
           (o.dyn.level >= 35 ? (o.dyn.level - 34) * 2.5 : 0) +
           (o.dyn.level >= 55 ? (o.dyn.level - 54) * 5.0 : 0) +
           (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
-        return score(b) - score(a) || b.strength + b.intel - (a.strength + a.intel) || a.index - b.index;
+        return score(b) - score(a) || b.strength + b.intelligence - (a.strength + a.intelligence) || a.index - b.index;
       });
     const cohort = new Set(eligible.slice(0, 10).map((o) => o.index));
     const leader = roster.find((o) => o.index === 0);
@@ -459,19 +472,29 @@ try {
         const maxBands = totalSlots >= 11 ? 3 : totalSlots >= 8 ? 2 : 1;
         const maxSupplies = totalSlots >= 10 ? 2 : 1;
         const pool = allRoster.filter((o) => !fixedSet.has(o.index));
+        const bestArcher = pool
+          .filter((o) => o.dyn.cls >= 3 && o.dyn.cls <= 5 && o.dyn.level < 99)
+          .sort(
+            (a, b) =>
+              (b.dyn.level + (b.dyn.exp ?? 0) / 100) * 1.6 +
+              b.intelligence * 0.22 -
+              ((a.dyn.level + (a.dyn.exp ?? 0) / 100) * 1.6 + a.intelligence * 0.22) || a.index - b.index,
+          )[0];
         const byLv99 = (a, b) => {
-          const aCap = a.dyn.level >= 99 || (a.intel === 94 && a.dyn.level >= 98) ? 1 : 0;
-          const bCap = b.dyn.level >= 99 || (b.intel === 94 && b.dyn.level >= 98) ? 1 : 0;
+          const aCap = a.dyn.level >= 99 || (a.intelligence === 94 && a.dyn.level >= 98) ? 1 : 0;
+          const bCap = b.dyn.level >= 99 || (b.intelligence === 94 && b.dyn.level >= 98) ? 1 : 0;
           if (aCap !== bCap) return aCap - bCap;
           const scoreOf = (o) =>
-            o.dyn.level * 2.5 +
+            (o.dyn.level + (o.dyn.exp ?? 0) / 100) * 2.5 +
+            (o.dyn.cls === 14 ? 3.8 : o.dyn.cls >= 3 && o.dyn.cls <= 5 ? (bestArcher && o.index === bestArcher.index ? 4.2 : 0.4) : 0) +
+            (o.strength + o.leadership >= 155 ? 2.4 : 0) +
             (o.dyn.cls === 15 && o.dyn.level >= 18 ? 26 : 0) +
             (o.dyn.level >= 35 ? (o.dyn.level - 34) * 2.5 : 0) +
             (o.dyn.level >= 55 ? (o.dyn.level - 54) * 5.0 : 0) +
             (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
           const diff = scoreOf(b) - scoreOf(a);
           if (diff !== 0) return diff;
-          return (b.strength + b.intel) - (a.strength + a.intel) || a.index - b.index;
+          return (b.strength + b.intelligence) - (a.strength + a.intelligence) || a.index - b.index;
         };
         const bandsUnmaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level < 99).sort(byLv99);
         const bandsMaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level >= 99).sort(byLv99);
@@ -674,13 +697,14 @@ try {
             f: Array.from(fv, (v) => Math.round(v * 10000) / 10000),
           });
         }
+        const squadAvgLv = bs.ours.length ? bs.ours.reduce((s, u) => s + u.level, 0) / bs.ours.length : 1;
         const priorityOfficers = bs.ours
           .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98))
           .sort((a, b) => {
             const aSupUnlock = (a.cls === m.CLASS_BAND || a.cls === m.CLASS_SUPPLY) && a.level < 24 ? 1 : 0;
             const bSupUnlock = (b.cls === m.CLASS_BAND || b.cls === m.CLASS_SUPPLY) && b.level < 24 ? 1 : 0;
             if (aSupUnlock !== bSupUnlock) return bSupUnlock - aSupUnlock;
-            return b.level - a.level;
+            return squadAvgLv < 9.5 ? a.level - b.level : b.level - a.level;
           })
           .slice(0, 4)
           .map((u) => u.officer);
@@ -700,7 +724,7 @@ try {
         const doTrace = trace || traceBattles.has(curBattleIdx);
         if (verbose || doTrace) {
           const extra = doTrace
-            ? ` | acts=[${dPlan.actions.map((a) => `s${a.slot}@(${a.destX},${a.destY}):${a.text}`).join('; ')}] | foes=[${bs.enemies.slice(0, 5).map((e) => `${e.name}(s${e.slot},lv${e.level})@(${e.x},${e.y})hp${e.troops}/${e.maxTroops}`).join(' ')}]`
+            ? ` | acts=[${dPlan.actions.map((a) => `s${a.slot}@(${a.destX},${a.destY}):${a.text}`).join('; ')}] | foes=[${bs.enemies.slice(0, 5).map((e) => `${e.name}(s${e.slot},lv${e.level})@(${e.x},${e.y})hp${e.troops}/${e.maxTroops}m${e.morale}f${e.flags}`).join(' ')}]`
             : '';
           const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${ph}] ${dPlan.summary} | ours=${bs.ours.length} foes=${bs.enemies.length}${extra}`;
           turnLogs.push(tLine);
@@ -725,6 +749,9 @@ try {
               await sc.unitEvents(act.slot);
             }
             await sc.victoryCheck();
+            if (doTrace && sc.b.info.result) {
+              console.log(`    [END after direct act s${act.slot}: ${act.text}] result=${sc.b.info.result} left=[${leftSlots}]`);
+            }
           }
         }
       }
@@ -732,7 +759,14 @@ try {
       if (sc.b.info.result) return;
       if (slot < m.PLAYER_SLOTS && (sc.units[slot].flags & m.UnitFlag.Acted)) return;
 
+      const curBattleIdx2 = battleReports.length + 1;
+      const doTrace2 = trace || traceBattles.has(curBattleIdx2);
+      const uBefore = sc.units[slot];
+      const oBefore = uBefore && uBefore.officer !== 0xffff ? sc.b.stateOfficer(uBefore) : null;
       await origAiUnit(slot);
+      if (doTrace2 && sc.b.info.result) {
+        console.log(`    [END after origAiUnit s${slot} (${oBefore?.name ?? '?'}) @(${uBefore?.x},${uBefore?.y})] result=${sc.b.info.result}`);
+      }
 
       // Check real timeout right before turnLimit (or script turn GAME_OVER)
       if (!sc.b.info.result && !forcedAdvance && slot < m.PLAYER_SLOTS && sc.b.info.turn + 1 >= sc.b.info.turnLimit) {
@@ -778,6 +812,18 @@ try {
         phases: phaseCounts,
       };
       battleReports.push(report);
+      if (battleReports.length === maxBattles) {
+        finalBattleRoster = m
+          .rosterOfficers(g.state)
+          .map((o) => ({
+            id: o.index,
+            name: o.name,
+            cls: o.dyn.cls,
+            lv: o.dyn.level,
+            exp: o.dyn.exp,
+          }))
+          .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+      }
       if (dumpSelfplayPath && selfplaySamples.length > 0) {
         const battleKey = `${prepMode}:${seed}:b${report.idx}:m${report.map}`;
         const y = wonByAi ? 1 : 0;
@@ -824,16 +870,18 @@ try {
   const res = await p.run();
   const elapsedSec = ((Date.now() - tStart) / 1000).toFixed(1);
 
-  const roster = m
-    .rosterOfficers(p.game.state)
-    .map((o) => ({
-      id: o.index,
-      name: o.name,
-      cls: o.dyn.cls,
-      lv: o.dyn.level,
-      exp: o.dyn.exp,
-    }))
-    .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+  const roster =
+    finalBattleRoster ??
+    m
+      .rosterOfficers(p.game.state)
+      .map((o) => ({
+        id: o.index,
+        name: o.name,
+        cls: o.dyn.cls,
+        lv: o.dyn.level,
+        exp: o.dyn.exp,
+      }))
+      .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
 
   const lv99 = roster.filter((o) => o.lv >= 99);
   const wonCount = battleReports.filter((b) => b.wonByAi).length;

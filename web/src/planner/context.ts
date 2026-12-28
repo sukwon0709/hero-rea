@@ -549,7 +549,12 @@ export function computeExpWeights(
   bs: BattleState,
   priorityOfficers?: readonly number[],
   cohortOfficers?: ReadonlySet<number>,
+  duelAllySlots?: ReadonlySet<number>,
 ): Map<number, number> {
+  const levels = bs.ours.filter((u) => u.level < 99).map((u) => u.level);
+  const avgLv = levels.length ? levels.reduce((a, b) => a + b, 0) / levels.length : 1;
+  const maxEnemyLv = bs.enemies.reduce((m, e) => Math.max(m, e.level), 1);
+  const earlyGrowth = avgLv < 9.5;
   const defaultPrio =
     priorityOfficers ??
     bs.ours
@@ -558,13 +563,11 @@ export function computeExpWeights(
         const aSup = (a.cls === CLASS_BAND || a.cls === CLASS_SUPPLY) && a.level < 24 ? 1 : 0;
         const bSup = (b.cls === CLASS_BAND || b.cls === CLASS_SUPPLY) && b.level < 24 ? 1 : 0;
         if (aSup !== bSup) return bSup - aSup;
-        return b.level - a.level;
+        return earlyGrowth ? a.level - b.level : b.level - a.level;
       })
       .slice(0, 4)
       .map((u) => u.officer);
   const prio = new Set(defaultPrio);
-  const levels = bs.ours.filter((u) => u.level < 99).map((u) => u.level);
-  const avgLv = levels.length ? levels.reduce((a, b) => a + b, 0) / levels.length : 1;
   const out = new Map<number, number>();
   for (const u of bs.ours) {
     if (u.level >= 99) {
@@ -576,19 +579,38 @@ export function computeExpWeights(
       continue;
     }
     let w = 1.0;
-    if (u.slot === bs.leader && (u.level < avgLv + 4 || u.level < 65)) w += 0.55;
-    if (u.level < avgLv - 1) w += Math.min(0.45, (avgLv - u.level) * 0.14);
-    if ((u.slot === bs.leader || u.officer === 0) && u.level < Math.min(10, avgLv)) {
-      w += 0.30;
+    const isLeader = u.slot === bs.leader;
+    const hasDuelExp = Boolean(duelAllySlots?.has(u.slot));
+    if (isLeader && (earlyGrowth ? u.level < Math.min(5.5, avgLv) : u.level < avgLv + 4 || u.level < 65)) {
+      w += earlyGrowth ? 0.45 : 0.55;
+    }
+    if (u.level < avgLv - 1) w += Math.min(0.60, (avgLv - u.level) * 0.16);
+    if ((isLeader || u.officer === 0) && u.level < Math.min(earlyGrowth ? 5 : 10, avgLv)) {
+      w += earlyGrowth ? 0.25 : 0.30;
     }
     if ((u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) && u.level < 24) w += 0.48;
-    if (u.cls >= 6 && u.cls <= 8 && u.level < 12) w += 0.22;
-    if (u.cls >= 3 && u.cls <= 5) {
-      if (u.level < 6) w += 0.42;
-      else if (u.level < 8) w += 0.22;
+    // High-stat combat carries (force+lead>=165) without a guaranteed +100 duel in this battle need kill/chip priority early
+    if (earlyGrowth && (u.force ?? 0) + (u.lead ?? 0) >= 165 && u.level < 16) {
+      w += hasDuelExp ? 0.35 : 1.30;
     }
-    if (prio.has(u.officer)) w += 0.30;
-    if (cohortOfficers && cohortOfficers.size > 0) {
+    if (u.cls >= 6 && u.cls <= 8 && u.level < 15) w += hasDuelExp ? 0.18 : 0.48;
+    if (u.cls === 14 && u.level < 11) w += 0.72;
+    if (u.cls >= 3 && u.cls <= 5) {
+      if (u.level < 8) w += 0.40;
+      else if (earlyGrowth) w *= 0.52;
+      else if (u.level < 12) w += 0.16;
+    }
+    if (earlyGrowth && hasDuelExp && u.level >= avgLv - 0.5) {
+      w *= 0.80;
+    }
+    if (earlyGrowth && !isLeader && u.level >= avgLv + 2.5 && u.level >= maxEnemyLv - 1) {
+      w *= 0.72;
+    }
+    if (earlyGrowth && isLeader && u.level >= 5 && u.level >= avgLv - 2) {
+      w *= u.level >= 6 ? 0.35 : 0.48;
+    }
+    if (prio.has(u.officer)) w += earlyGrowth ? 0.25 : 0.30;
+    if (cohortOfficers && cohortOfficers.size > 0 && !earlyGrowth) {
       w *= cohortOfficers.has(u.officer) ? 1.35 : 0.45;
     }
     out.set(u.slot, w);
@@ -601,6 +623,8 @@ export function pickSandbagSlot(
   enemySlots: number[],
   bossSlot: number,
   endingDuelEnemySlots: ReadonlySet<number>,
+  allRecCoords: readonly [number, number][] = [],
+  ourSlots: readonly number[] = [],
 ): number {
   if (enemySlots.length === 0) return NONE;
   let bestSlot = NONE;
@@ -608,14 +632,44 @@ export function pickSandbagSlot(
   for (const es of enemySlots) {
     const eu = ai.units[es];
     const eo = ai.officers[eu.officer];
+    const onRec = onRecoveryTerrain(ai, eu.x, eu.y);
+    const mp = movePoints(eo, ai.items);
+    let minSquadDist = 0;
+    if (ourSlots.length > 0) {
+      minSquadDist = 999;
+      for (const os of ourSlots) {
+        const ou = ai.units[os];
+        if (ou.status !== Status.Field) continue;
+        const d = manhattan(eu.x, eu.y, ou.x, ou.y);
+        if (d < minSquadDist) minSquadDist = d;
+      }
+      if (minSquadDist === 999) minSquadDist = 0;
+    }
+    let minRecDist = 999;
+    if (!onRec && eu.mode !== AiMode.Hold && allRecCoords.length > 0) {
+      const maxD = eu.mode === AiMode.Wait ? Math.max(6, mp + 2) : Math.max(8, mp + 4);
+      for (const [rx, ry] of allRecCoords) {
+        const d = manhattan(eu.x, eu.y, rx, ry);
+        if (d <= maxD && d < minRecDist) {
+          const occ = unitAt(ai, rx, ry);
+          if (occ === NONE || occ === es || occ < PLAYER_SLOTS) minRecDist = d;
+        }
+      }
+    }
+    const oneTurnRec = !onRec && minRecDist <= mp;
+    const nearRec = !onRec && minRecDist < 999;
     let score = 0;
-    if (onRecoveryTerrain(ai, eu.x, eu.y)) score += 600;
-    if (es === bossSlot) score += 260;
-    score += eo.level * 12;
+    if (onRec) score += 950;
+    else if (oneTurnRec) score += 780 - minRecDist * 28;
+    else if (nearRec) score += 480 - minRecDist * 22;
+    if (eu.mode !== AiMode.Wait && eu.mode !== AiMode.Hold) score += 220;
+    if (es === bossSlot) score += onRec || oneTurnRec ? 260 : nearRec ? 180 : 70;
+    score += eo.level * 16;
     score += Math.min(300, Math.trunc(eo.hp / 6));
-    if (eu.mode === AiMode.Hold || eu.mode === AiMode.Wait) score += 120;
+    if (onRec && (eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) score += 140;
+    if (minSquadDist > 8) score -= (minSquadDist - 8) * 55;
     score -= Math.trunc(attackPower(eo, eu.morale, ai.items) / 8);
-    if (endingDuelEnemySlots.has(es)) score += 80;
+    if (endingDuelEnemySlots.has(es)) score += 60;
     if (score > bestScore) {
       bestScore = score;
       bestSlot = es;
@@ -802,6 +856,7 @@ export function buildBattleContext(
 
   const ambushCells = new Set<number>();
   const ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number }[] = [];
+  let ambushAreaSpawnCount = 0;
   const turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[] = [];
   const currentTurn1Based = bs.turn + 1;
   if (intel?.ambushes) {
@@ -816,6 +871,7 @@ export function buildBattleContext(
       }
       if (az.kind !== 'area') continue;
       ambushList.push({ officer: az.officer, x1: az.x1, y1: az.y1, x2: az.x2, y2: az.y2 });
+      ambushAreaSpawnCount += az.spawnCount || 4;
       for (let y = az.y1; y <= az.y2; y++) {
         for (let x = az.x1; x <= az.x2; x++) {
           if (x >= 0 && y >= 0 && x < ai.width && y < ai.height) ambushCells.add(y * ai.width + x);
@@ -843,7 +899,10 @@ export function buildBattleContext(
       if (d < bossMinDistToSquad) bossMinDistToSquad = d;
     }
     bossActivelyCharging =
-      (bu.mode !== AiMode.Hold && bu.mode !== AiMode.Wait && bossMinDistToSquad <= 8) || bossMinDistToSquad <= 2;
+      bu.mode !== AiMode.Hold &&
+      bu.mode !== AiMode.Wait &&
+      bossMinDistToSquad <= 8 &&
+      !(onRecoveryTerrain(ai, bu.x, bu.y) && bo.hp <= Math.trunc(maxHp(bo) * 0.60));
 
     let bossDistMap = distanceMapTo(ai, [[bu.x, bu.y]], ai.units[ourSlots[0]]);
     let dists = ourSlots
@@ -889,14 +948,21 @@ export function buildBattleContext(
         return best;
       })
       .sort((a, b) => b - a);
-    const teamDps = Math.max(180, (dpsList[0] ?? 0) + (dpsList[1] ?? 0) + (dpsList[2] ?? 0) + (dpsList[3] ?? 0));
-    const regenPerTurn = onRecoveryTerrain(ai, bu.x, bu.y) ? 220 : 0;
+    const teamDps = Math.max(
+      180,
+      (dpsList[0] ?? 0) + (dpsList[1] ?? 0) + (dpsList[2] ?? 0) + (dpsList[3] ?? 0) + (dpsList[4] ?? 0),
+    );
+    const regenPerTurn = onRecoveryTerrain(ai, bu.x, bu.y) ? Math.trunc(maxHp(bo) * 0.2) : 0;
     const netDps = Math.max(120, teamDps - regenPerTurn);
-    const rawTurnsToKill = Math.ceil(bo.hp / netDps);
-    const turnsToKill = enemySlots.length <= 2 ? Math.min(5, rawTurnsToKill) : rawTurnsToKill;
-    finishBuffer = Math.max(3, Math.min(18, turnsToReach + turnsToKill + 2 + (regenPerTurn > 0 ? 1 : 0)));
+    const rawTurnsToKill = bo.hp <= teamDps ? 1 : 1 + Math.ceil((bo.hp - teamDps) / netDps);
+    const turnsToKill = enemySlots.length <= 2 ? Math.min(4, rawTurnsToKill) : rawTurnsToKill;
+    const pad = turnsToReach <= 1 ? 1 : 2;
+    finishBuffer = Math.max(2, Math.min(18, turnsToReach + turnsToKill + pad));
+    if (turnsToReach === 0 && rawTurnsToKill === 1 && bo.hp <= teamDps && enemySlots.length <= 5) {
+      finishBuffer = 1;
+    }
     if (activeDuels.some((d) => d.endsBattle && d.enemySlot === bossSlot)) {
-      finishBuffer = Math.max(3, Math.min(finishBuffer, turnsToReach + 2));
+      finishBuffer = Math.max(1, Math.min(finishBuffer, turnsToReach + 1));
     }
   }
 
@@ -933,14 +999,17 @@ export function buildBattleContext(
   });
 
   let totalTeamHpItems = 0;
+  let totalTacticBooks = 0;
   for (const s of ourSlots) {
     const o = ai.officers[ai.units[s].officer];
     for (const id of o.items) {
       const h = healingItemSpec(id);
       if (h && !h.area && (h.kind & 1) !== 0) totalTeamHpItems++;
+      else if (id >= 0x22 && id <= 0x2a) totalTacticBooks++;
     }
   }
-  const hasRecoveryBossChipSustain = hasRangedChipper || (ourSlots.length >= 2 && totalTeamHpItems >= 3);
+  const hasRecoveryBossChipSustain =
+    hasRangedChipper || totalTacticBooks >= 1 || (ourSlots.length >= 2 && totalTeamHpItems >= 2);
 
   let alliedNpcCount = 0;
   let npcThreatensBoss = false;
@@ -969,25 +1038,6 @@ export function buildBattleContext(
   };
   const hasFarmTacticNow = hasAllySupportTacticNow || enemySlots.some((es) => canControlFarm(ai, es));
 
-  const isFarmableSandbag = (stAi: AiState, es: number, enemyCount: number, ourCount: number): boolean => {
-    const eu = stAi.units[es];
-    if (eu.status !== Status.Field) return false;
-    const canTactic = hasAllySupportTacticNow || canControlFarm(stAi, es);
-    if (onRecoveryTerrain(stAi, eu.x, eu.y) && (hasBandUnit || hasAreaHealNow || canTactic || hasHealTactic || hasRecoveryBossChipSustain)) {
-      return true;
-    }
-    if (hasBandUnit && (enemyCount <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
-    if (hasAreaHealNow && (enemyCount <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
-    if (canTactic && (hasHealTactic || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait || (enemyCount === 1 && ourCount >= 2))) {
-      return true;
-    }
-    return false;
-  };
-
-  const allowFarmNow = allowFarm && victoryOfficerOnField;
-  const farmCands = enemySlots.filter((es) => isFarmableSandbag(ai, es, enemySlots.length, ourSlots.length));
-  const sandbagSlot = farmCands.length > 0 ? pickSandbagSlot(ai, farmCands, bossSlot, endingDuelEnemySlots) : NONE;
-
   let nearbyChargingEnemies = 0;
   let nearbyEnemies = 0;
   for (const es of enemySlots) {
@@ -1002,6 +1052,75 @@ export function buildBattleContext(
       if (eu.mode !== AiMode.Wait && eu.mode !== AiMode.Hold) nearbyChargingEnemies++;
     }
   }
+  const hasFarmSustain = totalTeamHpItems > 0 || hasAreaHealNow || hasBandUnit;
+
+  const isFarmableSandbag = (stAi: AiState, es: number, enemyCount: number, ourCount: number): boolean => {
+    const eu = stAi.units[es];
+    if (eu.status !== Status.Field) return false;
+    const eo = stAi.officers[eu.officer];
+    const canTactic = hasAllySupportTacticNow || canControlFarm(stAi, es);
+    if (
+      onRecoveryTerrain(stAi, eu.x, eu.y) &&
+      (hasBandUnit ||
+        hasAreaHealNow ||
+        canTactic ||
+        hasHealTactic ||
+        (hasFarmSustain && (hasRecoveryBossChipSustain || ourCount >= 2)))
+    ) {
+      return true;
+    }
+    if (hasBandUnit && (enemyCount <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
+    if (hasAreaHealNow && (enemyCount <= 2 || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait)) return true;
+    if (canTactic && (hasHealTactic || eu.mode === AiMode.Hold || eu.mode === AiMode.Wait || (enemyCount === 1 && ourCount >= 2))) {
+      return true;
+    }
+    // Enemy near a recovery tile (within 1-2 turn move -> actually retreats & regens +20%/turn at <=40% HP!),
+    // or last high-level / ending-duel boss with substantial HP left for safe non-lethal chip before finish.
+    if (
+      hasFarmSustain &&
+      (es === bossSlot || enemyCount <= 4 || (enemyCount <= 5 && nearbyChargingEnemies <= 1)) &&
+      ourCount >= 2 &&
+      !npcThreatensBoss
+    ) {
+      if (eu.mode !== AiMode.Hold && allRecCoords.length > 0) {
+        let minOurD = 999;
+        for (const os of ourSlots) {
+          const ou = stAi.units[os];
+          if (ou.status !== Status.Field) continue;
+          const d = manhattan(eu.x, eu.y, ou.x, ou.y);
+          if (d < minOurD) minOurD = d;
+        }
+        const mp = movePoints(eo, stAi.items);
+        const maxD = eu.mode === AiMode.Wait ? Math.max(6, mp + 2) : Math.max(8, mp + 4);
+        if (eu.mode !== AiMode.Wait || minOurD <= 10 || es === bossSlot) {
+          for (const [rx, ry] of allRecCoords) {
+            if (manhattan(eu.x, eu.y, rx, ry) <= maxD) {
+              const occ = unitAt(stAi, rx, ry);
+              if (occ === NONE || occ === es || occ < PLAYER_SLOTS) return true;
+            }
+          }
+        }
+      }
+      const pinataFloor = hasRecoveryBossChipSustain
+        ? Math.max(320, Math.trunc(maxHp(eo) * 0.40))
+        : Math.max(460, Math.trunc(maxHp(eo) * 0.58));
+      if (enemyCount <= 2 && eo.hp >= pinataFloor) {
+        const highLevelPinata = ourSlots.some((os) => {
+          const ou = stAi.units[os];
+          return ou.status === Status.Field && eo.level >= stAi.officers[ou.officer].level + 2;
+        });
+        if ((highLevelPinata || endingDuelEnemySlots.has(es)) && (hasRecoveryBossChipSustain || endingDuelEnemySlots.has(es))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const allowFarmNow = allowFarm && victoryOfficerOnField;
+  const farmCands = enemySlots.filter((es) => isFarmableSandbag(ai, es, enemySlots.length, ourSlots.length));
+  const sandbagSlot =
+    farmCands.length > 0 ? pickSandbagSlot(ai, farmCands, bossSlot, endingDuelEnemySlots, allRecCoords, ourSlots) : NONE;
   let hpSum = 0;
   let anyUnitCritical = false;
   let teamHpHealCasts = 0;
@@ -1033,11 +1152,34 @@ export function buildBattleContext(
     const phase2Reserve = !victoryOfficerOnField && ambushList.length > 0 ? 10 : 0;
     const squadKillRate = Math.max(0.65, ourSlots.length * 0.32);
     if (bossSlot !== NONE && !intel?.routVictoryOnly) {
-      const blockingFoes = Math.max(0, enemySlots.length - 1);
-      const relevantFoes = Math.min(blockingFoes, 3 + Math.ceil(blockingFoes * 0.45));
-      const travelTurns = bossMinDistToSquad < 999 ? Math.ceil(bossMinDistToSquad / 3.5) : 0;
-      const clearTurns = Math.ceil(relevantFoes / squadKillRate);
-      estTurnsNeeded = Math.max(finishBuffer, travelTurns + 3 + clearTurns) + phase2Reserve;
+      if (hasFarmSustain && enemySlots.length <= 10 && bossMinDistToSquad <= 2) {
+        estTurnsNeeded = finishBuffer + phase2Reserve;
+      } else if (hasFarmSustain && enemySlots.length <= 10) {
+        const bu = ai.units[bossSlot];
+        let blockingFoes = 0;
+        for (const es of enemySlots) {
+          if (es === bossSlot) continue;
+          const eu = ai.units[es];
+          let dSquad = 999;
+          for (const os of ourSlots) {
+            const d = manhattan(eu.x, eu.y, ai.units[os].x, ai.units[os].y);
+            if (d < dSquad) dSquad = d;
+          }
+          if (dSquad <= bossMinDistToSquad + 3 || manhattan(eu.x, eu.y, bu.x, bu.y) <= Math.max(5, bossMinDistToSquad)) {
+            blockingFoes++;
+          }
+        }
+        const relevantFoes = Math.min(blockingFoes, 3 + Math.ceil(blockingFoes * 0.45));
+        const travelTurns = bossMinDistToSquad < 999 ? Math.ceil(bossMinDistToSquad / 3.5) : 0;
+        const clearTurns = Math.ceil(relevantFoes / squadKillRate);
+        estTurnsNeeded = Math.max(finishBuffer, travelTurns + 3 + clearTurns) + phase2Reserve;
+      } else {
+        const blockingFoes = Math.max(0, enemySlots.length - 1);
+        const relevantFoes = Math.min(blockingFoes, 3 + Math.ceil(blockingFoes * 0.45));
+        const travelTurns = bossMinDistToSquad < 999 ? Math.ceil(bossMinDistToSquad / 3.5) : 0;
+        const clearTurns = Math.ceil(relevantFoes / squadKillRate);
+        estTurnsNeeded = Math.max(finishBuffer, travelTurns + 3 + clearTurns) + phase2Reserve;
+      }
     } else {
       let maxEnemyDist = 0;
       for (const es of enemySlots) {
@@ -1078,7 +1220,12 @@ export function buildBattleContext(
     activeDuels,
     endingDuelEnemySlots,
     treasures,
-    expWeights: computeExpWeights(bs, options.priorityOfficers, options.cohortOfficers),
+    expWeights: computeExpWeights(
+      bs,
+      options.priorityOfficers,
+      options.cohortOfficers,
+      new Set(activeDuels.filter((d) => d.givesDuelExp).map((d) => d.allySlot)),
+    ),
     hasBandUnit,
     hasHealTactic,
     hasAreaHealNow,
@@ -1099,6 +1246,7 @@ export function buildBattleContext(
     avgSquadHpRatio,
     anyUnitCritical,
     ambushList,
+    ambushAreaSpawnCount,
     currentTurn1Based,
     turnReinforcements,
     isVipSlot,
