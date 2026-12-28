@@ -1,0 +1,1475 @@
+//! Compact, clean per-unit legal action generator & seed team-plan builder.
+//! Separates per-category diversity selection (`cat_score`) from apples-to-apples style ranking (`score`)
+//! so seed plans cleanly execute each style while Coordinate Ascent explores every diverse category directly on MAIN.EXE.
+
+use crate::engine::ai::{execute_direct_unit, on_recovery_terrain, AiScratch};
+use crate::engine::combat::{heal_useful, healing_item_spec, unit_leaves};
+use crate::engine::hex::*;
+use crate::engine::rules::*;
+use crate::engine::types::*;
+use crate::planner::context::*;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScoredAction {
+    pub action: DirectAction,
+    pub score: f32,
+    pub cat_score: f32,
+    pub expected_exp: i32,
+    pub kills: bool,
+    pub category: u8, // 0=special/obj, 1=kill, 2=attack/chip, 3=tactic, 4=heal/item, 5=advance, 6=safe_move, 7=stay
+}
+
+/// Computes reachable empty (or own) tiles for `slot` via exact MAIN.EXE `flood_move`.
+pub fn reachable_tiles(st: &StaticData, sim: &SimState, slot: u8, grid: &mut [u8]) -> Vec<(usize, usize)> {
+    let u = &sim.units[slot as usize];
+    if u.status != status::FIELD {
+        return Vec::new();
+    }
+    let mp = if (u.flags & unit_flag::SCRIPTED) != 0 {
+        100
+    } else {
+        move_points(sim.officer_of(slot), &st.items)
+    };
+    flood_move(
+        st,
+        sim,
+        slot,
+        (u.x as usize, u.y as usize),
+        grid,
+        0,
+        mp,
+        None,
+        None,
+        None,
+        |_, _| {},
+    );
+    let mut out = Vec::with_capacity(48);
+    let w = st.width;
+    let h = st.height;
+    let sx = u.x as usize;
+    let sy = u.y as usize;
+    let max_r = mp as usize;
+    let min_y = sy.saturating_sub(max_r);
+    let max_y = (sy + max_r).min(h - 1);
+    let min_x = sx.saturating_sub(max_r);
+    let max_x = (sx + max_r).min(w - 1);
+    for y in min_y..=max_y {
+        let row = y * w;
+        for x in min_x..=max_x {
+            let idx = row + x;
+            if grid[idx] != NONE {
+                let occ = sim.unit_at[idx];
+                if occ == NONE || occ == slot {
+                    out.push((x, y));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct UnitGenCtx<'a> {
+    pub goal_dist: Option<&'a [u16]>,
+    pub rec_dist: Option<&'a [u16]>,
+    pub switch_dist: Option<&'a [u16]>,
+    pub switch_target: Option<(usize, usize)>,
+    pub escort_center: Option<(usize, usize)>,
+    pub vip_pos: Option<(usize, usize)>,
+    pub vip_hp_ratio: f32,
+    pub vip_front_dist: u16,
+    pub bait_slot: u8,
+    pub focus_slot: u8,
+    pub vip_threateners: &'a [u8],
+}
+
+/// Computes diverse top-K legal candidate actions for `slot` under `style`.
+pub fn generate_unit_candidates(
+    inp: &PlannerInput,
+    sim: &SimState,
+    ctx: &BattleCtx,
+    tm: &ThreatMap,
+    style: PolicyStyle,
+    slot: u8,
+    uctx: &UnitGenCtx<'_>,
+    grid_buf: &mut [u8],
+    max_k: usize,
+) -> Vec<ScoredAction> {
+    let st = &inp.st;
+    let u = &sim.units[slot as usize];
+    if u.status != status::FIELD || (u.flags & (unit_flag::ACTED | unit_flag::CONFUSED | unit_flag::SCRIPTED)) != 0 {
+        return Vec::new();
+    }
+    let o = sim.officer_of(slot);
+    let mh = max_hp(o).max(1) as i32;
+    let hp_ratio = (o.hp as f32) / (mh as f32);
+    let vip = ctx.is_vip(slot);
+    let is_band = o.cls == CLASS_BAND;
+    let is_supply = o.cls == CLASS_SUPPLY;
+    let is_support = is_band || is_supply || o.cls == CLASS_SORCERER;
+    let can_exit = ctx.can_trigger_exit(inp, slot);
+    let w_exp = inp.exp_weights[slot as usize];
+    let atk_range = CLASS_RANGE[o.cls as usize];
+    let atk = attack_power(o, u.morale, &st.items);
+    let is_escape = style == PolicyStyle::Escape;
+    let is_farm = style == PolicyStyle::SafeFarm;
+    let is_boss_strike = style == PolicyStyle::BossStrike;
+    let is_bait = style == PolicyStyle::BaitSafe;
+    let is_regroup = style == PolicyStyle::RegroupHeal;
+    let is_baiter = is_bait && slot == uctx.bait_slot;
+
+    let tiles = reachable_tiles(st, sim, slot, grid_buf);
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+
+    let oid = u.officer as usize;
+    let my_id = if oid < st.officer_ids.len() { st.officer_ids[oid] } else { oid as u16 };
+    let my_mt = sim.move_type_of(u);
+    let my_dist = uctx.goal_dist.map_or(0xffff, |gd| gd[u.y as usize * st.width + u.x as usize]);
+    let my_rec_dist = uctx.rec_dist.map_or(0xffff, |rd| rd[u.y as usize * st.width + u.x as usize]);
+    let my_sw_dist = uctx.switch_dist.map_or(0xffff, |sd| sd[u.y as usize * st.width + u.x as usize]);
+
+    let mut castable = [0u8; TACTIC_COUNT];
+    let castable_len = castable_tactics_into(o, u.mp, &st.learn, &mut castable);
+
+    let mut heal_items: Vec<(u8, u8)> = Vec::new();
+    let mut book_items: Vec<(u8, u8)> = Vec::new();
+    for (idx, &id) in o.items.iter().enumerate() {
+        if id == NONE {
+            continue;
+        }
+        if healing_item_spec(id).is_some() {
+            heal_items.push((idx as u8, id));
+        } else if (0x22..=0x2a).contains(&id) {
+            book_items.push((idx as u8, id));
+        }
+    }
+    let has_hp_heal_cap = !heal_items.is_empty() || castable[..castable_len].iter().any(|&t| t >= 24);
+
+    let my_duels: Vec<&DuelInfo> = inp
+        .duels
+        .iter()
+        .filter(|d| d.ally_slot == slot && sim.units[d.enemy_slot as usize].status == status::FIELD)
+        .collect();
+
+    let my_treasure = inp.treasures.iter().find(|tr| {
+        !tr.is_switch
+            && (tr.who_officer == NONE_U16 || tr.who_officer == my_id)
+            && manhattan(u.x as usize, u.y as usize, tr.x as usize, tr.y as usize) <= 7
+    });
+
+    let alive_enemies = get_alive_enemies(sim);
+    let zero_enemy_ambush = alive_enemies.is_empty() && !inp.ambushes.is_empty();
+    let matches_zero_ambush = zero_enemy_ambush
+        && inp.ambushes.iter().any(|az| az.officer == NONE_U16 || az.officer == my_id);
+
+    // Closest enemy to VIP for escort ZOC-intercept screening in ESCAPE mode
+    let mut vip_nearest_pursuer: Option<(usize, usize)> = None;
+    if is_escape && !vip {
+        if let Some((vx, vy)) = uctx.vip_pos {
+            let mut best_d = 9usize;
+            for &es in &alive_enemies {
+                let eu = &sim.units[es as usize];
+                if (eu.flags & unit_flag::CONFUSED) != 0 {
+                    continue;
+                }
+                let d = manhattan(vx, vy, eu.x as usize, eu.y as usize);
+                if d < best_d {
+                    best_d = d;
+                    vip_nearest_pursuer = Some((eu.x as usize, eu.y as usize));
+                }
+            }
+        }
+    }
+
+    let mut best_by_cat: [Option<ScoredAction>; 8] = [None; 8];
+    let mut second_attack: Option<ScoredAction> = None;
+    let mut second_tactic: Option<ScoredAction> = None;
+    let mut best_vip_heal: Option<ScoredAction> = None;
+    // 4 directional escape/reposition quadrants for VIP (N, E, S, W relative to current pos)
+    let mut vip_quad_safe: [Option<ScoredAction>; 4] = [None; 4];
+
+    let ux0 = u.x as isize;
+    let uy0 = u.y as isize;
+
+    let mut offer = |cand: ScoredAction| {
+        let c = cand.category as usize;
+        if c == 4 && cand.action.target != NONE && ctx.is_vip(cand.action.target) {
+            if best_vip_heal.map_or(true, |prev| cand.cat_score > prev.cat_score) {
+                best_vip_heal = Some(cand);
+            }
+        }
+        if vip && (c == 5 || c == 6) {
+            let dx = cand.action.dest_x as isize - ux0;
+            let dy = cand.action.dest_y as isize - uy0;
+            if dx != 0 || dy != 0 {
+                let q = if dx.abs() >= dy.abs() {
+                    if dx > 0 { 1 } else { 3 }
+                } else if dy < 0 {
+                    0
+                } else {
+                    2
+                };
+                if vip_quad_safe[q].map_or(true, |prev| cand.cat_score > prev.cat_score) {
+                    vip_quad_safe[q] = Some(cand);
+                }
+            }
+        }
+        if let Some(prev) = best_by_cat[c] {
+            if cand.cat_score > prev.cat_score {
+                if c == 1 || c == 2 {
+                    if second_attack.map_or(true, |s| prev.cat_score > s.cat_score) {
+                        second_attack = Some(prev);
+                    }
+                } else if c == 3 {
+                    if second_tactic.map_or(true, |s| prev.cat_score > s.cat_score) {
+                        second_tactic = Some(prev);
+                    }
+                }
+                best_by_cat[c] = Some(cand);
+            } else if (c == 1 || c == 2) && cand.action.target != prev.action.target {
+                if second_attack.map_or(true, |s| cand.cat_score > s.cat_score) {
+                    second_attack = Some(cand);
+                }
+            } else if c == 3 && (cand.action.id != prev.action.id || cand.action.target != prev.action.target) {
+                if second_tactic.map_or(true, |s| cand.cat_score > s.cat_score) {
+                    second_tactic = Some(cand);
+                }
+            }
+        } else {
+            best_by_cat[c] = Some(cand);
+        }
+    };
+
+    let threat_w = match style {
+        PolicyStyle::Phalanx => 0.42,
+        PolicyStyle::Assault => 0.14,
+        PolicyStyle::BaitSafe => 0.55,
+        PolicyStyle::BossStrike => 0.08,
+        PolicyStyle::SafeFarm => 0.45,
+        PolicyStyle::Escape => 0.28,
+        PolicyStyle::RegroupHeal => 1.15,
+    };
+
+    // Band `+` cross aura bonus helper (adjacent to allies needing MP / Band units)
+    let band_cross_bonus = |tx: usize, ty: usize| -> f32 {
+        if is_escape || (is_boss_strike && ctx.pace_tight) {
+            return 0.0;
+        }
+        let mut bonus = 0.0f32;
+        for dir in 0..4usize {
+            let Some((nx, ny)) = neighbour(st, tx, ty, dir) else {
+                continue;
+            };
+            let ns = sim.unit_at(st, nx, ny);
+            if ns == NONE || ns == slot || !side_of(ns) {
+                continue;
+            }
+            let no = sim.officer_of(ns);
+            if is_band && (no.cls == CLASS_BAND || no.cls == CLASS_SUPPLY || no.cls == CLASS_SORCERER || sim.units[ns as usize].mp < max_mp(no).min(255) as u8) {
+                bonus += if is_farm { 160.0 } else { 55.0 };
+            } else if !is_band && no.cls == CLASS_BAND && (is_supply || o.cls == CLASS_SORCERER) {
+                bonus += if is_farm { 160.0 } else { 65.0 };
+            }
+        }
+        bonus
+    };
+
+    let mut range_buf = [NONE; 28];
+    let passive_siege_breach = !vip
+        && !is_escape
+        && !is_farm
+        && !is_regroup
+        && ctx.nearby_charging_enemies == 0
+        && ctx.pace_ratio >= 0.54
+        && hp_ratio >= 0.72
+        && (is_boss_strike || style == PolicyStyle::Assault);
+
+    for &(tx, ty) in &tiles {
+        let tidx = ty * st.width + tx;
+        if ctx.escape_cells[tidx] {
+            if !can_exit {
+                continue;
+            }
+            if !is_escape && inp.preferred_victory != 1 && !alive_enemies.is_empty() {
+                continue;
+            }
+        }
+
+        let t_def = terrain_defence(st.terrain[tidx]) as f32;
+        let is_rec = on_recovery_terrain(st, tx, ty);
+        let (in_dmg, max_hit, attackers) = estimate_cell_damage(st, sim, tm, slot, tx, ty, NONE);
+        let has_ctrl = tm.cell_has_control[tidx] != 0;
+        let eff_dmg = (in_dmg as f32) * (if vip && !is_escape { 1.25 } else { 1.0 }) * (if attackers >= 2 { 1.10 } else { 1.0 });
+        let allow_risky_breach = passive_siege_breach
+            || (ctx.hold_boss_cleanup && !vip && !is_escape && !is_farm && !is_regroup && hp_ratio >= 0.65 && (is_boss_strike || style == PolicyStyle::Assault))
+            || (is_boss_strike
+                && !vip
+                && (ctx.rem_turns <= ctx.finish_buffer + 8 || ctx.pace_tight || alive_enemies.len() <= 6));
+        let vip_lethal_r = if is_escape {
+            if hp_ratio < 0.55 { 0.65 } else { 0.85 }
+        } else if hp_ratio < 0.65 {
+            0.50
+        } else {
+            0.60
+        };
+        let vip_single_mult = if is_escape { 1.25 } else { 1.65 };
+        let lethal = if vip {
+            eff_dmg >= (o.hp as f32) * vip_lethal_r
+                || (max_hit as f32) * vip_single_mult >= (o.hp as f32)
+                || (u.morale < 35 && (attackers > 0 || has_ctrl))
+        } else {
+            eff_dmg >= (o.hp as f32) * (if allow_risky_breach && ctx.hold_boss_cleanup { 1.95 } else if allow_risky_breach { 1.42 } else if is_boss_strike { 1.15 } else { 0.92 })
+        };
+
+        let mut pos_sc = 0.0f32;
+        if lethal {
+            pos_sc -= if vip {
+                if is_escape { 12_500.0 + eff_dmg * 3.0 } else { 15_000.0 + eff_dmg * 4.0 }
+            } else if allow_risky_breach {
+                380.0 + eff_dmg * 0.40
+            } else {
+                4_400.0 + eff_dmg * 2.0
+            };
+        } else {
+            if vip && has_ctrl && !is_escape {
+                pos_sc -= if hp_ratio < 0.60 { 1_300.0 } else { 550.0 };
+            }
+            if vip && attackers >= 2 {
+                pos_sc -= if is_escape {
+                    1_800.0 + ((attackers - 2) as f32) * 750.0
+                } else {
+                    2_400.0 + ((attackers - 2) as f32) * 850.0
+                };
+            } else if vip && attackers >= 1 && ctx.tracked_ours.len() >= 3 && !is_escape {
+                pos_sc -= 720.0;
+            }
+            pos_sc -= eff_dmg * (if vip { if is_escape { 0.55 } else { 0.70 } } else if is_support { 0.50 } else if is_baiter { 0.12 } else { threat_w });
+            if !vip && attackers >= 2 {
+                pos_sc -= ((attackers - 1) as f32) * (if is_baiter {
+                    1_700.0
+                } else if is_regroup {
+                    1_850.0
+                } else if allow_risky_breach {
+                    200.0
+                } else if is_boss_strike {
+                    680.0
+                } else if is_escape {
+                    260.0
+                } else if style == PolicyStyle::Phalanx {
+                    1_450.0
+                } else {
+                    700.0
+                });
+            }
+            if attackers > 0 && u.morale < (if vip { 46 } else { 34 }) {
+                pos_sc -= (if vip { 55.0 } else { 22.0 }) * ((46u8.saturating_sub(u.morale)) as f32);
+            }
+            // Surgical BAIT_SAFE: baiter steps into EXACTLY 1 attacker on good terrain; rest hold at 0!
+            if is_baiter {
+                if attackers == 1 && (o.hp as f32) - eff_dmg >= (mh as f32) * 0.44 {
+                    pos_sc += 850.0 + t_def * 8.0 + if is_rec { 280.0 } else { 0.0 };
+                }
+            } else if is_bait {
+                if attackers >= 1 {
+                    pos_sc -= 1_900.0;
+                } else {
+                    pos_sc += 360.0;
+                }
+            } else if attackers == 0 {
+                if vip && alive_enemies.len() >= 2 && !is_escape {
+                    pos_sc += if is_boss_strike { 680.0 } else { 520.0 };
+                }
+                if is_regroup {
+                    pos_sc += 320.0;
+                }
+                if !is_boss_strike && !is_escape && hp_ratio < (if vip { 0.68 } else { 0.45 }) {
+                    pos_sc += 240.0;
+                }
+            }
+        }
+
+        pos_sc += t_def * (if attackers > 0 { 6.0 } else { 2.0 });
+        if is_rec && (hp_ratio < 0.90 || u.morale < 75) {
+            pos_sc += if hp_ratio < 0.60 { 420.0 } else { 180.0 };
+        }
+        pos_sc += band_cross_bonus(tx, ty);
+
+        // Zero-enemy officer-specific ambush activation & unblocking!
+        if zero_enemy_ambush {
+            for az in &inp.ambushes {
+                let dx = if tx < az.x1 as usize {
+                    az.x1 as usize - tx
+                } else if tx > az.x2 as usize {
+                    tx - az.x2 as usize
+                } else {
+                    0
+                };
+                let dy = if ty < az.y1 as usize {
+                    az.y1 as usize - ty
+                } else if ty > az.y2 as usize {
+                    ty - az.y2 as usize
+                } else {
+                    0
+                };
+                let dbox = dx + dy;
+                if dbox == 0 {
+                    let matches = az.officer == NONE_U16 || az.officer == my_id;
+                    pos_sc += if matches { 6_500.0 } else { -6_500.0 };
+                } else if !matches_zero_ambush && dbox <= 2 {
+                    pos_sc -= if dbox == 1 { 2_400.0 } else { 1_300.0 };
+                }
+            }
+        } else if ctx.ambush_cells[tidx] && alive_enemies.len() >= 2 && !is_boss_strike {
+            pos_sc -= if vip { 2_400.0 } else if ctx.nearby_charging_enemies >= 1 { 1_500.0 } else { 280.0 };
+        }
+
+        // Dijkstra progress toward primary objective
+        let mut prog = 0i32;
+        if let Some(gd) = uctx.goal_dist {
+            let nd = gd[tidx];
+            if nd < 0xffff && my_dist < 0xffff {
+                prog = (my_dist as i32) - (nd as i32);
+            }
+        }
+        let prog_mult = if zero_enemy_ambush {
+            if matches_zero_ambush { 280.0 } else { 0.0 }
+        } else if is_escape {
+            if can_exit { 680.0 } else { 420.0 }
+        } else if is_boss_strike {
+            if vip { 14.0 } else { 215.0 }
+        } else if is_farm {
+            12.0
+        } else if is_regroup {
+            0.0
+        } else if is_bait {
+            if is_baiter { 55.0 } else { 14.0 }
+        } else if style == PolicyStyle::Assault {
+            if vip {
+                18.0
+            } else if passive_siege_breach {
+                155.0
+            } else if ctx.nearby_charging_enemies == 0 {
+                125.0
+            } else {
+                58.0
+            }
+        } else {
+            // Phalanx: tight defensive march when enemies are charging; steady advance against passive garrisons!
+            if vip {
+                14.0
+            } else if ctx.nearby_charging_enemies == 0 && ctx.avg_squad_hp_ratio >= 0.72 {
+                105.0
+            } else {
+                32.0
+            }
+        };
+
+        // Action-tile forward tie-breaker (vital so ESCAPE VIP moves + self-heals on the same turn!)
+        let act_prog_bonus = if is_escape && can_exit {
+            (prog as f32) * 560.0
+        } else if is_boss_strike && !vip {
+            (prog as f32) * 38.0
+        } else if !is_farm && !is_regroup && !vip {
+            (prog as f32) * 18.0
+        } else {
+            0.0
+        };
+
+        // RegroupHeal recovery shuttle gradient
+        let mut rec_pull = 0.0f32;
+        if is_regroup && hp_ratio < 0.80 {
+            if let Some(rd) = uctx.rec_dist {
+                let nd = rd[tidx];
+                if nd < 0xffff && my_rec_dist < 0xffff {
+                    rec_pull = ((my_rec_dist as i32) - (nd as i32)) as f32 * 130.0;
+                }
+            }
+        }
+
+        // Switch Dijkstra routing (castle gates / drawbridges like #46 허창2!)
+        let mut switch_pull = 0.0f32;
+        if !is_escape && !vip && uctx.switch_target.is_some() {
+            if let Some(sd) = uctx.switch_dist {
+                let nd = sd[tidx];
+                if nd < 0xffff && my_sw_dist < 0xffff {
+                    switch_pull = ((my_sw_dist as i32) - (nd as i32)) as f32 * 215.0;
+                }
+            }
+        }
+
+        // VIP cohesion, frontline screen & ANTI-CORNER-TRAP guard!
+        let mut vip_pos_adj = 0.0f32;
+        if vip && !is_escape && !zero_enemy_ambush {
+            if let Some((cx, cy)) = uctx.escort_center {
+                let d_prev = manhattan(u.x as usize, u.y as usize, cx, cy) as i32;
+                let d_now = manhattan(tx, ty, cx, cy) as i32;
+                let max_d = d_prev.max(d_now);
+                vip_pos_adj += ((d_prev - d_now) as f32) * (if max_d > 5 { 210.0 } else { 48.0 });
+                if d_now > 5 && d_now > d_prev {
+                    vip_pos_adj -= ((d_now - 5) as f32) * 240.0;
+                }
+            }
+            if let Some(gd) = uctx.goal_dist {
+                if uctx.vip_front_dist < 999 && gd[tidx] < uctx.vip_front_dist && (ctx.tracked_ours.len() >= 3 || in_dmg > 0) {
+                    vip_pos_adj -= 820.0;
+                }
+            }
+            // Anti-corner-trap: penalize boxing VIP onto map edge/dead-end with <=2 exits when enemies are nearby!
+            if ctx.nearby_enemies > 0 {
+                let mut exits = 0u8;
+                for dir in 0..4usize {
+                    if let Some((nx, ny)) = neighbour(st, tx, ty, dir) {
+                        if move_cost(my_mt, st.terrain_at(nx, ny)) < 100 {
+                            let occ = sim.unit_at(st, nx, ny);
+                            if occ == NONE || side_of(occ) {
+                                exits += 1;
+                            }
+                        }
+                    }
+                }
+                let on_edge = tx == 0 || ty == 0 || tx + 1 >= st.width || ty + 1 >= st.height;
+                if exits <= 1 {
+                    vip_pos_adj -= 1_600.0;
+                } else if on_edge && exits <= 2 {
+                    vip_pos_adj -= 720.0;
+                }
+            }
+        }
+
+        // Escort ZOC-Intercept Screening in ESCAPE & COMBAT mode + VIP Healer/Rescuer pull!
+        let mut rescue_pull = 0.0f32;
+        if is_escape && !vip {
+            if let Some((px, py)) = vip_nearest_pursuer {
+                let d_prev = manhattan(u.x as usize, u.y as usize, px, py) as i32;
+                let d_now = manhattan(tx, ty, px, py) as i32;
+                let p_near_vip = uctx.vip_pos.map_or(false, |(vx, vy)| manhattan(vx, vy, px, py) <= 4);
+                if p_near_vip && d_now == 1 {
+                    rescue_pull += 1_100.0; // Physically pin immediate VIP pursuer with ZOC!
+                } else if p_near_vip && d_prev <= 6 {
+                    rescue_pull += ((d_prev - d_now) as f32) * 145.0;
+                }
+            }
+        } else if !vip && !is_escape && !is_farm {
+            if !is_band && !is_supply && !uctx.vip_threateners.is_empty() {
+                let t_es = uctx.vip_threateners[0];
+                let tu = &sim.units[t_es as usize];
+                let d_prev = manhattan(u.x as usize, u.y as usize, tu.x as usize, tu.y as usize) as i32;
+                let d_now = manhattan(tx, ty, tu.x as usize, tu.y as usize) as i32;
+                if d_prev <= 10 && d_prev > d_now {
+                    rescue_pull += ((d_prev - d_now) as f32) * 145.0;
+                }
+            }
+            if has_hp_heal_cap && uctx.vip_hp_ratio < 0.72 {
+                if let Some((vx, vy)) = uctx.vip_pos {
+                    let d_prev = manhattan(u.x as usize, u.y as usize, vx, vy) as i32;
+                    let d_now = manhattan(tx, ty, vx, vy) as i32;
+                    if d_prev <= 8 && d_now >= 1 {
+                        rescue_pull += ((d_prev - d_now) as f32) * 165.0;
+                    }
+                }
+            }
+        }
+
+        // Common movement score on ONE apples-to-apples scale!
+        let move_sc = pos_sc + (prog as f32) * prog_mult + rec_pull + switch_pull + vip_pos_adj + rescue_pull;
+
+        // --- Category 0: SPECIAL OBJECTIVES (Exit, Duel/Defection, Switch, Treasure) ---
+        if is_escape && can_exit && ctx.escape_cells[tidx] {
+            offer(ScoredAction {
+                action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Wait, id: 0, target: NONE },
+                score: 50_000.0,
+                cat_score: 50_000.0,
+                expected_exp: 0,
+                kills: false,
+                category: 0,
+            });
+        }
+        for d in &my_duels {
+            let eu = &sim.units[d.enemy_slot as usize];
+            if manhattan(tx, ty, eu.x as usize, eu.y as usize) == 1 {
+                if d.ends_battle && is_farm {
+                    continue;
+                }
+                let duel_sc = pos_sc + if d.is_defect { 14_000.0 } else if d.ends_battle { 11_000.0 } else { 8_500.0 };
+                offer(ScoredAction {
+                    action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Wait, id: 0, target: NONE },
+                    score: duel_sc,
+                    cat_score: duel_sc,
+                    expected_exp: if d.gives_duel_exp { 100 } else { 0 },
+                    kills: true,
+                    category: 0,
+                });
+            }
+        }
+        if let Some((swx, swy)) = uctx.switch_target {
+            if swx == tx && swy == ty && !lethal {
+                let sw_sc = pos_sc + 9_500.0;
+                offer(ScoredAction {
+                    action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Wait, id: 0, target: NONE },
+                    score: sw_sc,
+                    cat_score: sw_sc,
+                    expected_exp: 0,
+                    kills: false,
+                    category: 0,
+                });
+            }
+        }
+        if let Some(tr) = my_treasure {
+            if tr.x as usize == tx && tr.y as usize == ty && !lethal && !is_escape && !ctx.pace_tight {
+                let tr_sc = pos_sc + 1_600.0;
+                offer(ScoredAction {
+                    action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Wait, id: 0, target: NONE },
+                    score: tr_sc,
+                    cat_score: tr_sc,
+                    expected_exp: 0,
+                    kills: false,
+                    category: 0,
+                });
+            }
+        }
+
+        // --- Categories 5, 6, 7: MOVEMENT (Advance / Safe / Stay) ---
+        let is_stay = tx == u.x as usize && ty == u.y as usize;
+        if is_stay {
+            let stay_sc = move_sc + if is_rec && hp_ratio < 0.85 { 240.0 } else { -35.0 };
+            offer(ScoredAction {
+                action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Wait, id: 0, target: NONE },
+                score: stay_sc,
+                cat_score: stay_sc,
+                expected_exp: 0,
+                kills: false,
+                category: 7,
+            });
+        } else {
+            // Category 5: best style-aligned advance/objective tile
+            offer(ScoredAction {
+                action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Wait, id: 0, target: NONE },
+                score: move_sc,
+                cat_score: move_sc,
+                expected_exp: 0,
+                kills: false,
+                category: 5,
+            });
+            // Category 6: safest retreat / high-defense tile (cat_score picks safest; score stays apples-to-apples!)
+            let safe_cat = pos_sc
+                + (if attackers == 0 { 1_200.0 } else { -(eff_dmg * 1.6) })
+                + t_def * 10.0
+                + (if is_rec { 550.0 } else { 0.0 })
+                + vip_pos_adj;
+            offer(ScoredAction {
+                action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Wait, id: 0, target: NONE },
+                score: move_sc,
+                cat_score: safe_cat,
+                expected_exp: 0,
+                kills: false,
+                category: 6,
+            });
+        }
+
+        // --- Categories 1 & 2: PHYSICAL ATTACKS ---
+        if atk_range != NONE && !is_band && !is_supply {
+            let n_foes = units_in_range_into(st, sim, slot, atk_range, tx, ty, false, None, &mut range_buf);
+            for fi in 0..n_foes {
+                let es = range_buf[fi];
+                let eu = &sim.units[es as usize];
+                let eo = sim.officer_of(es);
+                let dmg = physical_damage(
+                    atk,
+                    defence_power(eo, eu.morale, &st.items),
+                    o.cls,
+                    eo.cls,
+                    st.terrain_at(eu.x as usize, eu.y as usize),
+                    eo.hp,
+                    false,
+                );
+                let kills = dmg >= eo.hp;
+                let protected_sb = is_farm && (es == ctx.sandbag_slot || alive_enemies.len() <= 1);
+                if protected_sb && (kills || eo.hp.saturating_sub(dmg) < 140) {
+                    continue;
+                }
+                if is_escape && vip && !kills {
+                    continue;
+                }
+
+                let mut counter_pen = 0.0f32;
+                if !kills && CLASS_ATTACK_TYPE[eo.cls as usize] == 0 && (eu.flags & unit_flag::CONFUSED) == 0 {
+                    let raw_c = physical_damage(
+                        attack_power(eo, eu.morale, &st.items),
+                        defence_power(o, u.morale, &st.items),
+                        eo.cls,
+                        o.cls,
+                        st.terrain[tidx],
+                        o.hp,
+                        true,
+                    ) as f32;
+                    if raw_c >= (o.hp as f32) * (if vip { 0.65 } else { 0.92 }) {
+                        continue;
+                    }
+                    counter_pen = raw_c * ((eo.force as f32) / 150.0).min(1.0) * 0.65;
+                }
+
+                let raw_exp = combat_exp(true, o.level, eo.level, kills, es) as i32;
+                let mut sc = pos_sc + vip_pos_adj + act_prog_bonus + (if is_escape && !vip { rescue_pull * 0.65 } else { 0.0 }) + (raw_exp as f32) * 24.0 * w_exp - counter_pen;
+                let missing_r = 1.0 - (eo.hp as f32) / (max_hp(eo).max(1) as f32);
+                if !protected_sb {
+                    sc += missing_r * 1_350.0;
+                    if es == uctx.focus_slot {
+                        sc += if kills { 1_350.0 } else { 1_050.0 };
+                    }
+                    if eo.cls == CLASS_BAND || eo.cls == CLASS_SUPPLY || eo.cls == CLASS_SORCERER {
+                        sc += 340.0;
+                    }
+                    if uctx.vip_threateners.contains(&es) && !vip {
+                        sc += if kills { 1_650.0 } else { 850.0 };
+                    }
+                    if is_escape && !vip {
+                        if inp.escape_coords.iter().any(|&(ex, ey)| manhattan(eu.x as usize, eu.y as usize, ex as usize, ey as usize) <= 2) {
+                            sc += if kills { 1_900.0 } else { 950.0 };
+                        }
+                    }
+                }
+                if !kills && !allow_risky_breach && (style == PolicyStyle::Phalanx || is_bait || is_regroup) {
+                    if attackers >= 2 && ((o.hp as f32) - eff_dmg < (mh as f32) * 0.42) {
+                        sc -= 1_650.0;
+                    }
+                }
+                if kills {
+                    let (dmg_wo, _, atk_wo) = estimate_cell_damage(st, sim, tm, slot, tx, ty, es);
+                    if lethal && (dmg_wo as f32) < (o.hp as f32) * 0.85 {
+                        sc += 4_400.0;
+                    }
+                    if vip && !is_escape && atk_wo == 0 {
+                        sc += 750.0; // Safe zero-threat VIP kill finisher!
+                    }
+                    let wins_now = alive_enemies.len() <= 1 || (es == ctx.boss_slot && !inp.rout_victory_only);
+                    sc += if wins_now { 6_500.0 } else { 1_450.0 };
+                    if es == ctx.boss_slot && is_boss_strike {
+                        sc += 3_600.0;
+                    }
+                } else if is_boss_strike && es == ctx.boss_slot {
+                    sc += 1_450.0 + (dmg as f32) * 0.90;
+                } else if is_farm && es == ctx.sandbag_slot {
+                    sc += 720.0 - (dmg as f32) * 0.55;
+                } else {
+                    sc += 240.0 + (dmg as f32) * 0.38;
+                }
+
+                offer(ScoredAction {
+                    action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Attack, id: 0, target: es },
+                    score: sc,
+                    cat_score: sc,
+                    expected_exp: raw_exp,
+                    kills,
+                    category: if kills { 1 } else { 2 },
+                });
+            }
+        }
+
+        // --- Category 3 & 4: TACTICS ---
+        for ci in 0..castable_len {
+            let tid = castable[ci];
+            let p = TACTIC_POWER[tid as usize];
+            if tid <= 14 {
+                let elem = tid / 5;
+                if elem == 0 && WEATHER_TYPE[(sim.weather as usize).min(5)] == RAIN {
+                    continue;
+                }
+                let nf = units_in_range_into(st, sim, slot, p | 0x80, tx, ty, false, None, &mut range_buf);
+                for fi in 0..nf {
+                    let es = range_buf[fi];
+                    let eu = &sim.units[es as usize];
+                    let eo = sim.officer_of(es);
+                    let terr = st.terrain_at(eu.x as usize, eu.y as usize);
+                    if !tactic_terrain_ok(elem, terr) {
+                        continue;
+                    }
+                    let base = ((p as i32) * 4 + elem as i32 + 2) * 100
+                        + ((o.level as i32 * o.intel as i32) / 50 + o.intel as i32) * 2
+                        - ((eo.level as i32 * eo.intel as i32) / 50)
+                        - eo.intel as i32;
+                    let mut est_dmg = base.max(60);
+                    if resists_tactics(eo.cls) {
+                        est_dmg /= 2;
+                    }
+                    let kills = est_dmg >= eo.hp as i32;
+                    let protected_sb = is_farm && (es == ctx.sandbag_slot || alive_enemies.len() <= 1);
+                    if protected_sb && (kills || (eo.hp as i32) - est_dmg < 160) {
+                        continue;
+                    }
+                    let raw_exp = combat_exp(true, o.level, eo.level, kills, es) as i32;
+                    let missing_r = 1.0 - (eo.hp as f32) / (max_hp(eo).max(1) as f32);
+                    let mut sc = pos_sc + vip_pos_adj + act_prog_bonus + (raw_exp as f32) * 22.0 * w_exp + (est_dmg as f32) * 0.50 - (TACTIC_MP[tid as usize] as f32) * 2.2;
+                    if !protected_sb {
+                        sc += missing_r * 950.0;
+                        if es == uctx.focus_slot {
+                            sc += 950.0;
+                        }
+                    }
+                    if kills {
+                        sc += 1_350.0;
+                    }
+                    if uctx.vip_threateners.contains(&es) && !vip {
+                        sc += 950.0;
+                    }
+                    if is_boss_strike && es == ctx.boss_slot {
+                        sc += 1_350.0;
+                    }
+                    offer(ScoredAction {
+                        action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Tactic, id: tid, target: es },
+                        score: sc,
+                        cat_score: sc,
+                        expected_exp: raw_exp,
+                        kills,
+                        category: 3,
+                    });
+                }
+            } else if tid <= 17 {
+                let nf = units_in_range_into(st, sim, slot, p | 0x80, tx, ty, false, None, &mut range_buf);
+                for fi in 0..nf {
+                    let es = range_buf[fi];
+                    let eu = &sim.units[es as usize];
+                    if (eu.flags & unit_flag::CONFUSED) != 0 && !is_farm {
+                        continue;
+                    }
+                    let eo = sim.officer_of(es);
+                    let threat_val = ((eo.force as f32) + (eo.lead as f32)) * 5.5
+                        + if eo.hp >= 600 { 420.0 } else { 0.0 };
+                    let mut sc = pos_sc + vip_pos_adj + act_prog_bonus + 8.0 * 22.0 * w_exp + threat_val - (TACTIC_MP[tid as usize] as f32) * 1.8;
+                    if uctx.vip_threateners.contains(&es) || is_escape {
+                        sc += 1_250.0;
+                    }
+                    if es == ctx.boss_slot {
+                        sc += if ctx.hold_boss_cleanup || ctx.boss_actively_charging { 1_650.0 } else { 1_150.0 };
+                    }
+                    offer(ScoredAction {
+                        action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Tactic, id: tid, target: es },
+                        score: sc,
+                        cat_score: sc,
+                        expected_exp: 8,
+                        kills: false,
+                        category: 3,
+                    });
+                }
+            } else if (21..=29).contains(&tid) {
+                let hkind = heal_kind(tid);
+                let na = units_in_range_into(st, sim, slot, p | 0x80, tx, ty, true, None, &mut range_buf);
+                let exp_gain = if is_band || is_supply { 12 } else { 8 };
+                for ai in 0..na {
+                    let aslot = range_buf[ai];
+                    let au = &sim.units[aslot as usize];
+                    let ao = sim.officer_of(aslot);
+                    if !heal_useful(hkind, ao, au.morale, (au.flags & unit_flag::CONFUSED) != 0) {
+                        continue;
+                    }
+                    let a_mhp = max_hp(ao).max(1) as f32;
+                    let a_missing = (a_mhp - (ao.hp as f32)).max(0.0);
+                    let a_ratio = (ao.hp as f32) / a_mhp;
+                    let a_vip = ctx.is_vip(aslot);
+                    let useful_hp = (hkind & 1) != 0 && a_ratio < (if a_vip { 0.84 } else { 0.72 });
+                    let useful_cure = (hkind & 2) != 0 && ((au.flags & unit_flag::CONFUSED) != 0 || au.morale < 65);
+                    let can_idle_support = is_farm
+                        || ((is_band || is_supply)
+                            && !ctx.pace_tight
+                            && !is_escape
+                            && !lethal
+                            && (prog > 0 || (!ctx.hold_boss_cleanup && !is_boss_strike && ctx.nearby_enemies > 0)));
+                    if !useful_hp && !useful_cure && !can_idle_support {
+                        continue;
+                    }
+                    let mut sc = pos_sc + act_prog_bonus + (if can_idle_support && prog > 0 { (prog as f32) * prog_mult } else { 0.0 }) + (exp_gain as f32) * (if is_farm { 28.0 } else if useful_hp || useful_cure { 22.0 } else { 14.0 }) * w_exp - (TACTIC_MP[tid as usize] as f32) * 1.4;
+                    if useful_hp {
+                        sc += a_missing * (if a_vip { 2.2 } else { 1.1 }) + if a_ratio < 0.48 { 1_900.0 } else { 360.0 };
+                    }
+                    if useful_cure {
+                        sc += if (au.flags & unit_flag::CONFUSED) != 0 { 1_200.0 } else { 280.0 };
+                    }
+                    offer(ScoredAction {
+                        action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Tactic, id: tid, target: aslot },
+                        score: sc,
+                        cat_score: sc,
+                        expected_exp: exp_gain,
+                        kills: false,
+                        category: 4,
+                    });
+                }
+            } else if tid >= 30 {
+                let sub = (tid - 30) % 3;
+                let hkind = heal_kind(tid);
+                let na = units_in_range_into(st, sim, slot, sub | 0x80, tx, ty, true, None, &mut range_buf);
+                if na == 0 {
+                    continue;
+                }
+                let mut total_heal_val = 0.0f32;
+                let mut urgent_cnt = 0usize;
+                for ai in 0..na {
+                    let aslot = range_buf[ai];
+                    let au = &sim.units[aslot as usize];
+                    let ao = sim.officer_of(aslot);
+                    let a_mhp = max_hp(ao).max(1) as f32;
+                    let a_ratio = (ao.hp as f32) / a_mhp;
+                    let a_vip = ctx.is_vip(aslot);
+                    if (hkind & 1) != 0 && a_ratio < 0.80 {
+                        total_heal_val += (a_mhp - ao.hp as f32) * (if a_vip { 2.0 } else { 0.95 });
+                        if a_ratio < 0.55 || (a_vip && a_ratio < 0.74) {
+                            urgent_cnt += 1;
+                        }
+                    }
+                    if (hkind & 2) != 0 && ((au.flags & unit_flag::CONFUSED) != 0 || au.morale < 65) {
+                        total_heal_val += 340.0;
+                        if (au.flags & unit_flag::CONFUSED) != 0 {
+                            urgent_cnt += 1;
+                        }
+                    }
+                }
+                let can_farm_area = is_farm && !ctx.pace_tight && !is_boss_strike && !is_escape;
+                if urgent_cnt > 0 || total_heal_val > 250.0 || can_farm_area {
+                    let sc = pos_sc + act_prog_bonus + 8.0 * 26.0 * w_exp + total_heal_val + (urgent_cnt as f32) * 950.0 - (TACTIC_MP[tid as usize] as f32) * 1.1;
+                    offer(ScoredAction {
+                        action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Tactic, id: tid, target: NONE },
+                        score: sc,
+                        cat_score: sc,
+                        expected_exp: 8,
+                        kills: false,
+                        category: 4,
+                    });
+                }
+            }
+        }
+
+        // --- Category 4: HEALING ITEMS & TACTIC BOOKS (check every distinct item type so 술 never hides 콩/보리/쌀!) ---
+        if !heal_items.is_empty() {
+            let mut seen_item_ids = [false; 256];
+            for &(idx, id) in &heal_items {
+                if seen_item_ids[id as usize] {
+                    continue;
+                }
+                seen_item_ids[id as usize] = true;
+                let Some(spec) = healing_item_spec(id) else {
+                    continue;
+                };
+                let na = units_in_range_into(st, sim, slot, spec.range_shape, tx, ty, true, None, &mut range_buf);
+                if spec.area && na > 0 {
+                    let mut need_val = 0.0f32;
+                    for ai in 0..na {
+                        let aslot = range_buf[ai];
+                        let ao = sim.officer_of(aslot);
+                        let r = (ao.hp as f32) / (max_hp(ao).max(1) as f32);
+                        if (spec.kind & 1) != 0 && r < 0.65 {
+                            need_val += (1.0 - r) * (if ctx.is_vip(aslot) { 2_800.0 } else { 1_200.0 });
+                        }
+                    }
+                    if need_val > 750.0 {
+                        let sc = pos_sc + act_prog_bonus + need_val;
+                        offer(ScoredAction {
+                            action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Item, id: idx, target: NONE },
+                            score: sc,
+                            cat_score: sc,
+                            expected_exp: 0,
+                            kills: false,
+                            category: 4,
+                        });
+                    }
+                } else {
+                    for ai in 0..na {
+                        let aslot = range_buf[ai];
+                        let au = &sim.units[aslot as usize];
+                        let ao = sim.officer_of(aslot);
+                        if !heal_useful(spec.kind, ao, au.morale, (au.flags & unit_flag::CONFUSED) != 0) {
+                            continue;
+                        }
+                        let a_mhp = max_hp(ao).max(1) as f32;
+                        let a_missing = (a_mhp - ao.hp as f32).max(0.0);
+                        let a_ratio = (ao.hp as f32) / a_mhp;
+                        let a_vip = ctx.is_vip(aslot);
+                        let thresh = if a_vip { 0.80 } else if is_regroup { 0.62 } else { 0.54 };
+                        let need_hp = (spec.kind & 1) != 0 && a_ratio < thresh;
+                        let need_m = (spec.kind & 2) != 0 && ((au.flags & unit_flag::CONFUSED) != 0 || au.morale < 45);
+                        if !need_hp && !need_m {
+                            continue;
+                        }
+                        let heal_fit = if need_hp {
+                            (spec.base_hp as f32).min(a_missing) * 0.45
+                        } else {
+                            450.0
+                        };
+                        let urg = (if a_vip { 3_100.0 } else { 1_250.0 }) * (1.0 - a_ratio)
+                            + (if a_ratio < 0.48 { 2_100.0 } else { 0.0 })
+                            + heal_fit;
+                        let sc = pos_sc + act_prog_bonus + urg;
+                        offer(ScoredAction {
+                            action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Item, id: idx, target: aslot },
+                            score: sc,
+                            cat_score: sc,
+                            expected_exp: 0,
+                            kills: false,
+                            category: 4,
+                        });
+                    }
+                }
+            }
+        }
+        if !book_items.is_empty() && !is_escape {
+            let mut seen_books = [false; 256];
+            for &(idx, id) in &book_items {
+                if seen_books[id as usize] {
+                    continue;
+                }
+                seen_books[id as usize] = true;
+                let elem = 2 - (id - 0x22) / 3;
+                let p = (id - 0x22) % 3;
+                if elem == 0 && WEATHER_TYPE[(sim.weather as usize).min(5)] == RAIN {
+                    continue;
+                }
+                let nf = units_in_range_into(st, sim, slot, p | 0x80, tx, ty, false, None, &mut range_buf);
+                for fi in 0..nf {
+                    let es = range_buf[fi];
+                    let eu = &sim.units[es as usize];
+                    let eo = sim.officer_of(es);
+                    if !tactic_terrain_ok(elem, st.terrain_at(eu.x as usize, eu.y as usize)) {
+                        continue;
+                    }
+                    let protected_sb = is_farm && (es == ctx.sandbag_slot || alive_enemies.len() <= 1);
+                    if protected_sb && eo.hp < 450 {
+                        continue;
+                    }
+                    let raw_exp = combat_exp(true, o.level, eo.level, false, es) as i32;
+                    let sc = pos_sc + vip_pos_adj + act_prog_bonus + (raw_exp as f32) * 22.0 * w_exp + if is_farm { 600.0 } else { 260.0 };
+                    offer(ScoredAction {
+                        action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Item, id: idx, target: es },
+                        score: sc,
+                        cat_score: sc,
+                        expected_exp: raw_exp,
+                        kills: false,
+                        category: 3,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(max_k.max(14));
+    for opt in best_by_cat.iter().flatten() {
+        if !out.iter().any(|x: &ScoredAction| x.action == opt.action) {
+            out.push(*opt);
+        }
+    }
+    if let Some(vh) = best_vip_heal {
+        if !out.iter().any(|x| x.action == vh.action) {
+            out.push(vh);
+        }
+    }
+    if let Some(sa) = second_attack {
+        if !out.iter().any(|x| x.action == sa.action) {
+            out.push(sa);
+        }
+    }
+    if let Some(stac) = second_tactic {
+        if !out.iter().any(|x| x.action == stac.action) {
+            out.push(stac);
+        }
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // For VIP when max_k > 4 (Coordinate Ascent), guarantee all 4 directional quadrants are preserved!
+    if vip && max_k > 4 {
+        let mut q_added = Vec::new();
+        for opt in vip_quad_safe.iter().flatten() {
+            if !out.iter().any(|x| x.action == opt.action) {
+                q_added.push(*opt);
+            }
+        }
+        out.truncate(max_k.saturating_sub(q_added.len()));
+        out.extend(q_added);
+    } else {
+        out.truncate(max_k);
+    }
+    out
+}
+
+/// Picks the best shared focus-fire enemy slot for coordinated burst kills!
+pub fn pick_focus_target(
+    sim: &SimState,
+    ctx: &BattleCtx,
+    our_slots: &[u8],
+    vip_threateners: &[u8],
+    style: PolicyStyle,
+) -> u8 {
+    if style == PolicyStyle::SafeFarm {
+        return NONE;
+    }
+    if style == PolicyStyle::BossStrike && ctx.boss_slot != NONE && sim.units[ctx.boss_slot as usize].status == status::FIELD {
+        return ctx.boss_slot;
+    }
+    let mut best_slot = NONE;
+    let mut best_sc = -1e9f32;
+    for es in PLAYER_SLOTS..UNIT_SLOTS {
+        let eu = &sim.units[es];
+        if eu.status != status::FIELD {
+            continue;
+        }
+        let eo = sim.officer_of(es as u8);
+        let mut nearby_ours = 0i32;
+        let mut min_d = 99usize;
+        for &os in our_slots {
+            let ou = &sim.units[os as usize];
+            if ou.status != status::FIELD || (ou.flags & unit_flag::ACTED) != 0 {
+                continue;
+            }
+            let d = manhattan(ou.x as usize, ou.y as usize, eu.x as usize, eu.y as usize);
+            if d < min_d {
+                min_d = d;
+            }
+            if d <= 6 {
+                nearby_ours += 1;
+            }
+        }
+        if min_d > 7 {
+            continue;
+        }
+        let mhp = max_hp(eo).max(1) as f32;
+        let missing_r = 1.0 - (eo.hp as f32) / mhp;
+        let mut sc = missing_r * 1_600.0 + (nearby_ours as f32) * 260.0 - (min_d as f32) * 140.0 - (eo.hp as f32) * 0.25;
+        if vip_threateners.contains(&(es as u8)) {
+            sc += 1_300.0;
+        }
+        if eo.cls == CLASS_BAND || eo.cls == CLASS_SUPPLY || eo.cls == CLASS_SORCERER {
+            sc += 350.0;
+        }
+        if (eu.flags & unit_flag::CONFUSED) != 0 {
+            sc -= 400.0;
+        }
+        if sc > best_sc {
+            best_sc = sc;
+            best_slot = es as u8;
+        }
+    }
+    best_slot
+}
+
+/// Computes VIP rear-guard anchor: 2.2 tiles BEHIND the 3 nearest healthy non-support bodyguards,
+/// offset away from the nearest 4 enemies and clamped strictly inside map edges (never a corner trap!).
+pub fn compute_vip_rear_anchor(
+    st: &StaticData,
+    sim: &SimState,
+    ctx: &BattleCtx,
+    tm: &ThreatMap,
+    our_slots: &[u8],
+    enemy_slots: &[u8],
+) -> Option<(usize, usize)> {
+    let lu = if ctx.leader_slot != NONE && sim.units[ctx.leader_slot as usize].status == status::FIELD {
+        &sim.units[ctx.leader_slot as usize]
+    } else {
+        return None;
+    };
+    let mut guards: Vec<(bool, usize, usize, usize)> = Vec::new();
+    for &s in our_slots {
+        if ctx.is_vip(s) || sim.units[s as usize].status != status::FIELD {
+            continue;
+        }
+        let o = sim.officer_of(s);
+        if o.cls == CLASS_BAND || o.cls == CLASS_SUPPLY {
+            continue;
+        }
+        let u = &sim.units[s as usize];
+        let healthy = (o.hp as u32) * 100 >= (max_hp(o).max(1) as u32) * 45;
+        let d = manhattan(lu.x as usize, lu.y as usize, u.x as usize, u.y as usize);
+        guards.push((healthy, d, u.x as usize, u.y as usize));
+    }
+    if guards.is_empty() {
+        return None;
+    }
+    guards.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let near: Vec<_> = guards.iter().copied().filter(|g| g.1 <= 8).take(3).collect();
+    let chosen = if !near.is_empty() { near } else { guards.into_iter().take(2).collect() };
+    let n = chosen.len() as f32;
+    let cx_raw = chosen.iter().map(|g| g.2 as f32).sum::<f32>() / n;
+    let cy_raw = chosen.iter().map(|g| g.3 as f32).sum::<f32>() / n;
+    let base_x = cx_raw.round().clamp(0.0, (st.width.saturating_sub(1)) as f32) as usize;
+    let base_y = cy_raw.round().clamp(0.0, (st.height.saturating_sub(1)) as f32) as usize;
+    let mut cx = base_x;
+    let mut cy = base_y;
+
+    let mut near_foes: Vec<(usize, f32, f32)> = enemy_slots
+        .iter()
+        .filter(|&&es| sim.units[es as usize].status == status::FIELD)
+        .map(|&es| {
+            let eu = &sim.units[es as usize];
+            (manhattan(base_x, base_y, eu.x as usize, eu.y as usize), eu.x as f32, eu.y as f32)
+        })
+        .collect();
+    near_foes.sort_by_key(|x| x.0);
+    near_foes.truncate(4);
+    if let Some(&(min_fd, _, _)) = near_foes.first() {
+        if min_fd <= 9 {
+            let fn_cnt = near_foes.len() as f32;
+            let ex = near_foes.iter().map(|f| f.1).sum::<f32>() / fn_cnt;
+            let ey = near_foes.iter().map(|f| f.2).sum::<f32>() / fn_cnt;
+            let dx = cx_raw - ex;
+            let dy = cy_raw - ey;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 0.25 {
+                let max_x = st.width.saturating_sub(2).max(1) as f32;
+                let max_y = st.height.saturating_sub(2).max(1) as f32;
+                let cand_x = (cx_raw + (dx / len) * 2.0).round().clamp(1.0, max_x) as usize;
+                let cand_y = (cy_raw + (dy / len) * 2.0).round().clamp(1.0, max_y) as usize;
+                // Only accept rear offset if it does NOT walk into a rear enemy flank!
+                if tm.cell_enemy_count[cand_y * st.width + cand_x] <= tm.cell_enemy_count[base_y * st.width + base_x] {
+                    cx = cand_x;
+                    cy = cand_y;
+                }
+            }
+        }
+    }
+    Some((cx, cy))
+}
+
+/// Builds a fast, clean sequential seed team plan for a given `PolicyStyle`.
+pub fn generate_seed_plan(
+    inp: &PlannerInput,
+    base_sim: &SimState,
+    ctx: &BattleCtx,
+    style: PolicyStyle,
+    sc_buf: &mut AiScratch,
+) -> Vec<DirectAction> {
+    let st = &inp.st;
+    let mut sim = base_sim.clone();
+    let our_slots = get_actable_ours(st, &sim);
+    if our_slots.is_empty() {
+        return Vec::new();
+    }
+
+    let enemy_slots = get_alive_enemies(&sim);
+    let tm = compute_threat_map(st, &sim, &enemy_slots);
+
+    // Primary navigation goals
+    let goals: Vec<(usize, usize)> = if style == PolicyStyle::Escape && !inp.escape_coords.is_empty() {
+        inp.escape_coords.iter().map(|&(x, y)| (x as usize, y as usize)).collect()
+    } else if style == PolicyStyle::BossStrike && ctx.boss_slot != NONE && sim.units[ctx.boss_slot as usize].status == status::FIELD {
+        let bu = &sim.units[ctx.boss_slot as usize];
+        vec![(bu.x as usize, bu.y as usize)]
+    } else if enemy_slots.is_empty() && !inp.ambushes.is_empty() {
+        let mut cells = Vec::new();
+        for az in &inp.ambushes {
+            for y in (az.y1 as usize)..=(az.y2 as usize).min(st.height.saturating_sub(1)) {
+                for x in (az.x1 as usize)..=(az.x2 as usize).min(st.width.saturating_sub(1)) {
+                    cells.push((x, y));
+                }
+            }
+        }
+        cells
+    } else {
+        enemy_slots
+            .iter()
+            .filter(|&&es| !(style == PolicyStyle::SafeFarm && es == ctx.sandbag_slot && enemy_slots.len() > 1))
+            .map(|&es| (sim.units[es as usize].x as usize, sim.units[es as usize].y as usize))
+            .collect()
+    };
+
+    let mut goal_maps: [Option<Vec<u16>>; 4] = [None, None, None, None];
+    let mut rec_maps: [Option<Vec<u16>>; 4] = [None, None, None, None];
+    let safe_rec: Vec<(usize, usize)> = if style == PolicyStyle::RegroupHeal {
+        ctx.all_rec_coords
+            .iter()
+            .copied()
+            .filter(|&(rx, ry)| tm.cell_enemy_count[ry * st.width + rx] == 0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Active switch (drawbridge/gate) assignment respecting who_officer
+    let active_switch_rec = inp.treasures.iter().find(|tr| tr.is_switch);
+    let active_switch = active_switch_rec.map(|tr| (tr.x as usize, tr.y as usize));
+    let mut switch_slot = NONE;
+    let mut switch_dist_map: Option<Vec<u16>> = None;
+    if let (Some(tr), Some((swx, swy))) = (active_switch_rec, active_switch) {
+        let mut best_d = 999usize;
+        for &s in &our_slots {
+            let u = &sim.units[s as usize];
+            let oid = u.officer as usize;
+            let my_id = if oid < st.officer_ids.len() { st.officer_ids[oid] } else { oid as u16 };
+            if tr.who_officer != NONE_U16 && tr.who_officer != my_id {
+                continue;
+            }
+            if tr.who_officer == NONE_U16 && ctx.is_vip(s) {
+                continue;
+            }
+            let d = manhattan(u.x as usize, u.y as usize, swx, swy);
+            if d < best_d {
+                best_d = d;
+                switch_slot = s;
+            }
+        }
+        if switch_slot != NONE {
+            let mt = sim.move_type_of(&sim.units[switch_slot as usize]);
+            switch_dist_map = Some(distance_map_to(st, &[(swx, swy)], mt, false, None));
+        }
+    }
+
+    // Threat-penalized escape corridor map for VIP in ESCAPE mode (skirts around enemy clusters & ambushes!)
+    let mut vip_escape_extra: Option<Vec<u8>> = None;
+    if style == PolicyStyle::Escape && !goals.is_empty() {
+        let mut extra = vec![0u8; st.width * st.height];
+        for i in 0..extra.len() {
+            if ctx.ambush_cells[i] {
+                extra[i] = extra[i].saturating_add(3).min(5);
+            }
+            let cnt = tm.cell_enemy_count[i];
+            if cnt > 0 {
+                extra[i] = extra[i].saturating_add(cnt.min(3)).min(5);
+            }
+        }
+        for &es in &enemy_slots {
+            let eu = &sim.units[es as usize];
+            for dir in 0..4usize {
+                if let Some((nx, ny)) = neighbour(st, eu.x as usize, eu.y as usize, dir) {
+                    let ni = ny * st.width + nx;
+                    extra[ni] = extra[ni].saturating_add(2).min(5);
+                }
+            }
+        }
+        for &(gx, gy) in &goals {
+            if gx < st.width && gy < st.height {
+                extra[gy * st.width + gx] = 0;
+            }
+        }
+        vip_escape_extra = Some(extra);
+    }
+
+    for &s in &our_slots {
+        let mt = sim.move_type_of(&sim.units[s as usize]);
+        if goal_maps[mt].is_none() && !goals.is_empty() {
+            let mut m = distance_map_to(st, &goals, mt, false, vip_escape_extra.as_deref());
+            let u = &sim.units[s as usize];
+            if m[u.y as usize * st.width + u.x as usize] == 0xffff {
+                m = distance_map_to(st, &goals, mt, true, None);
+            }
+            goal_maps[mt] = Some(m);
+        }
+        if style == PolicyStyle::RegroupHeal && rec_maps[mt].is_none() && !safe_rec.is_empty() {
+            rec_maps[mt] = Some(distance_map_to(st, &safe_rec, mt, false, None));
+        }
+    }
+
+    // Pick tankiest healthy non-VIP frontliner as surgical baiter for BaitSafe
+    let mut bait_slot = NONE;
+    let mut best_tank = -1i32;
+    for &s in &our_slots {
+        if ctx.is_vip(s) {
+            continue;
+        }
+        let o = sim.officer_of(s);
+        if o.cls == CLASS_BAND || o.cls == CLASS_SUPPLY {
+            continue;
+        }
+        let sc = (o.hp as i32) + defence_power(o, sim.units[s as usize].morale, &st.items) * 2;
+        if sc > best_tank {
+            best_tank = sc;
+            bait_slot = s;
+        }
+    }
+
+    // Escort rear-guard anchor & VIP frontline distance
+    let mut vip_front_dist = 0xffffu16;
+    for &s in &our_slots {
+        if !ctx.is_vip(s) {
+            let u = &sim.units[s as usize];
+            let mt = sim.move_type_of(u);
+            if let Some(ref gm) = goal_maps[mt] {
+                let d = gm[u.y as usize * st.width + u.x as usize];
+                if d < vip_front_dist {
+                    vip_front_dist = d;
+                }
+            }
+        }
+    }
+    let escort_center = compute_vip_rear_anchor(st, &sim, ctx, &tm, &our_slots, &enemy_slots);
+
+    let mut vip_threat_pairs: Vec<(usize, u8)> = Vec::new();
+    let mut vip_pos = None;
+    let mut vip_hp_ratio = 1.0f32;
+    if ctx.leader_slot != NONE && sim.units[ctx.leader_slot as usize].status == status::FIELD {
+        let lu = &sim.units[ctx.leader_slot as usize];
+        let lo = sim.officer_of(ctx.leader_slot);
+        vip_pos = Some((lu.x as usize, lu.y as usize));
+        vip_hp_ratio = (lo.hp as f32) / (max_hp(lo).max(1) as f32);
+        for &es in &enemy_slots {
+            let eu = &sim.units[es as usize];
+            let d = manhattan(eu.x as usize, eu.y as usize, lu.x as usize, lu.y as usize);
+            if (eu.flags & unit_flag::CONFUSED) == 0 && d <= 6 {
+                vip_threat_pairs.push((d, es));
+            }
+        }
+    }
+    vip_threat_pairs.sort_by_key(|x| x.0);
+    let vip_threateners: Vec<u8> = vip_threat_pairs.into_iter().map(|x| x.1).collect();
+
+    let vip_needs_heal_first = vip_hp_ratio < 0.72 && style != PolicyStyle::Escape;
+    let mut ordered = our_slots.clone();
+    ordered.sort_by_key(|&s| {
+        let o = sim.officer_of(s);
+        let vip = ctx.is_vip(s);
+        let is_healer = o.cls == CLASS_BAND || o.cls == CLASS_SUPPLY;
+        if enemy_slots.is_empty() && !inp.ambushes.is_empty() {
+            // Let non-matching blockers vacate first, then matching officer enters!
+            let oid = sim.units[s as usize].officer as usize;
+            let my_id = if oid < st.officer_ids.len() { st.officer_ids[oid] } else { oid as u16 };
+            let matches = inp.ambushes.iter().any(|az| az.officer == NONE_U16 || az.officer == my_id);
+            (if matches { 2u8 } else { 0u8 }, s)
+        } else if style == PolicyStyle::Escape && vip {
+            (0u8, s)
+        } else if vip_needs_heal_first && is_healer {
+            (0u8, s)
+        } else if vip {
+            (2u8, s)
+        } else if is_healer {
+            (3u8, s)
+        } else {
+            (1u8, s)
+        }
+    });
+
+    let mut grid_buf = vec![NONE; st.width * st.height];
+    let mut actions = Vec::with_capacity(ordered.len());
+
+    for &s in &ordered {
+        if sim.units[s as usize].status != status::FIELD {
+            continue;
+        }
+        // Keep VIP live coordinates/HP & dynamic focus target updated after each unit acts!
+        if ctx.leader_slot != NONE && sim.units[ctx.leader_slot as usize].status == status::FIELD {
+            let lu = &sim.units[ctx.leader_slot as usize];
+            let lo = sim.officer_of(ctx.leader_slot);
+            vip_pos = Some((lu.x as usize, lu.y as usize));
+            vip_hp_ratio = (lo.hp as f32) / (max_hp(lo).max(1) as f32);
+        }
+        let focus_slot = pick_focus_target(&sim, ctx, &ordered, &vip_threateners, style);
+        let mt = sim.move_type_of(&sim.units[s as usize]);
+        let uctx = UnitGenCtx {
+            goal_dist: goal_maps[mt].as_deref(),
+            rec_dist: rec_maps[mt].as_deref(),
+            switch_dist: if s == switch_slot { switch_dist_map.as_deref() } else { None },
+            switch_target: if s == switch_slot { active_switch } else { None },
+            escort_center,
+            vip_pos,
+            vip_hp_ratio,
+            vip_front_dist,
+            bait_slot,
+            focus_slot,
+            vip_threateners: &vip_threateners,
+        };
+        let cands = generate_unit_candidates(inp, &sim, ctx, &tm, style, s, &uctx, &mut grid_buf, 4);
+        let best = if let Some(first) = cands.first() {
+            first.action
+        } else {
+            let u = &sim.units[s as usize];
+            DirectAction { slot: s, dest_x: u.x, dest_y: u.y, kind: DirectKind::Wait, id: 0, target: NONE }
+        };
+        let (_, left) = execute_direct_unit(st, &mut sim, sc_buf, &best);
+        for &ls in left.as_slice() {
+            unit_leaves(st, &mut sim, ls);
+        }
+        actions.push(best);
+    }
+    actions
+}

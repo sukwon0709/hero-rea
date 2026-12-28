@@ -14,6 +14,8 @@ import {
 } from './commander';
 import { directOrderFile } from './direct';
 import { planDirectTurn, type DirectPlanResult } from './directplanner';
+import { initWasmPlanner } from './wasmplanner';
+void initWasmPlanner();
 import { loadBattleMaps, type BattleMap } from './engine/battle/map';
 import type { Stage } from './formats/scenario';
 import { parseBakData } from './formats/tables';

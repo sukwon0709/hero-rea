@@ -463,8 +463,8 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(new Set(slots).size).toBe(slots.length);
     // Squad must engage the charging boss directly instead of protecting it and fleeing
     expect(plan.actions.some((a) => a.kind === DirectKind.Attack && a.target === PLAYER_SLOTS)).toBe(true);
-    expect(plan.summary).toContain('4턴빔탐색');
-    expect(plan.summary).toContain('5시드');
+    expect(plan.summary).toMatch(/4턴빔탐색|좌표상승/);
+    expect(plan.summary).toMatch(/[57]시드/);
   });
 
   it('4-turn beam search + multi-seed verifier saves low-HP VIP and emits valid Format v3 packets', async () => {
@@ -571,7 +571,7 @@ describe('DirectAction v3 protocol & executor', () => {
       },
     };
     const plan = planDirectTurn(bs, new Uint8Array(100), { allowFarm: false, verifySafety: true });
-    expect(plan.summary).toContain('4턴빔탐색');
+    expect(plan.summary).toMatch(/4턴빔탐색|좌표상승/);
     const vipAct = plan.actions.find((a) => a.slot === 0);
     expect(vipAct).toBeDefined();
     // VIP must either retreat away from the lethal enemy or heal
@@ -1600,7 +1600,7 @@ describe('DirectAction v3 protocol & executor', () => {
       weather: 0,
       closeup: true,
     };
-    const opts = { allowFarm: true, verifySafety: true };
+    const opts = { allowFarm: true, verifySafety: true, useWasm: false };
     const syncRes = planDirectTurn(bs, terrain, opts);
     const st1 = planDirectTurnStage1(bs, terrain, opts);
     expect(st1.done).toBe(false);
@@ -1767,7 +1767,13 @@ describe('DirectAction v3 protocol & executor', () => {
       weather: 0,
       closeup: true,
     };
-    const out = planDirectTurnStage1(bs, terrain, { verifySafety: true });
+    const wasmOut = planDirectTurnStage1(bs, terrain, { verifySafety: true });
+    expect(wasmOut.done).toBe(true);
+    if (wasmOut.done) {
+      expect(wasmOut.result.actions[0].kind).toBe(DirectKind.Attack);
+      expect(wasmOut.result.actions[0].target).toBe(PLAYER_SLOTS);
+    }
+    const out = planDirectTurnStage1(bs, terrain, { verifySafety: true, useWasm: false });
     expect(out.done).toBe(false);
     if (!out.done) {
       expect(out.session.searchDepth).toBe(1);

@@ -1,0 +1,360 @@
+//! Zero-dependency binary wire protocol for WASM/native FFI (JS <-> Rust).
+//! Little-endian, compact (~3-6 KB per turn), zero JSON/string overhead!
+
+use crate::engine::ai::{action_order, ai_take_turn, execute_direct_unit, AiScratch};
+use crate::engine::combat::unit_leaves;
+use crate::engine::hex::{SimState, StaticData};
+use crate::engine::rules::Rng;
+use crate::engine::types::*;
+use crate::planner::context::*;
+use crate::planner::nnue;
+use crate::planner::sim::RolloutState;
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn u8(&mut self) -> Option<u8> {
+        let v = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(v)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        let lo = self.u8()? as u16;
+        let hi = self.u8()? as u16;
+        Some(lo | (hi << 8))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b0 = self.u8()? as u32;
+        let b1 = self.u8()? as u32;
+        let b2 = self.u8()? as u32;
+        let b3 = self.u8()? as u32;
+        Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_bits(self.u32()?))
+    }
+    fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.pos + n > self.buf.len() {
+            return None;
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Some(s)
+    }
+}
+
+pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
+    let mut r = Reader::new(buf);
+    let version = r.u8()?;
+    if version != 1 {
+        return None;
+    }
+    let map_id = r.u16()?;
+    let turn = r.u16()?;
+    let turn_limit = r.u16()?;
+    let width = r.u8()? as usize;
+    let height = r.u8()? as usize;
+    let leader_slot = r.u8()?;
+    let boss_slot = r.u8()?;
+    let weather = r.u8()?;
+    let flags = r.u8()?;
+    let closeup = (flags & 1) != 0;
+    let rout_victory_only = (flags & 2) != 0;
+    let any_ally_exit = (flags & 4) != 0;
+    let has_multiple_victory = (flags & 8) != 0;
+    let allow_farm_now = (flags & 16) != 0;
+    let preferred_victory = r.u8()?;
+    let controllable_mask = r.u16()?;
+    let rng_seed = r.u32()?;
+
+    let terrain = r.bytes(width * height)?.to_vec();
+    let learn = r.bytes(TACTIC_COUNT * CLASS_COUNT)?.to_vec();
+
+    let mut items = [ItemInfo::default(); 256];
+    for item in &mut items {
+        item.value = r.u8()?;
+        item.item_type = r.u8()?;
+    }
+
+    let mut exp_weights = [1.0f32; PLAYER_SLOTS];
+    for w in &mut exp_weights {
+        *w = r.f32()?;
+    }
+
+    // 45 units (14 bytes each)
+    let mut units = core::array::from_fn(|i| Unit::empty(i as u8));
+    for u in &mut units {
+        u.officer = r.u16()?;
+        u.slot = r.u8()?;
+        u.x = r.u8()?;
+        u.y = r.u8()?;
+        u.target = r.u8()?;
+        u.tx = r.u8()?;
+        u.ty = r.u8()?;
+        u.order = r.u8()?;
+        u.status = r.u8()?;
+        u.flags = r.u8()?;
+        u.mode = r.u8()?;
+        u.morale = r.u8()?;
+        u.mp = r.u8()?;
+    }
+
+    let officer_cnt = r.u16()? as usize;
+    let mut officers = Vec::with_capacity(officer_cnt);
+    let mut officer_ids = Vec::with_capacity(officer_cnt);
+    for _ in 0..officer_cnt {
+        let oid = r.u16()?;
+        let lead = r.u8()?;
+        let force = r.u8()?;
+        let intel = r.u8()?;
+        let hp = r.u16()?;
+        let cls = r.u8()?;
+        let level = r.u8()?;
+        let exp = r.u8()?;
+        let mut o_items = [NONE; 8];
+        o_items.copy_from_slice(r.bytes(8)?);
+        officer_ids.push(oid);
+        officers.push(Officer { lead, force, intel, hp, cls, level, exp, items: o_items });
+    }
+
+    // VIP officer IDs
+    let vip_cnt = r.u8()? as usize;
+    let mut vip_officer_ids = Vec::with_capacity(vip_cnt);
+    for _ in 0..vip_cnt {
+        vip_officer_ids.push(r.u16()?);
+    }
+
+    // Escape coords
+    let esc_cnt = r.u8()? as usize;
+    let mut escape_coords = Vec::with_capacity(esc_cnt);
+    for _ in 0..esc_cnt {
+        escape_coords.push((r.u8()?, r.u8()?));
+    }
+
+    // Duels
+    let duel_cnt = r.u8()? as usize;
+    let mut duels = Vec::with_capacity(duel_cnt);
+    for _ in 0..duel_cnt {
+        let ally_slot = r.u8()?;
+        let enemy_slot = r.u8()?;
+        let df = r.u8()?;
+        duels.push(DuelInfo {
+            ally_slot,
+            enemy_slot,
+            ends_battle: (df & 1) != 0,
+            is_defect: (df & 2) != 0,
+            is_map_unlock: (df & 4) != 0,
+            gives_duel_exp: (df & 8) != 0,
+            priority: (df & 16) != 0,
+        });
+    }
+
+    // Treasures / switches
+    let tr_cnt = r.u8()? as usize;
+    let mut treasures = Vec::with_capacity(tr_cnt);
+    for _ in 0..tr_cnt {
+        let x = r.u8()?;
+        let y = r.u8()?;
+        let who_officer = r.u16()?;
+        let is_switch = r.u8()? != 0;
+        treasures.push(TreasureInfo { x, y, who_officer, is_switch });
+    }
+
+    // Ambushes
+    let amb_cnt = r.u8()? as usize;
+    let mut ambushes = Vec::with_capacity(amb_cnt);
+    for _ in 0..amb_cnt {
+        let x1 = r.u8()?;
+        let y1 = r.u8()?;
+        let x2 = r.u8()?;
+        let y2 = r.u8()?;
+        let officer = r.u16()?;
+        let spawn_count = r.u8()?;
+        ambushes.push(AmbushInfo { x1, y1, x2, y2, officer, spawn_count });
+    }
+
+    // Turn reinforcements
+    let rein_cnt = r.u8()? as usize;
+    let mut turn_reinforcements = Vec::with_capacity(rein_cnt);
+    for _ in 0..rein_cnt {
+        let turn_r = r.u8()?;
+        let spawn_count = r.u8()?;
+        let cc = r.u8()? as usize;
+        let mut spawn_coords = Vec::with_capacity(cc);
+        for _ in 0..cc {
+            spawn_coords.push((r.u8()?, r.u8()?));
+        }
+        turn_reinforcements.push(ReinInfo { turn: turn_r, spawn_count, spawn_coords });
+    }
+
+    let st = StaticData {
+        width,
+        height,
+        terrain,
+        learn,
+        items,
+        officer_ids,
+        controllable_mask,
+        closeup,
+    };
+    let mut sim = SimState {
+        units,
+        officers,
+        unit_at: vec![NONE; width * height],
+        rng: Rng::new(rng_seed),
+        weather,
+    };
+    sim.rebuild_unit_map(&st);
+
+    Some(PlannerInput {
+        map_id,
+        turn,
+        turn_limit,
+        leader_slot,
+        boss_slot,
+        preferred_victory,
+        rout_victory_only,
+        any_ally_exit,
+        has_multiple_victory,
+        allow_farm_now,
+        vip_officer_ids,
+        escape_coords,
+        duels,
+        treasures,
+        ambushes,
+        turn_reinforcements,
+        exp_weights,
+        st,
+        sim,
+    })
+}
+
+pub fn encode_planner_output(out: &PlannerOutput, dst: &mut [u8]) -> usize {
+    let needed = 12 + out.actions.len() * 6;
+    if dst.len() < needed {
+        return 0;
+    }
+    dst[0] = out.phase as u8;
+    dst[1] = out.macro_dir as u8;
+    dst[2] = out.style as u8;
+    dst[3] = out.sandbag_slot;
+    let exp_b = out.expected_exp.to_le_bytes();
+    dst[4..8].copy_from_slice(&exp_b);
+    dst[8] = out.win_rate_pct;
+    dst[9] = out.actions.len() as u8;
+    let sims_b = (out.sims_run.min(0xffff) as u16).to_le_bytes();
+    dst[10..12].copy_from_slice(&sims_b);
+    let mut off = 12;
+    for a in &out.actions {
+        dst[off] = a.slot;
+        dst[off + 1] = a.dest_x;
+        dst[off + 2] = a.dest_y;
+        dst[off + 3] = a.kind as u8;
+        dst[off + 4] = a.id;
+        dst[off + 5] = a.target;
+        off += 6;
+    }
+    off
+}
+
+/// Parity helper: runs 1 player DirectAction list + 1 full enemy AI phase on decoded PlannerInput
+/// and writes back exact post-state (rng_seed, all 45 units x/y/status/flags/morale/mp, officer hp/lv/exp)
+/// so TS parity tests can assert 100.000% bit-exact MAIN.EXE parity!
+pub fn run_parity_step(inp_bytes: &[u8], act_bytes: &[u8], out_buf: &mut [u8]) -> usize {
+    let Some(mut inp) = decode_planner_input(inp_bytes) else {
+        return 0;
+    };
+    let mut sc = AiScratch::new(inp.st.width * inp.st.height);
+    let n_acts = if !act_bytes.is_empty() { act_bytes[0] as usize } else { 0 };
+    for i in 0..n_acts {
+        let o = 1 + i * 6;
+        if o + 6 > act_bytes.len() {
+            break;
+        }
+        let kind = match act_bytes[o + 3] {
+            0 => DirectKind::Wait,
+            1 => DirectKind::Attack,
+            2 => DirectKind::Tactic,
+            3 => DirectKind::Item,
+            4 => DirectKind::Pass,
+            _ => DirectKind::Auto,
+        };
+        let act = DirectAction {
+            slot: act_bytes[o],
+            dest_x: act_bytes[o + 1],
+            dest_y: act_bytes[o + 2],
+            kind,
+            id: act_bytes[o + 4],
+            target: act_bytes[o + 5],
+        };
+        let (ok, left) = execute_direct_unit(&inp.st, &mut inp.sim, &mut sc, &act);
+        if ok {
+            for &ls in left.as_slice() {
+                unit_leaves(&inp.st, &mut inp.sim, ls);
+            }
+        }
+    }
+    // Run exact enemy AI phase via action_order(false) + ai_take_turn
+    let mut order = [0u8; 30];
+    let n_ord = action_order(&inp.st, &mut inp.sim, false, &mut order);
+    for i in 0..n_ord {
+        let s = order[i];
+        if inp.sim.units[s as usize].status != status::FIELD {
+            continue;
+        }
+        let (_, left) = ai_take_turn(&inp.st, &mut inp.sim, &mut sc, s);
+        for &ls in left.as_slice() {
+            unit_leaves(&inp.st, &mut inp.sim, ls);
+        }
+    }
+
+    // Encode post-state: 4B seed + 45*6B unit(x,y,status,flags,morale,mp) + 2B off_cnt + off_cnt*4B(hp:u16,lv:u8,exp:u8)
+    let needed = 4 + UNIT_SLOTS * 6 + 2 + inp.sim.officers.len() * 4;
+    if out_buf.len() < needed {
+        return 0;
+    }
+    out_buf[0..4].copy_from_slice(&inp.sim.rng.seed.to_le_bytes());
+    let mut p = 4;
+    for u in &inp.sim.units {
+        out_buf[p] = u.x;
+        out_buf[p + 1] = u.y;
+        out_buf[p + 2] = u.status;
+        out_buf[p + 3] = u.flags;
+        out_buf[p + 4] = u.morale;
+        out_buf[p + 5] = u.mp;
+        p += 6;
+    }
+    let oc = inp.sim.officers.len() as u16;
+    out_buf[p..p + 2].copy_from_slice(&oc.to_le_bytes());
+    p += 2;
+    for o in &inp.sim.officers {
+        out_buf[p..p + 2].copy_from_slice(&o.hp.to_le_bytes());
+        out_buf[p + 2] = o.level;
+        out_buf[p + 3] = o.exp;
+        p += 4;
+    }
+    p
+}
+
+/// Extracts exact 32-dim NNUE feature vector from an encoded PlannerInput (for Phase 3 offline trainer).
+pub fn extract_nnue_features_from_bytes(inp_bytes: &[u8], out_buf: &mut [u8]) -> usize {
+    if out_buf.len() < nnue::FEAT_DIM * 4 {
+        return 0;
+    }
+    let Some(inp) = decode_planner_input(inp_bytes) else {
+        return 0;
+    };
+    let ctx = build_battle_ctx(&inp);
+    let node = RolloutState::from_root(inp.sim.clone(), &ctx);
+    let feats = nnue::extract_features(&node, &inp, &ctx);
+    for (i, &v) in feats.iter().enumerate() {
+        out_buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    nnue::FEAT_DIM * 4
+}

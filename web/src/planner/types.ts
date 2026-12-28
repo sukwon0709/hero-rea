@@ -19,6 +19,8 @@ export interface DirectPlanOptions {
   allowFarm?: boolean;
   /** Verify safety against enemy counter-turn via multi-seed 2-turn rollout (default true). */
   verifySafety?: boolean;
+  /** Use compiled Rust/WASM engine & Method 2/Phase 3 planner when available (default true). */
+  useWasm?: boolean;
 }
 
 export interface DirectPlanResult {

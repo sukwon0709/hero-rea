@@ -5,6 +5,7 @@
     "predev": "node scripts/copy-jsdos.mjs",
     "dev": "vite",
     "prebuild": "node scripts/copy-jsdos.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run"

@@ -11,6 +11,7 @@
 
 import { type DirectAction } from './direct';
 import { evaluateValueModel, VALUE_MODEL } from './valuefunc';
+import { planDirectTurnWasm } from './wasmplanner';
 import { onRecoveryTerrain } from './engine/battle/ai';
 import { maxHp, movePoints } from './engine/battle/rules';
 import { CLASS_MOVE_TYPE, NONE, Status } from './engine/battle/types';
@@ -266,6 +267,12 @@ export function planDirectTurnStage1(
   mapTerrain: Uint8Array | null,
   options: DirectPlanOptions = {},
 ): Stage1Outcome {
+  if (options.useWasm !== false && options.verifySafety !== false) {
+    const wasmRes = planDirectTurnWasm(bs, mapTerrain, options);
+    if (wasmRes) {
+      return { done: true, result: wasmRes };
+    }
+  }
   const items = options.items ?? DEFAULT_ITEM_LOOKUP;
   const verifySafety = options.verifySafety ?? true;
   const terrain = mapTerrain ?? new Uint8Array(bs.width * bs.height);
