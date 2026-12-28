@@ -2915,5 +2915,481 @@ describe('DirectAction v3 protocol & executor', () => {
     expect(stratAct.id).toBe(15);
     expect(stratAct.target).toBe(PLAYER_SLOTS);
   });
+
+  it('tracks tacticBooksUsed separately from scarce healing items in stepFullTurn and evaluateBeamNode', async () => {
+    const { buildBattleContext, buildWorkingState } = await import('../src/planner/context');
+    const { createSearchSnapshot, evaluateBeamNode, stepFullTurn } = await import('../src/planner/search');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 10;
+    const height = 8;
+    const terrain = new Uint8Array(width * height).fill(0); // plains
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls = 0, hp = 800, itemsArr: number[] = []) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 85,
+      troops: hp,
+      maxTroops: 900,
+      cls,
+      level: 5,
+      exp: 0,
+      lead: 75,
+      force: 75,
+      intel: 75,
+      mp: 0,
+      flags: 0,
+      items: [...itemsArr, ...new Array(Math.max(0, 8 - itemsArr.length)).fill(NONE)].slice(0, 8),
+    });
+    // 0x28 = 초열서 (tactic book), 0x00 = 콩 (healing item)
+    const vip = mk(0, 0, '유비', 2, 4, 0, 750, [0x28, 0x00]);
+    const foe = mk(PLAYER_SLOTS, 60, '적병', 3, 4, 0, 800);
+    const bs = {
+      seq: 1,
+      map: 0,
+      turn: 1,
+      turnLimit: 30,
+      width,
+      height,
+      ours: [vip],
+      enemies: [foe],
+      bySlot: new Map([
+        [0, vip],
+        [PLAYER_SLOTS, foe],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = (id: number) => ({ value: id === 0 ? 200 : 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, { allowFarm: false });
+    const snap = createSearchSnapshot(work, ctx, null, null);
+    const baseMeta = {
+      rootIndex: 0,
+      depth: 0,
+      policyChain: [] as ('ASSAULT')[],
+      deadAllySlots: [] as number[],
+      allyDeathsT1: 0,
+      itemsUsed: 0,
+      tacticBooksUsed: 0,
+      ambushPopped: false,
+      duelTriggered: false,
+      defectTriggered: false,
+      duelBonusExp: 0,
+      treasureCollected: false,
+      switchActivated: false,
+      vipMinHpRatio: 1,
+    };
+    const bookAct: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 4, kind: DirectKind.Item, id: 0, target: PLAYER_SLOTS, text: '책략서#40' },
+    ];
+    const beanAct: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 4, kind: DirectKind.Item, id: 1, target: 0, text: '콩' },
+    ];
+    const bookNode = stepFullTurn(work, baseMeta, bookAct, 'ASSAULT', ctx, snap, 12345, null, null);
+    const beanNode = stepFullTurn(work, baseMeta, beanAct, 'ASSAULT', ctx, snap, 12345, null, null);
+    expect(bookNode.tacticBooksUsed).toBe(1);
+    expect(bookNode.itemsUsed).toBe(0);
+    expect(beanNode.itemsUsed).toBe(1);
+    expect(beanNode.tacticBooksUsed).toBe(0);
+    // Cheap tactic book penalty (-20) must be far lighter than scarce bean penalty (-2,200)
+    const neutral = { ...beanNode, itemsUsed: 0, tacticBooksUsed: 0 };
+    const bookPenalty = evaluateBeamNode(neutral, ctx, snap, false, false) - evaluateBeamNode({ ...neutral, tacticBooksUsed: 1 }, ctx, snap, false, false);
+    const beanPenalty = evaluateBeamNode(neutral, ctx, snap, false, false) - evaluateBeamNode({ ...neutral, itemsUsed: 1 }, ctx, snap, false, false);
+    expect(bookPenalty).toBe(20);
+    expect(beanPenalty).toBeGreaterThanOrEqual(750);
+    expect(beanPenalty).toBeGreaterThan(bookPenalty * 20);
+  });
+
+  it('prevents controllable allies from chipping boss into green-NPC kill-steal range while other foes remain', async () => {
+    const { buildBattleContext, buildWorkingState, computeEnemyThreatMaps } = await import('../src/planner/context');
+    const { generatePolicyPlan, makePolicyById } = await import('../src/planner/policy');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 10;
+    const height = 8;
+    const terrain = new Uint8Array(width * height).fill(0);
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls = 0, hp = 900, level = 8, force = 85, lead = 85) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: hp,
+      maxTroops: 1200,
+      cls,
+      level,
+      exp: 0,
+      lead,
+      force,
+      intel: 70,
+      mp: 0,
+      flags: 0,
+      items: [0x00, NONE, NONE, NONE, NONE, NONE, NONE, NONE],
+    });
+    // Boss at (5,4) with 520 HP; strong allied green NPC at (6,4) who deals ~300+ dmg -> npcBossFloor ~400+
+    // Controllable ally at (4,4) deals ~200 dmg which would leave boss at ~320 HP (< npcBossFloor -> NPC steals kill!)
+    const vip = mk(0, 0, '유비', 1, 4, 0, 900, 6, 70, 75);
+    const ally = mk(1, 1, '관우', 4, 4, 6, 950, 9, 98, 95);
+    const greenNpc = mk(2, 50, '조운NPC', 6, 4, 6, 1100, 12, 98, 95);
+    const boss = mk(PLAYER_SLOTS, 9, '적보스', 5, 4, 0, 520, 10, 70, 70);
+    const pawn = mk(PLAYER_SLOTS + 1, 61, '적병', 3, 2, 0, 700, 7, 65, 65);
+    const bs = {
+      seq: 1,
+      map: 0,
+      turn: 4,
+      turnLimit: 40,
+      width,
+      height,
+      ours: [vip, ally],
+      enemies: [boss, pawn],
+      bySlot: new Map([
+        [0, vip],
+        [1, ally],
+        [2, greenNpc],
+        [PLAYER_SLOTS, boss],
+        [PLAYER_SLOTS + 1, pawn],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = (id: number) => ({ value: id === 0 ? 200 : 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    // Inject green NPC into slot 2 (not in controllable!)
+    work.ai.officers.push({
+      name: '조운NPC',
+      lead: 95,
+      force: 98,
+      intel: 75,
+      hp: 1100,
+      cls: 6,
+      level: 12,
+      exp: 0,
+      items: new Array(8).fill(NONE),
+    });
+    const npcOffIdx = work.ai.officers.length - 1;
+    work.ai.units[2] = {
+      ...work.ai.units[2],
+      officer: npcOffIdx,
+      slot: 2,
+      x: 6,
+      y: 4,
+      status: Status.Field,
+      mode: AiMode.AttackNearest,
+      morale: 95,
+      mp: 0,
+      flags: 0,
+    };
+    rebuildUnitMap(work.ai);
+
+    const ctx = buildBattleContext(bs, work, {
+      allowFarm: true,
+      stageIntel: {
+        duels: [],
+        adjEvents: [],
+        exits: [],
+        ambushes: [],
+        treasures: [],
+        mapSwitches: [],
+        victoryOfficer: 9,
+        hasCombatVictory: true,
+        routVictoryOnly: false,
+        preferredVictory: 'combat',
+      } as never,
+    });
+    expect(ctx.alliedNpcCount).toBe(1);
+    expect(ctx.bossSlot).toBe(PLAYER_SLOTS);
+    const pol = makePolicyById('TERRAIN_PHALANX', ctx, 2, 2);
+    const threat = computeEnemyThreatMaps(work.ai, [PLAYER_SLOTS, PLAYER_SLOTS + 1]);
+    const plan = generatePolicyPlan(work, ctx, pol, threat);
+    const allyAct = plan.actions.find((a) => a.slot === 1);
+    expect(allyAct).toBeDefined();
+    // Ally must NOT attack the boss into green-NPC kill-steal range while pawn is still alive
+    expect(allyAct!.kind === DirectKind.Attack && allyAct!.target === PLAYER_SLOTS).toBe(false);
+  });
+
+  it('blocks morale-drop tactics (#18-#20) when post-drop morale would rout a protected sandbag', async () => {
+    const { buildBattleContext, buildWorkingState, computeEnemyThreatMaps } = await import('../src/planner/context');
+    const { generatePolicyPlan, makePolicyById } = await import('../src/planner/policy');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    // Class 14 learns tactic #18 (허보, morale drop) at level 1
+    learn[18 * 19 + 14] = 1;
+    const width = 9;
+    const height = 7;
+    const terrain = new Uint8Array(width * height).fill(0);
+    terrain[3 * width + 5] = 8; // recovery fort for sandbag
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls = 0, hp = 900, morale = 90, mp = 0, intel = 70) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.Hold,
+      morale,
+      troops: hp,
+      maxTroops: 1200,
+      cls,
+      level: 8,
+      exp: 0,
+      lead: 75,
+      force: 75,
+      intel,
+      mp,
+      flags: 0,
+      items: [0x00, NONE, NONE, NONE, NONE, NONE, NONE, NONE],
+    });
+    const vip = mk(0, 0, '유비', 2, 3, 0, 900, 90, 0, 75);
+    const caster = mk(1, 220, '번궁', 4, 3, 14, 900, 90, 30, 95);
+    // Low-morale sandbag (morale 26) on fort: casting #18 would drop morale below 25 and risk a 0-EXP morale rout!
+    const sandbag = mk(PLAYER_SLOTS, 60, '보스', 5, 3, 0, 1000, 26, 0, 30);
+    const bs = {
+      seq: 1,
+      map: 0,
+      turn: 5,
+      turnLimit: 30,
+      width,
+      height,
+      ours: [vip, caster],
+      enemies: [sandbag],
+      bySlot: new Map([
+        [0, vip],
+        [1, caster],
+        [PLAYER_SLOTS, sandbag],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = (id: number) => ({ value: id === 0 ? 200 : 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, { allowFarm: true });
+    const pol = makePolicyById('FARM', ctx, 1, 2);
+    const threat = computeEnemyThreatMaps(work.ai, [PLAYER_SLOTS]);
+    const plan = generatePolicyPlan(work, ctx, pol, threat);
+    const casterAct = plan.actions.find((a) => a.slot === 1);
+    expect(casterAct).toBeDefined();
+    expect(casterAct!.kind === DirectKind.Tactic && casterAct!.id === 18).toBe(false);
+  });
+
+  it('does not stall on a recovery-tile boss or near-recovery sandbag when squad has 0 items, no band, and no area heal', async () => {
+    const { buildBattleContext, buildWorkingState } = await import('../src/planner/context');
+    const { createSearchSnapshot, evaluateBeamNode } = await import('../src/planner/search');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    // Class 15 learns single-target heal #24 (sets hasHealTactic=true via maxMp, but NOT real area/item sustain!)
+    learn[24 * 19 + 15] = 1;
+    const width = 10;
+    const height = 8;
+    const terrain = new Uint8Array(width * height).fill(0);
+    terrain[4 * width + 6] = 8; // recovery fort
+    const mk = (slot: number, officer: number, name: string, x: number, y: number, cls = 0, hp = 800, mp = 0) => ({
+      slot,
+      officer,
+      name,
+      x,
+      y,
+      target: NONE,
+      tx: x,
+      ty: y,
+      mode: AiMode.Hold,
+      morale: 90,
+      troops: hp,
+      maxTroops: 1000,
+      cls,
+      level: 8,
+      exp: 0,
+      lead: 75,
+      force: 75,
+      intel: 75,
+      mp,
+      flags: 0,
+      items: new Array(8).fill(NONE), // ZERO items!
+    });
+    const vip = mk(0, 0, '유비', 4, 4, 0, 800, 0);
+    const healerOutOfMp = mk(1, 5, '미축', 3, 4, 15, 800, 0);
+    const bossOnFort = mk(PLAYER_SLOTS, 60, '차주', 6, 4, 0, 900, 0);
+    const bs = {
+      seq: 1,
+      map: 0,
+      turn: 10,
+      turnLimit: 50,
+      width,
+      height,
+      ours: [vip, healerOutOfMp],
+      enemies: [bossOnFort],
+      bySlot: new Map([
+        [0, vip],
+        [1, healerOutOfMp],
+        [PLAYER_SLOTS, bossOnFort],
+      ]),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    };
+    const items = () => ({ value: 0, type: 0 });
+    const work = buildWorkingState(bs, terrain, items, 12345);
+    const ctx = buildBattleContext(bs, work, { allowFarm: true });
+    expect(ctx.totalTeamHpItems).toBe(0);
+    expect(ctx.hasHealTactic).toBe(true);
+    expect(ctx.hasAreaHealNow).toBe(false);
+    expect(ctx.hasBandUnit).toBe(false);
+    const snap = createSearchSnapshot(work, ctx, null, null);
+    const baseNode = {
+      state: work,
+      rootIndex: 0,
+      depth: 1,
+      policyChain: ['BOSS_STRIKE' as const],
+      wonTurn: 0,
+      wonByEarlyExit: false,
+      wonEarlyWhileFarmable: false,
+      vipDeadTurn: 0,
+      vipMinHpRatio: 1,
+      deadAllySlots: [] as number[],
+      allyDeathsT1: 0,
+      itemsUsed: 0,
+      tacticBooksUsed: 0,
+      ambushPopped: false,
+      duelTriggered: false,
+      defectTriggered: false,
+      duelBonusExp: 0,
+      treasureCollected: false,
+      switchActivated: false,
+      enemiesKilled: 0,
+      enemyHpBarsRemoved: 0.4,
+      bossDmgRatio: 0.4,
+      weightedExpGained: 12,
+      combatProgress: 0,
+      escapeProgress: 0,
+      score: 0,
+    };
+    // Without real sustain (0 items, no band, no areaHeal), BOSS_STRIKE damaging the regenerating fort boss
+    // must NOT suffer the -32,000 farmWindowOpen penalty and must beat idling in FARM!
+    const strikeScore = evaluateBeamNode(baseNode, ctx, snap, false, false);
+    const idleFarmScore = evaluateBeamNode(
+      { ...baseNode, policyChain: ['FARM' as const], enemyHpBarsRemoved: 0, bossDmgRatio: 0, weightedExpGained: 12 },
+      ctx,
+      snap,
+      false,
+      false,
+    );
+    expect(strikeScore).toBeGreaterThan(idleFarmScore);
+  });
+
+  it('prefers nearby recovery sandbag over distant garrison across the map in pickSandbagSlot', async () => {
+    const { pickSandbagSlot } = await import('../src/planner/context');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const width = 28;
+    const height = 10;
+    const terrain = new Uint8Array(width * height).fill(0);
+    terrain[5 * width + 6] = 8; // nearby fort
+    terrain[5 * width + 25] = 8; // distant fort (20+ tiles away)
+    const units: Unit[] = Array.from({ length: UNIT_SLOTS }, (_, slot) => ({
+      officer: 0,
+      slot,
+      x: 0,
+      y: 0,
+      target: NONE,
+      tx: 0,
+      ty: 0,
+      order: NONE,
+      status: Status.Empty,
+      flags: 0,
+      mode: AiMode.Hold,
+      morale: 80,
+      mp: 0,
+    }));
+    const officers: Officer[] = [makeOfficer(0, 5), makeOfficer(0, 8), makeOfficer(0, 12)];
+    units[0] = { ...units[0], officer: 0, x: 4, y: 5, status: Status.Field };
+    units[PLAYER_SLOTS] = { ...units[PLAYER_SLOTS], officer: 1, x: 6, y: 5, status: Status.Field, mode: AiMode.Hold };
+    units[PLAYER_SLOTS + 1] = { ...units[PLAYER_SLOTS + 1], officer: 2, x: 25, y: 5, status: Status.Field, mode: AiMode.Hold };
+    const field: Field = { width, height, terrain, units, officers, unitAt: new Int16Array(width * height).fill(NONE) };
+    rebuildUnitMap(field);
+    const ai = createAiState(field, learn, () => ({ value: 0, type: 0 }), 0, new Rng(1));
+    const chosen = pickSandbagSlot(ai, [PLAYER_SLOTS, PLAYER_SLOTS + 1], NONE, new Set(), [[6, 5], [25, 5]], [0]);
+    expect(chosen).toBe(PLAYER_SLOTS);
+  });
+
+  it('tapers leader EXP only during earlyGrowth (avgLv < 9.5) and restores full leader growth in mid-game', async () => {
+    const { computeExpWeights } = await import('../src/planner/context');
+    const learn = new Uint8Array(TACTIC_COUNT * 19).fill(0xff);
+    const mk = (slot: number, officer: number, name: string, cls: number, level: number, force = 75, lead = 75) => ({
+      slot,
+      officer,
+      name,
+      x: slot,
+      y: 0,
+      target: NONE,
+      tx: slot,
+      ty: 0,
+      mode: AiMode.AttackNearest,
+      morale: 90,
+      troops: 900,
+      maxTroops: 900,
+      cls,
+      level,
+      exp: 0,
+      lead,
+      force,
+      intel: 75,
+      mp: 0,
+      flags: 0,
+      items: new Array(8).fill(NONE),
+    });
+    const makeBs = (ours: ReturnType<typeof mk>[]) => ({
+      seq: 1,
+      map: 0,
+      turn: 1,
+      turnLimit: 30,
+      width: 10,
+      height: 10,
+      ours,
+      enemies: [mk(PLAYER_SLOTS, 60, '적장', 0, 12)],
+      bySlot: new Map(ours.map((u) => [u.slot, u])),
+      playerRecords: new Uint8Array(PLAYER_SLOTS * 14),
+      leader: 0,
+      learnTable: learn,
+      weather: 0,
+      closeup: true,
+    });
+    // Early game (avgLv = 6.0 < 9.5): Lv.5 leader is tapered below high-stat combat carry (force+lead=190)
+    const earlyW = computeExpWeights(
+      makeBs([mk(0, 0, '유비', 0, 5, 70, 75), mk(1, 1, '관우', 6, 7, 98, 92)]),
+      undefined,
+      undefined,
+      new Set(),
+    );
+    expect(earlyW.get(1)!).toBeGreaterThan(earlyW.get(0)! * 2);
+
+    // Mid game (avgLv = 14.0 >= 9.5): Lv.10 leader regains full growth boost (+0.55) so VIP does not fall behind
+    const midW = computeExpWeights(
+      makeBs([mk(0, 0, '유비', 0, 10, 70, 75), mk(1, 1, '관우', 6, 18, 98, 92)]),
+      undefined,
+      undefined,
+      new Set(),
+    );
+    expect(midW.get(0)!).toBeGreaterThan(midW.get(1)!);
+  });
 });
+
 

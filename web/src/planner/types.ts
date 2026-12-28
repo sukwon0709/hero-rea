@@ -153,6 +153,7 @@ export interface BattleContext {
   avgSquadHpRatio: number;
   anyUnitCritical: boolean;
   ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number }[];
+  ambushAreaSpawnCount: number;
   currentTurn1Based: number;
   turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[];
   isVipSlot: (ai: AiState, cs: CombatState, slot: number) => boolean;
@@ -193,6 +194,7 @@ export interface BeamNode {
   deadAllySlots: number[];
   allyDeathsT1: number;
   itemsUsed: number;
+  tacticBooksUsed?: number;
   ambushPopped: boolean;
   duelTriggered: boolean;
   defectTriggered: boolean;

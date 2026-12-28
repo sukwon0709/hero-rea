@@ -11,6 +11,7 @@
 
 import { type DirectAction } from './direct';
 import { evaluateValueModel, VALUE_MODEL } from './valuefunc';
+import { onRecoveryTerrain } from './engine/battle/ai';
 import { maxHp, movePoints } from './engine/battle/rules';
 import { CLASS_MOVE_TYPE, NONE, Status } from './engine/battle/types';
 import type { BattleState } from './commander';
@@ -423,7 +424,20 @@ export function planDirectTurnStage1(
       n.wonTurn === 0 &&
       n.vipDeadTurn === 0 &&
       n.deadAllySlots.length === 0 &&
-      (n.enemiesKilled > 0 || n.enemyHpBarsRemoved > 0.05 || n.weightedExpGained >= 4 || n.combatProgress > 0),
+      (n.enemiesKilled > 0 ||
+        n.enemyHpBarsRemoved > 0.05 ||
+        n.weightedExpGained >= 4 ||
+        n.combatProgress > 0 ||
+        ((ctx.totalTeamHpItems > 0 || ctx.hasBandUnit || ctx.hasAreaHealNow) &&
+          ctx.allowFarmNow &&
+          ctx.sandbagSlot !== NONE &&
+          ctx.remTurns >
+            ctx.finishBuffer +
+              (ai.units[ctx.sandbagSlot]?.status === Status.Field &&
+              onRecoveryTerrain(ai, ai.units[ctx.sandbagSlot].x, ai.units[ctx.sandbagSlot].y)
+                ? 1
+                : 2) &&
+          n.policyChain[0] === 'FARM')),
   );
 
   const bossHpLeft =

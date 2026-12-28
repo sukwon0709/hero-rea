@@ -12,6 +12,8 @@ import {
   healKind,
   maxHp,
   maxMp,
+  moraleDrop,
+  moraleLoss,
   movePoints,
   physicalDamage,
   setMorale,
@@ -64,14 +66,16 @@ export function makePolicyById(
   enemyCount: number,
   ourCount: number,
 ): TacticalPolicy {
+  const hasRealSustain = ctx.totalTeamHpItems > 0 || ctx.hasAreaHealNow || ctx.hasBandUnit;
   const bossSafeToProtect =
     ctx.allowFarmNow &&
     !ctx.npcThreatensBoss &&
+    !ctx.paceTight &&
     !ctx.bossActivelyCharging &&
     ctx.bossSlot !== NONE &&
     ctx.remTurns > ctx.finishBuffer + 2 &&
     enemyCount > 1 &&
-    ourCount >= 3;
+    ourCount >= (hasRealSustain ? 2 : 3);
 
   switch (id) {
     case 'TERRAIN_PHALANX':
@@ -139,7 +143,7 @@ export function makePolicyById(
         id: 'REGROUP_HEAL',
         phase: 'COMBAT',
         label: '재정비·회복후퇴',
-        protectBoss: false,
+        protectBoss: hasRealSustain && bossSafeToProtect,
         focusBoss: false,
         threatWeight: 1.25,
         crowdPenalty: 1900,
@@ -227,23 +231,28 @@ export function buildPortfolioPolicies(
   const policies: TacticalPolicy[] = [
     makePolicyById('TERRAIN_PHALANX', ctx, enemyCount, ourCount),
     makePolicyById('ASSAULT', ctx, enemyCount, ourCount),
-    makePolicyById('REGROUP_HEAL', ctx, enemyCount, ourCount),
   ];
+  const hasFarmSustain = ctx.totalTeamHpItems > 0 || ctx.hasAreaHealNow || ctx.hasBandUnit;
+  const canFarmNow =
+    ctx.allowFarmNow &&
+    !ctx.paceTight &&
+    ctx.remTurns > ctx.finishBuffer + (hasFarmSustain ? 1 : 2) &&
+    ctx.sandbagSlot !== NONE &&
+    (enemyCount <= 2 ||
+      (hasFarmSustain &&
+        (ctx.nearbyEnemies <= 2 ||
+          (enemyCount <= 5 && ctx.nearbyChargingEnemies <= 1 && ctx.avgSquadHpRatio >= 0.65) ||
+          (ctx.nearbyChargingEnemies === 0 && ctx.nearbyEnemies <= 3))) ||
+      (enemyCount <= 4 && ctx.nearbyChargingEnemies === 0 && (ctx.hasBandUnit || ctx.hasAreaHealNow || ctx.hasFarmTacticNow)));
+  if (canFarmNow) {
+    policies.push(makePolicyById('FARM', ctx, enemyCount, ourCount));
+  }
+  policies.push(makePolicyById('REGROUP_HEAL', ctx, enemyCount, ourCount));
   if (enemyCount >= 2 && ourCount >= 2) {
     policies.push(makePolicyById('BAIT_ONE', ctx, enemyCount, ourCount));
   }
   if (ctx.bossSlot !== NONE) {
     policies.push(makePolicyById('BOSS_STRIKE', ctx, enemyCount, ourCount));
-  }
-  const canFarmNow =
-    ctx.allowFarmNow &&
-    !ctx.paceTight &&
-    ctx.remTurns > ctx.finishBuffer + 1 &&
-    ctx.sandbagSlot !== NONE &&
-    (enemyCount <= 2 ||
-      (enemyCount <= 4 && ctx.nearbyChargingEnemies === 0 && (ctx.hasBandUnit || ctx.hasAreaHealNow || ctx.hasFarmTacticNow)));
-  if (canFarmNow) {
-    policies.push(makePolicyById('FARM', ctx, enemyCount, ourCount));
   }
   return policies;
 }
@@ -266,10 +275,41 @@ export function generatePolicyPlan(
   const enemySlots = getAliveEnemies(ai);
   if (ourSlots.length === 0) return { actions: [], expectedExp: 0, sandbagSlot: NONE };
 
-  const sandbagSlot =
-    policy.farmMode && ctx.sandbagSlot !== NONE && ai.units[ctx.sandbagSlot]?.status === Status.Field
+  const hasFarmSustain =
+    ctx.totalTeamHpItems > 0 || ctx.hasAreaHealNow || ctx.hasBandUnit;
+  const activeSandbag =
+    !policy.focusBoss && !policy.escapeMode && ctx.sandbagSlot !== NONE && ai.units[ctx.sandbagSlot]?.status === Status.Field
       ? ctx.sandbagSlot
       : NONE;
+  const sandbagSlot = policy.farmMode ? activeSandbag : NONE;
+  // Precompute near-recovery-tile status once per enemy slot (enemies never move during player phase)
+  const enemyNearRec = new Uint8Array(ai.units.length);
+  const enemyNearRecAny = new Uint8Array(ai.units.length);
+  const enemyNearRecRing = new Uint8Array(ai.units.length);
+  if (ctx.allRecCoords.length > 0) {
+    for (const es of enemySlots) {
+      const eu = ai.units[es];
+      if (eu.status !== Status.Field || eu.mode === AiMode.Hold || onRecoveryTerrain(ai, eu.x, eu.y)) continue;
+      const eo = ai.officers[eu.officer];
+      const mp = movePoints(eo, ai.items);
+      const maxD = eu.mode === AiMode.Wait ? Math.max(6, mp + 2) : Math.max(8, mp + 4);
+      const ringMaxD = eu.mode === AiMode.Wait ? mp : Math.max(8, mp + 4);
+      for (const [rx, ry] of ctx.allRecCoords) {
+        const d = manhattan(eu.x, eu.y, rx, ry);
+        if (d <= ringMaxD) enemyNearRecRing[es] = 1;
+        if (d <= maxD) {
+          enemyNearRecAny[es] = 1;
+          if (enemyNearRec[es] === 0) {
+            const occ = unitAt(ai, rx, ry);
+            if (occ === NONE || occ === es || occ < PLAYER_SLOTS) {
+              enemyNearRec[es] = 1;
+            }
+          }
+        }
+        if (enemyNearRec[es] === 1 && enemyNearRecRing[es] === 1) break;
+      }
+    }
+  }
 
   // Build primary navigation goals for this policy
   const primaryGoals: [number, number][] = [];
@@ -557,6 +597,60 @@ export function generatePolicyPlan(
     return m;
   };
 
+  const computeExternalThreat = (
+    es: number,
+    moverSlot: number,
+    tx: number,
+    ty: number,
+  ): { anyNpcNear: boolean; maxNpcDmg: number; maxCounter: number } => {
+    const eu = ai.units[es];
+    const eo = ai.officers[eu.officer];
+    const eMp = movePoints(eo, ai.items);
+    const eTerr = terrainAt(ai, eu.x, eu.y);
+    const eDef = defencePower(eo, eu.morale, ai.items);
+    let anyNpcNear = false;
+    let maxNpcDmg = 0;
+    let maxCounter = 0;
+    for (let ps = 0; ps < PLAYER_SLOTS; ps++) {
+      const pu = ai.units[ps];
+      if (pu.status !== Status.Field) continue;
+      const po = ai.officers[pu.officer];
+      const px = ps === moverSlot ? tx : pu.x;
+      const py = ps === moverSlot ? ty : pu.y;
+      if (!controllable.has(ps)) {
+        const baseReach = movePoints(po, ai.items) + (CLASS_RANGE[po.cls] >= 2 ? 2 : 1);
+        const dist = manhattan(px, py, eu.x, eu.y);
+        if (dist <= baseReach + 2) {
+          anyNpcNear = true;
+          if (dist <= baseReach + 1) {
+            const nDmg = physicalDamage({
+              attack: attackPower(po, pu.morale, ai.items),
+              defence: eDef,
+              attackerClass: po.cls,
+              defenderClass: eo.cls,
+              defenderTerrain: eTerr,
+              defenderHp: eo.hp,
+              counter: false,
+            });
+            if (nDmg > maxNpcDmg) maxNpcDmg = nDmg;
+          }
+        }
+      } else if (CLASS_ATTACK_TYPE[po.cls] === 0 && manhattan(px, py, eu.x, eu.y) <= eMp + 1) {
+        const cDmg = physicalDamage({
+          attack: attackPower(po, pu.morale, ai.items),
+          defence: eDef,
+          attackerClass: po.cls,
+          defenderClass: eo.cls,
+          defenderTerrain: eTerr,
+          defenderHp: eo.hp,
+          counter: true,
+        });
+        if (cDmg > maxCounter) maxCounter = cDmg;
+      }
+    }
+    return { anyNpcNear, maxNpcDmg, maxCounter };
+  };
+
   const triggersEarlyEscape = (slot: number, x: number, y: number): boolean => {
     if (policy.escapeMode || !ctx.hasMultipleVictory) return false;
     return ctx.canUnitTriggerExit(ai, cs, slot) && ctx.escapeCells.has(y * ai.width + x);
@@ -570,8 +664,15 @@ export function generatePolicyPlan(
       if (eu.status !== Status.Field) continue;
       if (!d.endsBattle) continue;
       const stillFarming = policy.farmMode && ctx.remTurns > ctx.finishBuffer + 1;
-      if (d.priority && !stillFarming) continue;
-      const shouldDefer = stillFarming || (policy.protectBoss && aliveEnemyCount > 1);
+      const canDeferSafely =
+        hasFarmSustain &&
+        ctx.allowFarmNow &&
+        !ctx.paceTight &&
+        !ctx.npcThreatensBoss &&
+        ctx.remTurns > ctx.finishBuffer + 2 &&
+        (aliveEnemyCount > 1 || ctx.sandbagSlot !== NONE);
+      if (d.priority && !stillFarming && !canDeferSafely) continue;
+      const shouldDefer = stillFarming || (policy.protectBoss && aliveEnemyCount > 1) || canDeferSafely;
       if (!shouldDefer) continue;
       const aOid = cs.officerIds?.[ai.units[d.allySlot].officer] ?? -1;
       if (oid === aOid && manhattan(x, y, eu.x, eu.y) === 1) return true;
@@ -681,7 +782,9 @@ export function generatePolicyPlan(
         const safeRec = ctx.allRecCoords.filter(([rx, ry]) => {
           const idx = ry * ai.width + rx;
           const occ = unitAt(ai, rx, ry);
-          return threatState.cellEnemyCount[idx] === 0 && (occ === NONE || occ === slot);
+          if (threatState.cellEnemyCount[idx] > 0 || (occ !== NONE && occ !== slot)) return false;
+          if (vip && !isSoloVip && vipEscort && manhattan(rx, ry, vipEscort.cx, vipEscort.cy) > 6) return false;
+          return true;
         });
         if (safeRec.length > 0) {
           recDistMap = distanceMapTo(ai, safeRec, u, false);
@@ -689,24 +792,72 @@ export function generatePolicyPlan(
         }
       }
 
-      // Desired duel for this unit
+      // Desired duel for this unit (suppress battle-ending duels while farm window is open & boss isn't charging healthy!)
+      const suppressedEndingDuel = ctx.activeDuels.find((d) => {
+        if (
+          d.allySlot !== slot ||
+          !d.endsBattle ||
+          policy.focusBoss ||
+          !hasFarmSustain ||
+          !ctx.allowFarmNow ||
+          ctx.paceTight ||
+          ctx.npcThreatensBoss ||
+          ctx.remTurns <= ctx.finishBuffer + 2
+        ) {
+          return false;
+        }
+        const eu = ai.units[d.enemySlot];
+        if (!eu || eu.status !== Status.Field) return false;
+        const eo = ai.officers[eu.officer];
+        const enemyWeakOrRec =
+          onRecoveryTerrain(ai, eu.x, eu.y) || eo.hp <= tdiv(maxHp(eo), 5) * 2 || eu.morale < 40;
+        return !ctx.bossActivelyCharging || enemyWeakOrRec;
+      });
       const desiredDuel = ctx.activeDuels.find((d) => {
         if (d.allySlot !== slot) return false;
         const eu = ai.units[d.enemySlot];
         if (eu.status !== Status.Field) return false;
-        if (d.priority) return !(d.endsBattle && policy.farmMode && ctx.remTurns > ctx.finishBuffer + 1);
-        if (d.endsBattle) return policy.focusBoss || aliveEnemies.length <= 1;
+        if (d.endsBattle) {
+          if (suppressedEndingDuel && suppressedEndingDuel.enemySlot === d.enemySlot) {
+            return false;
+          }
+          if (d.priority) return true;
+          return (
+            policy.focusBoss ||
+            ctx.remTurns <= ctx.finishBuffer + 2 ||
+            (!policy.farmMode && !policy.protectBoss && aliveEnemies.length <= 1)
+          );
+        }
+        if (d.priority) return true;
         return d.givesDuelExp;
       });
 
       const reservedForDuel = (es: number): boolean => {
         if (ctx.remTurns <= 2) return false;
+        const eu = ai.units[es];
+        if (!eu || eu.status !== Status.Field) return false;
         return ctx.activeDuels.some((d) => {
-          if (d.enemySlot !== es || (!d.givesDuelExp && !d.isDefect && !d.isMapUnlock) || d.allySlot === slot) return false;
+          if (d.enemySlot !== es || (!d.givesDuelExp && !d.isDefect && !d.isMapUnlock)) return false;
           if (policy.focusBoss && !d.isDefect && !d.isMapUnlock && ctx.remTurns <= 3) return false;
           const au = ai.units[d.allySlot];
-          const maxD = d.isMapUnlock ? 999 : d.isDefect ? 16 : 7;
-          return au.status === Status.Field && !(au.flags & UnitFlag.Confused) && manhattan(au.x, au.y, ai.units[es].x, ai.units[es].y) <= maxD;
+          if (au.status !== Status.Field || (au.flags & UnitFlag.Confused) !== 0) return false;
+          if (d.allySlot === slot) {
+            if (!d.givesDuelExp) return false;
+            // For the duel ally itself, only block lethal kill if an orthogonal duel tile is open or already occupied by us
+            let hasOpenAdj = false;
+            for (let dir = 0; dir < 4; dir++) {
+              const n = neighbour(ai, eu.x, eu.y, dir);
+              if (!n) continue;
+              const occ = unitAt(ai, n[0], n[1]);
+              if (occ === NONE || occ === slot) {
+                hasOpenAdj = true;
+                break;
+              }
+            }
+            return hasOpenAdj && manhattan(au.x, au.y, eu.x, eu.y) <= movePoints(o, ai.items) + 1;
+          }
+          const maxD = d.isMapUnlock ? 999 : d.isDefect ? 16 : d.endsBattle ? 14 : 8;
+          return manhattan(au.x, au.y, eu.x, eu.y) <= maxD;
         });
       };
 
@@ -980,7 +1131,21 @@ export function generatePolicyPlan(
           }
         } else if (ctx.ambushCells.has(tidx) && aliveEnemies.length >= 2 && !policy.focusBoss) {
           const activeWave = ctx.nearbyChargingEnemies >= 1;
-          posScore -= policy.escapeMode ? (vip ? 60 : 2400) : vip ? 2800 : activeWave ? 1800 : 320;
+          const safeAmbushFarm =
+            !policy.escapeMode &&
+            !vip &&
+            ctx.allowFarmNow &&
+            !ctx.paceTight &&
+            ctx.totalTeamHpItems >= 6 &&
+            ctx.avgSquadHpRatio >= 0.72 &&
+            !activeWave &&
+            ctx.remTurns >= 14 &&
+            aliveEnemies.length <= 7 &&
+            ctx.ambushAreaSpawnCount > 0 &&
+            ctx.ambushAreaSpawnCount <= Math.max(6, ourSlots.length + 2);
+          posScore += safeAmbushFarm
+            ? 420
+            : -(policy.escapeMode ? (vip ? 60 : 2400) : vip ? 2800 : activeWave ? 1800 : 320);
         }
         if (!canTriggerExit && ctx.escapeCells.has(tidx)) posScore -= 6000;
         if (
@@ -1057,12 +1222,37 @@ export function generatePolicyPlan(
         }
 
         // FARM positioning (sandbag proximity & avoiding accidental counter-kill on fragile sandbag)
-        if (policy.farmMode && sandbagSlot !== NONE && ai.units[sandbagSlot].status === Status.Field) {
+        // Vacate recovery tiles near a weak mobile sandbag so it can actually step on & regenerate +20%/turn!
+        if (
+          !policy.focusBoss &&
+          !policy.escapeMode &&
+          ctx.allowFarmNow &&
+          !ctx.paceTight &&
+          ctx.remTurns > ctx.finishBuffer + 1 &&
+          isRecTile &&
+          hpRatio >= 0.45 &&
+          ctx.sandbagSlot !== NONE &&
+          ai.units[ctx.sandbagSlot]?.status === Status.Field
+        ) {
+          const su = ai.units[ctx.sandbagSlot];
+          const so = ai.officers[su.officer];
+          if (
+            su.mode !== AiMode.Hold &&
+            !onRecoveryTerrain(ai, su.x, su.y) &&
+            (policy.farmMode || so.hp <= maxHp(so) * 0.65) &&
+            manhattan(tx, ty, su.x, su.y) <= (su.mode === AiMode.Wait ? Math.max(6, movePoints(so, ai.items) + 2) : Math.max(8, movePoints(so, ai.items) + 4))
+          ) {
+            posScore -= 2400;
+          }
+        }
+        if (policy.farmMode && sandbagSlot !== NONE && ai.units[sandbagSlot]?.status === Status.Field) {
           const su = ai.units[sandbagSlot];
           const so = ai.officers[su.officer];
           const sbOnRec = onRecoveryTerrain(ai, su.x, su.y);
-          if (isCounterClass && manhattan(tx, ty, su.x, su.y) === 1) {
-            const ourCounter = physicalDamage({
+          const dSbNow = manhattan(tx, ty, su.x, su.y);
+          let ourCounter = 0;
+          if (isCounterClass && (dSbNow === 1 || (!sbOnRec && so.hp <= maxHp(so) * 0.45 && dSbNow <= movePoints(so, ai.items) + 1))) {
+            ourCounter = physicalDamage({
               attack: atk,
               defence: defencePower(so, su.morale, ai.items),
               attackerClass: o.cls,
@@ -1071,11 +1261,40 @@ export function generatePolicyPlan(
               defenderHp: so.hp,
               counter: true,
             });
-            if (Math.ceil(ourCounter * 1.5) >= so.hp * (sbOnRec ? 0.85 : 0.55)) posScore -= 1800;
+            if (dSbNow === 1 && Math.ceil(ourCounter * 1.5) >= so.hp * (sbOnRec ? 0.85 : 0.55)) {
+              posScore -= 1800;
+            } else if (!sbOnRec && so.hp <= maxHp(so) * 0.45 && Math.ceil(ourCounter * 1.5) >= so.hp * 0.70) {
+              posScore -= 750;
+            }
+          }
+          if (!sbOnRec && su.mode !== AiMode.Hold && isRecTile && hpRatio >= 0.45 && manhattan(tx, ty, su.x, su.y) <= 8) {
+            posScore -= 1800;
+          }
+          // When a mobile sandbag is already isWeak (hp <= 40% or morale < 40) and heading to a recovery tile, don't ZOC-block its corridor!
+          if (!sbOnRec && su.mode !== AiMode.Hold && (so.hp <= tdiv(maxHp(so), 5) * 2 || su.morale < 40) && ctx.allRecCoords.length > 0) {
+            let bestRx = -1;
+            let bestRy = -1;
+            let bestRd = 999;
+            const sbLim = su.mode === AiMode.Wait ? Math.max(6, movePoints(so, ai.items) + 2) : Math.max(8, movePoints(so, ai.items) + 4);
+            for (const [rx, ry] of ctx.allRecCoords) {
+              const d = manhattan(su.x, su.y, rx, ry);
+              if (d <= sbLim && d < bestRd) {
+                const occ = unitAt(ai, rx, ry);
+                if (occ === NONE || occ === sandbagSlot || occ < PLAYER_SLOTS) {
+                  bestRd = d;
+                  bestRx = rx;
+                  bestRy = ry;
+                }
+              }
+            }
+            if (bestRx >= 0) {
+              if (dSbNow === 1) posScore -= 360;
+              if (dSbNow + manhattan(tx, ty, bestRx, bestRy) <= bestRd + 1) posScore -= 320;
+            }
           }
           if (sandbagDist && myDistSb < 0xffff && sandbagDist[tidx] < 0xffff) {
             const sbProg = myDistSb - sandbagDist[tidx];
-            const dSb = manhattan(tx, ty, su.x, su.y);
+            const dSb = dSbNow;
             if (slot === farmTankSlot && squadNeedsFarmScratch && safeAfterHit >= maxHp(o) * 0.42) {
               posScore += sbProg * 125;
             } else if (isBand && thr.totalDmg === 0) {
@@ -1087,6 +1306,46 @@ export function generatePolicyPlan(
             } else if (!isBand && !isSupply && castable.some((t) => t >= 15 && t <= 17) && dSb >= 2 && thr.totalDmg === 0) {
               if (myDistSb > 2) posScore += sbProg * 60;
               if (dSb === 2) posScore += 95;
+            } else if (!isBand && !isSupply) {
+              let bestBookPow = -1;
+              for (const id of o.items) {
+                if (id < 0x22 || id > 0x2a) continue;
+                const d = id - 0x22;
+                const elem = 2 - tdiv(d, 3);
+                if (elem === 0 && WEATHER_TYPE[ai.weather] === RAIN) continue;
+                if (!tacticTerrainOk(elem, terrainAt(ai, su.x, su.y))) continue;
+                const pw = d % 3;
+                if (pw > bestBookPow) bestBookPow = pw;
+              }
+              const isDiag = Math.abs(tx - su.x) === 1 && Math.abs(ty - su.y) === 1;
+              const inBookSafeRange = bestBookPow >= 1 ? dSb === 2 : bestBookPow === 0 ? isDiag : false;
+              const sbNearRecPos = sbOnRec || enemyNearRecAny[sandbagSlot] === 1;
+              const safeCounterFarm =
+                sbOnRec &&
+                isCounterClass &&
+                !vip &&
+                hpRatio >= 0.62 &&
+                safeAfterHit >= maxHp(o) * 0.40 &&
+                !isLethalTile &&
+                Math.ceil(ourCounter * 1.5) < so.hp * 0.78;
+              if (bestBookPow >= 0 && (thr.totalDmg === 0 || sbNearRecPos)) {
+                if (myDistSb > 2) posScore += sbProg * 95;
+                if (inBookSafeRange) posScore += 165;
+              } else if (safeCounterFarm && dSb === 1) {
+                if (myDistSb > 1) posScore += sbProg * 120;
+                posScore += 220;
+              } else if (atkRange === 1 && isDiag && !isLethalTile) {
+                posScore += 150;
+              } else if (atkRange >= 2 && dSb === 2 && thr.totalDmg === 0) {
+                posScore += 130;
+              } else if (
+                ((sbNearRecPos || so.level >= o.level + 2) && safeAfterHit >= o.hp * 0.45 && !isLethalTile) ||
+                (sbOnRec && myDistSb > 2 && !isLethalTile)
+              ) {
+                if (myDistSb > 1) posScore += sbProg * 120;
+                if (dSb === 1) posScore += 135;
+                else if (dSb === 2 && sbNearRecPos) posScore += 95;
+              }
             }
           }
         }
@@ -1101,6 +1360,17 @@ export function generatePolicyPlan(
           (desiredDuel?.isDefect && aliveEnemies.length <= 3 && !policy.farmMode) ||
             ((desiredDuel?.isMapUnlock || mySwitchReady) && ctx.nearbyChargingEnemies <= 1),
         );
+        const sbForRing = sandbagSlot !== NONE ? ai.units[sandbagSlot] : undefined;
+        const sbNearForRing = Boolean(
+          sbForRing &&
+            sbForRing.status === Status.Field &&
+            (onRecoveryTerrain(ai, sbForRing.x, sbForRing.y) || enemyNearRecRing[sandbagSlot] === 1),
+        );
+        const farmHoldRing =
+          policy.farmMode &&
+          sbNearForRing &&
+          sbForRing !== undefined &&
+          manhattan(u.x, u.y, sbForRing.x, sbForRing.y) <= 9;
         if (vip && !policy.escapeMode && !isSoloVip && !pursuingPriorityObj && vipEscort && aliveEnemies.length >= 1) {
           const dPrev = manhattan(u.x, u.y, vipEscort.cx, vipEscort.cy);
           const dNow = manhattan(tx, ty, vipEscort.cx, vipEscort.cy);
@@ -1108,6 +1378,10 @@ export function generatePolicyPlan(
           if (policy.focusBoss) {
             if (thr.totalDmg === 0) posScore += 480;
             if (dPrev > 6) posScore += (dPrev - dNow) * 70;
+            if (thr.totalDmg > 0 && unitGoalDist && unitGoalDist[tidx] < vipEscort.frontDist && vipEscort.frontDist < 999) {
+              vipFrontPen = 620;
+              posScore -= vipFrontPen;
+            }
           } else {
             // Strongly pull separated VIP (>5 tiles) back toward escorts so VIP never flees alone into an empty corner!
             posScore += (dPrev - dNow) * (dPrev > 5 ? 135 : 34);
@@ -1131,7 +1405,7 @@ export function generatePolicyPlan(
           }
           if (dNow <= 4) posScore += 110;
           else if (dPrev > 5) posScore += (dPrev - dNow) * 55;
-        } else if (policy.marchWeight > 0 && unitGoalDist && unitGoalDist[tidx] < 0xffff && myDistGoal < 0xffff) {
+        } else if (!farmHoldRing && policy.marchWeight > 0 && unitGoalDist && unitGoalDist[tidx] < 0xffff && myDistGoal < 0xffff) {
           const prog = myDistGoal - unitGoalDist[tidx];
           const supportHold = (isBand || isSupply) && bandSlots.size > 0 && !policy.escapeMode && !supportLaggingBehind;
           const mw = matchesZeroEnemyAmbush
@@ -1203,6 +1477,14 @@ export function generatePolicyPlan(
           }
         }
 
+        // Never accidentally stand adjacent to an enemy that would trigger a suppressed battle-ending duel early!
+        if (suppressedEndingDuel) {
+          const deu = ai.units[suppressedEndingDuel.enemySlot];
+          if (deu && deu.status === Status.Field && manhattan(tx, ty, deu.x, deu.y) === 1) {
+            posScore -= 4200;
+          }
+        }
+
         // --- Candidate 1: WAIT ---
         const waitIdlePen =
           !triggersDuelOnWait && !isRecTile && !policy.farmMode && !policy.kiteMode && thr.totalDmg > 0 && hpRatio < 0.72
@@ -1254,12 +1536,31 @@ export function generatePolicyPlan(
               counter: false,
             });
             const kills = dmg >= eo.hp;
+            const sbIsRec = onRecoveryTerrain(ai, eu.x, eu.y);
+            const sbNearRec = enemyNearRec[es] === 1;
+            const cleanupProtectSandbag =
+              !policy.focusBoss &&
+              !policy.escapeMode &&
+              ctx.allowFarmNow &&
+              !ctx.paceTight &&
+              !ctx.npcThreatensBoss &&
+              ctx.remTurns > ctx.finishBuffer + 1 &&
+              activeSandbag !== NONE &&
+              es === activeSandbag &&
+              !(es === ctx.bossSlot && ctx.bossActivelyCharging && !sbIsRec && ourSlots.length <= 3) &&
+              (aliveEnemies.length <= 3 ||
+                ctx.nearbyEnemies <= 2 ||
+                (aliveEnemies.length <= 5 && ctx.nearbyChargingEnemies <= 1 && (sbIsRec || sbNearRec))) &&
+              ctx.avgSquadHpRatio >= (sbIsRec || sbNearRec ? 0.52 : 0.68) &&
+              hasFarmSustain;
             const isProtected =
               (policy.protectBoss && es === ctx.bossSlot) ||
-              (policy.farmMode && (es === sandbagSlot || aliveEnemies.length <= 1));
+              (policy.farmMode && (es === sandbagSlot || aliveEnemies.length <= 1)) ||
+              cleanupProtectSandbag;
 
             if (kills && isProtected) continue;
             if (policy.escapeMode && vip && !kills) continue;
+            if (vip && !isSoloVip && nearAllies === 0 && !kills && effThreat > 0) continue;
             if (kills && reservedForDuel(es)) continue;
             if (
               !kills &&
@@ -1276,14 +1577,55 @@ export function generatePolicyPlan(
               continue;
             }
 
-            const sbIsRec = onRecoveryTerrain(ai, eu.x, eu.y);
-            const minKeepHp =
-              es === ctx.bossSlot && ctx.alliedNpcCount > 0 && policy.protectBoss
+            // Exact MAIN.EXE isWeak (1cb6:c280): hp <= floor(maxHp/5)*2 or morale < 40 -> retreats to recovery tile!
+            const enemyIsWeakNow = eo.hp <= tdiv(maxHp(eo), 5) * 2 || eu.morale < 40;
+            const mobileHeadingToRec =
+              (policy.farmMode || cleanupProtectSandbag) &&
+              es === activeSandbag &&
+              sbNearRec &&
+              enemyIsWeakNow;
+            if (mobileHeadingToRec) continue;
+            // Guard against confused morale-rout (mustLeave: (flags & Confused) && morale === 0)
+            if (isProtected && (eu.flags & UnitFlag.Confused) !== 0 && eu.morale <= moraleLoss(1, dmg, eo.hp, eo.level, eu.morale)) {
+              continue;
+            }
+            // Exact MAIN.EXE physicalDamage (1cb6:df14) is deterministic (zero RNG, zero crits).
+            // Reserve exact cushion for nearby counterattack-capable allies (CLASS_ATTACK_TYPE===0) and nearby green NPCs!
+            const isBossTarget = es === ctx.bossSlot;
+            const checkNpcBossSteal =
+              isBossTarget &&
+              aliveEnemies.length > 1 &&
+              ctx.alliedNpcCount > 0 &&
+              !policy.focusBoss &&
+              !policy.escapeMode &&
+              ctx.allowFarmNow &&
+              !ctx.paceTight &&
+              ctx.remTurns > ctx.finishBuffer + 2;
+            let extraCushion = 0;
+            let npcBossFloor = 0;
+            if (isProtected || checkNpcBossSteal) {
+              const { anyNpcNear, maxNpcDmg, maxCounter } = computeExternalThreat(es, slot, tx, ty);
+              if (isProtected) {
+                if (anyNpcNear) extraCushion = Math.max(extraCushion, 420);
+                extraCushion = Math.max(extraCushion, maxCounter);
+              }
+              if (checkNpcBossSteal && maxNpcDmg >= 200) {
+                npcBossFloor = Math.round(maxNpcDmg * 1.15) + 60;
+              }
+            }
+            const baseFloor =
+              isBossTarget && ctx.npcThreatensBoss && policy.protectBoss
                 ? Math.max(380, Math.trunc(maxHp(eo) * 0.45))
-                : sbIsRec
-                  ? Math.max(240, Math.trunc(maxHp(eo) * 0.32))
-                  : Math.max(380, Math.trunc(maxHp(eo) * 0.55));
-            if (isProtected && eo.hp - Math.ceil(dmg * 1.55) < minKeepHp) continue;
+                : isBossTarget
+                  ? sbIsRec
+                    ? 55
+                    : 110
+                  : sbIsRec
+                    ? 40
+                    : 65;
+            const minKeepHp = baseFloor + extraCushion;
+            if (isProtected && eo.hp - dmg < minKeepHp) continue;
+            if (npcBossFloor > 0 && (kills || eo.hp - dmg < npcBossFloor)) continue;
 
             let counterDmg = 0;
             if (!kills && CLASS_ATTACK_TYPE[eo.cls] === 0 && !(eu.flags & UnitFlag.Confused)) {
@@ -1334,7 +1676,7 @@ export function generatePolicyPlan(
                 sc += vipThreatPen + vipFrontPen + (o.level < 14 ? 550 : 200);
               }
               if (winsBattleNow && !isProtected) sc += 5500;
-              if (!policy.focusBoss && !winsBattleNow && aliveEnemies.length <= 3 && betterFinisherExists(es)) sc -= 320;
+              if (!policy.focusBoss && !winsBattleNow && aliveEnemies.length <= 6 && betterFinisherExists(es)) sc -= 360;
               else sc += 920 + (es === ctx.bossSlot && policy.focusBoss ? 2800 : 0);
               if (policy.focusBoss && es !== ctx.bossSlot) sc += 380;
             } else {
@@ -1346,8 +1688,30 @@ export function generatePolicyPlan(
               else if (policy.focusBoss) sc += 320 + dmg * 0.35;
               else if (!isProtected) sc += 100 + dmg * 0.16;
 
+              if (
+                vip &&
+                !policy.escapeMode &&
+                nearAllies >= 1 &&
+                (aliveEnemies.length <= 5 || policy.farmMode) &&
+                hpRatio >= 0.78 &&
+                safeAfterHit >= maxHp(o) * (policy.farmMode ? 0.48 : 0.60) &&
+                effThreat <= o.hp * (policy.farmMode ? 0.38 : 0.28) &&
+                counterDmg <= o.hp * 0.25 &&
+                thr.attackers <= 1 &&
+                rawExp >= 10
+              ) {
+                sc += vipFrontPen + (o.level < 10 ? 220 : 100);
+              }
               if (policy.farmMode && es === sandbagSlot && effThreat < o.hp * lethalRatio) {
-                sc += sbIsRec ? (atkRange >= 2 ? 420 : 280) : ctx.hasBandUnit || ctx.hasAreaHealNow || ctx.hasFarmTacticNow ? -280 : 120;
+                sc += sbIsRec
+                  ? 540 + (eo.hp > Math.trunc(maxHp(eo) * 0.21) ? 180 : 0) - Math.round(dmg * 1.35)
+                  : sbNearRec && eo.hp > Math.trunc(maxHp(eo) * 0.40)
+                    ? 600
+                    : ctx.hasBandUnit || ctx.hasAreaHealNow || ctx.hasFarmTacticNow
+                      ? -220
+                      : rawExp >= 8
+                        ? 360
+                        : 160;
               }
             }
 
@@ -1400,13 +1764,51 @@ export function generatePolicyPlan(
                 const ho = ai.officers[hu.officer];
                 const est = expectedTacticDamage(o, ho, elem, power, terrainAt(ai, hu.x, hu.y), ai.weather, 2);
                 const kills = est.dmg >= ho.hp;
+                const sbIsRecT = onRecoveryTerrain(ai, hu.x, hu.y);
+                const cleanupProtT =
+                  !policy.focusBoss &&
+                  !policy.escapeMode &&
+                  ctx.allowFarmNow &&
+                  !ctx.paceTight &&
+                  !ctx.npcThreatensBoss &&
+                  ctx.remTurns > ctx.finishBuffer + 1 &&
+                  activeSandbag !== NONE &&
+                  hs === activeSandbag &&
+                  (aliveEnemies.length <= 3 || ctx.nearbyEnemies <= 2) &&
+                  ctx.avgSquadHpRatio >= (sbIsRecT ? 0.52 : 0.68) &&
+                  hasFarmSustain;
                 const isProt =
                   (policy.protectBoss && hs === ctx.bossSlot) ||
-                  (policy.farmMode && (hs === sandbagSlot || aliveEnemies.length <= 1));
-                const protFloor = onRecoveryTerrain(ai, hu.x, hu.y)
-                  ? Math.max(240, Math.trunc(maxHp(ho) * 0.32))
-                  : Math.max(380, Math.trunc(maxHp(ho) * 0.55));
-                if ((isProt && (kills || ho.hp - Math.ceil(est.dmg * 1.35) < protFloor)) || (kills && reservedForDuel(hs))) {
+                  (policy.farmMode && (hs === sandbagSlot || aliveEnemies.length <= 1)) ||
+                  cleanupProtT;
+                const isBossH = hs === ctx.bossSlot;
+                const checkNpcBossH =
+                  isBossH &&
+                  aliveEnemies.length > 1 &&
+                  ctx.alliedNpcCount > 0 &&
+                  !policy.focusBoss &&
+                  !policy.escapeMode &&
+                  ctx.allowFarmNow &&
+                  !ctx.paceTight &&
+                  ctx.remTurns > ctx.finishBuffer + 2;
+                let npcFloorH = 0;
+                if (checkNpcBossH) {
+                  const { maxNpcDmg } = computeExternalThreat(hs, slot, tx, ty);
+                  if (maxNpcDmg >= 200) npcFloorH = Math.round(maxNpcDmg * 1.15) + 60;
+                }
+                const protFloor = isBossH
+                  ? onRecoveryTerrain(ai, hu.x, hu.y)
+                    ? Math.max(150, Math.trunc(maxHp(ho) * 0.20))
+                    : Math.max(180, Math.trunc(maxHp(ho) * 0.24))
+                  : onRecoveryTerrain(ai, hu.x, hu.y)
+                    ? Math.max(70, Math.trunc(maxHp(ho) * 0.15))
+                    : Math.max(90, Math.trunc(maxHp(ho) * 0.17));
+                const tMult = isBossH ? 1.35 : 1.25;
+                if (
+                  (isProt && (kills || ho.hp - Math.ceil(est.dmg * tMult) < protFloor)) ||
+                  (npcFloorH > 0 && (kills || ho.hp - Math.ceil(est.dmg * tMult) < npcFloorH)) ||
+                  ((kills || ho.hp - Math.ceil(est.dmg * 1.25) <= 0) && reservedForDuel(hs))
+                ) {
                   violatesProtect = true;
                   break;
                 }
@@ -1419,6 +1821,14 @@ export function generatePolicyPlan(
               }
               if (violatesProtect || sumExp < 1) continue;
               let sc = posScore + sumExp * 23 * wExp + sumDmg * 0.28 - TACTIC_MP[tid] * 1.4;
+              if (vip && thr.totalDmg === 0) sc += vipFrontPen + 180;
+              if (policy.farmMode && hitList.includes(sandbagSlot)) {
+                const sbRecTac =
+                  sandbagSlot !== NONE &&
+                  ai.units[sandbagSlot]?.status === Status.Field &&
+                  onRecoveryTerrain(ai, ai.units[sandbagSlot].x, ai.units[sandbagSlot].y);
+                sc += sbRecTac ? 480 - Math.round(sumDmg * 1.35) : 260;
+              }
               if (hitList.length >= 2) sc += (hitList.length - 1) * 260;
               if (killsAny) {
                 const killSet = new Set(killedSlots);
@@ -1459,10 +1869,21 @@ export function generatePolicyPlan(
                 : null;
             for (const es of targets) {
               const eu = ai.units[es];
+              const eo = ai.officers[eu.officer];
               const isProt =
                 (policy.protectBoss && es === ctx.bossSlot) ||
+                es === activeSandbag ||
                 (policy.farmMode && (es === sandbagSlot || aliveEnemies.length <= 1));
-              if (isProt && tid >= 18 && ((eu.flags & UnitFlag.Confused) || eu.morale < 65)) continue;
+              // Never morale-rout an enemy with #18-#20 (0 kill EXP + loses all HP chip EXP!):
+              // setMorale confuses on drop < 30 and mustLeave routs when confused && morale === 0,
+              // so guard on post-drop morale with extra cushion for follow-up physical morale loss.
+              if (!policy.escapeMode && tid >= 18) {
+                const postMorale = eu.morale - moraleDrop(o, eo, power, eu.morale);
+                const minPostMorale = isProt ? (onRecoveryTerrain(ai, eu.x, eu.y) ? 25 : 40) : 20;
+                if ((isProt && (eu.flags & UnitFlag.Confused) !== 0) || postMorale < minPostMorale) {
+                  continue;
+                }
+              }
               if (policy.farmMode && es === sandbagSlot && tid <= 17 && !ctx.hasAreaHealNow && squadNeedsFarmScratch && !(eu.flags & UnitFlag.Confused)) continue;
               if (tid <= 17 && (eu.flags & UnitFlag.Confused) && !policy.farmMode) continue;
               if (policy.escapeMode) {
@@ -1691,12 +2112,94 @@ export function generatePolicyPlan(
               if (!tacticTerrainOk(elem, eTerr)) continue;
               const est = expectedTacticDamage(o, eo, elem, power, eTerr, ai.weather, 3);
               const kills = est.dmg >= eo.hp;
+              const sbIsRecB = onRecoveryTerrain(ai, eu.x, eu.y);
+              const sbNearRecB = enemyNearRec[es] === 1;
+              const cleanupProtB =
+                !policy.focusBoss &&
+                !policy.escapeMode &&
+                ctx.allowFarmNow &&
+                !ctx.paceTight &&
+                !ctx.npcThreatensBoss &&
+                ctx.remTurns > ctx.finishBuffer + 1 &&
+                activeSandbag !== NONE &&
+                es === activeSandbag &&
+                !(es === ctx.bossSlot && ctx.bossActivelyCharging && !sbIsRecB && ourSlots.length <= 3) &&
+                (aliveEnemies.length <= 3 ||
+                  ctx.nearbyEnemies <= 2 ||
+                  (aliveEnemies.length <= 5 && ctx.nearbyChargingEnemies <= 1 && (sbIsRecB || sbNearRecB))) &&
+                ctx.avgSquadHpRatio >= (sbIsRecB || sbNearRecB ? 0.52 : 0.68) &&
+                hasFarmSustain;
               const isProt =
                 (policy.protectBoss && es === ctx.bossSlot) ||
-                (policy.farmMode && (es === sandbagSlot || aliveEnemies.length <= 1));
-              if (isProt && (kills || eo.hp - est.dmg < 240)) continue;
+                (policy.farmMode && (es === sandbagSlot || aliveEnemies.length <= 1)) ||
+                cleanupProtB;
+              if ((kills || eo.hp - Math.ceil(est.dmg * 1.08) <= 0) && reservedForDuel(es)) continue;
+              const isBossB = es === ctx.bossSlot;
+              const checkNpcBossB =
+                isBossB &&
+                aliveEnemies.length > 1 &&
+                ctx.alliedNpcCount > 0 &&
+                !policy.focusBoss &&
+                !policy.escapeMode &&
+                ctx.allowFarmNow &&
+                !ctx.paceTight &&
+                ctx.remTurns > ctx.finishBuffer + 2;
+              const pushBookToRec = !sbIsRecB && sbNearRecB && eo.hp > Math.trunc(maxHp(eo) * 0.40);
+              let bookCushion = 0;
+              let npcBossFloorB = 0;
+              if (isProt || checkNpcBossB) {
+                const { anyNpcNear, maxNpcDmg, maxCounter } = computeExternalThreat(es, slot, tx, ty);
+                if (isProt) {
+                  if (anyNpcNear) bookCushion = Math.max(bookCushion, 420);
+                  bookCushion = Math.max(bookCushion, maxCounter);
+                }
+                if (checkNpcBossB && maxNpcDmg >= 200) {
+                  npcBossFloorB = Math.round(maxNpcDmg * 1.15) + 60;
+                }
+              }
+              // Exact MAIN.EXE tacticDamage (kind=3) variance is +rand(dmg/50) <= +2%, zero crit, 100% hit.
+              const bookFloor =
+                (sbIsRecB
+                  ? Math.max(45, Math.trunc(maxHp(eo) * 0.06))
+                  : isBossB
+                    ? pushBookToRec
+                      ? Math.max(100, Math.trunc(maxHp(eo) * 0.12))
+                      : Math.max(140, Math.trunc(maxHp(eo) * 0.16))
+                    : 50) + bookCushion;
+              const bookMult = sbIsRecB ? 1.06 : 1.08;
+              if (isProt && (kills || eo.hp - Math.ceil(est.dmg * bookMult) < bookFloor)) continue;
+              if (npcBossFloorB > 0 && (kills || eo.hp - Math.ceil(est.dmg * bookMult) < npcBossFloorB)) continue;
+              if (isProt && (eu.flags & UnitFlag.Confused) !== 0 && eu.morale <= moraleLoss(3, Math.ceil(est.dmg * bookMult), eo.hp, eo.level, eu.morale)) {
+                continue;
+              }
+              const enemyIsWeakB = eo.hp <= tdiv(maxHp(eo), 5) * 2 || eu.morale < 40;
+              if ((policy.farmMode || cleanupProtB) && es === activeSandbag && sbNearRecB && enemyIsWeakB) {
+                continue;
+              }
               const rawExp = combatExp(true, o.level, eo.level, kills, es);
-              if (rawExp < 12 && !kills && !policy.focusBoss) continue;
+              const minBookExp = policy.farmMode ? 4 : o.level < 18 ? 6 : 10;
+              if (rawExp < minBookExp && !kills && !policy.focusBoss) continue;
+              const earlyBookChipBonus =
+                !policy.focusBoss &&
+                !policy.escapeMode &&
+                !ctx.paceTight &&
+                !kills &&
+                vip &&
+                thr.totalDmg === 0 &&
+                o.level < 5 &&
+                eo.hp >= 260 &&
+                ctx.remTurns > ctx.finishBuffer + 6
+                  ? 260
+                  : 0;
+              const farmBookBonus =
+                policy.farmMode && es === sandbagSlot
+                  ? 480 +
+                    (sbIsRecB
+                      ? (eo.hp > Math.trunc(maxHp(eo) * 0.21) ? 180 : 0) - Math.round(est.dmg * 1.35)
+                      : pushBookToRec
+                        ? 240
+                        : 0)
+                  : earlyBookChipBonus;
               candidates.push({
                 action: {
                   slot,
@@ -1707,7 +2210,13 @@ export function generatePolicyPlan(
                   target: es,
                   text: `책략서#${itemId} → ${nameOf(es)}`,
                 },
-                score: posScore + rawExp * 20 * wExp + (kills ? 180 : 0) + (vip && thr.totalDmg === 0 ? vipFrontPen + 220 : 0) - 65,
+                score:
+                  posScore +
+                  rawExp * 25 * wExp +
+                  farmBookBonus +
+                  (kills ? 220 : 0) +
+                  (vip && thr.totalDmg === 0 ? vipFrontPen + 260 : 0) -
+                  25,
                 expectedExp: rawExp,
                 expectedDmg: est.dmg,
                 killsTarget: kills,
@@ -1769,11 +2278,17 @@ export function generatePolicyPlan(
       else if (clearingBlockerForVip) orderPrio = 24_500;
       else if (blockingVipCone) orderPrio = 24_000 - Math.min(2500, myDistGoal * 15);
       else if (policy.escapeMode && vip && !ctx.anyAllyExit) orderPrio = 19_000;
-      else if (best.action.kind === DirectKind.Item && best.score >= 1200) orderPrio += 5000;
+      else if (best.action.kind === DirectKind.Item && healingItemSpec(o.items[best.action.id]) !== null && best.score >= 1200) orderPrio += 5000;
       else if (best.action.kind === DirectKind.Tactic && best.action.id >= 21 && best.score >= 1400) orderPrio += 4800;
       else if (vipThreatenedNow && best.action.kind === DirectKind.Wait) orderPrio += 3800;
       else if (policy.farmMode && best.action.kind === DirectKind.Tactic && (best.action.id === 21 || best.action.id === 24)) orderPrio += 1500;
-      else if (best.isChipSetup && !policy.focusBoss) orderPrio += 1200;
+      else if (policy.farmMode && sandbagSlot !== NONE && best.targetSlot === sandbagSlot && !best.killsTarget) {
+        // Optimal Fractional Knapsack order: 0-dmg tactics first, then highest weighted EXP per HP consumed!
+        orderPrio =
+          best.expectedDmg > 0
+            ? 11_000 + Math.round((best.expectedExp * wExp * 120) / Math.max(45, best.expectedDmg))
+            : 14_000 + Math.round(wExp * 800);
+      } else if (best.isChipSetup && !policy.focusBoss) orderPrio += 1200;
       else if (best.killsTarget) orderPrio += 650 + Math.round(wExp * 260);
       else if (best.action.kind === DirectKind.Wait) orderPrio -= 400;
 
