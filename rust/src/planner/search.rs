@@ -855,7 +855,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     }
 
     let all_combat_kills_vip = !candidates.is_empty() && candidates.iter().all(|(_, _, _, _, l)| l.vip_dead_turn > 0);
-    let any_combat_wins = candidates.iter().any(|(_, _, _, _, l)| l.won_turn > 0 && l.vip_dead_turn == 0);
+    let any_combat_wins = candidates.iter().any(|(_, _, _, _, l)| l.won_turn > 0 && !l.won_by_early_exit && l.vip_dead_turn == 0);
     let mut escape_committed = ctx.escape_reachable
         && (inp.preferred_victory == 1
             || (macro_dir == MacroDirective::Escape && !any_combat_wins)

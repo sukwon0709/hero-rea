@@ -908,8 +908,8 @@ pub fn evaluate_rollout(
     sc -= (node.items_used as f64) * (if ctx.total_team_hp_items <= 6 { 1_500.0 } else if ctx.total_team_hp_items <= 12 { 500.0 } else { 220.0 });
     sc -= (node.tactic_books_used as f64) * 18.0;
 
-    // Tier 3: Clean EXP Tiebreaker (STRICTLY 0 when stalling with zero damage & zero progress!)
-    let exp_w = if zero_dmg && node.combat_progress <= 0 {
+    // Tier 3: Clean EXP Tiebreaker (STRICTLY 0 when dealing zero net damage near enemies or stalling!)
+    let exp_w = if zero_dmg && (node.combat_progress <= 0 || ctx.nearby_enemies > 0) {
         0.0
     } else if (ctx.pace_tight || breach_push) && zero_dmg {
         0.0
