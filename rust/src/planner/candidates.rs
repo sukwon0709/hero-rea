@@ -2,7 +2,7 @@
 //! Separates per-category diversity selection (`cat_score`) from apples-to-apples style ranking (`score`)
 //! so seed plans cleanly execute each style while Coordinate Ascent explores every diverse category directly on MAIN.EXE.
 
-use crate::engine::ai::{execute_direct_unit, on_recovery_terrain, AiScratch};
+use crate::engine::ai::{execute_direct_unit, AiScratch};
 use crate::engine::combat::{heal_useful, healing_item_spec, unit_leaves};
 use crate::engine::hex::*;
 use crate::engine::rules::*;
@@ -122,6 +122,8 @@ pub fn generate_unit_candidates(
     let is_boss_strike = style == PolicyStyle::BossStrike;
     let is_bait = style == PolicyStyle::BaitSafe;
     let is_regroup = style == PolicyStyle::RegroupHeal;
+    let is_choke = style == PolicyStyle::ChokeHold;
+    let is_regroup_vip = style == PolicyStyle::RegroupVip;
     let is_baiter = is_bait && slot == uctx.bait_slot;
 
     let tiles = reachable_tiles(st, sim, slot, grid_buf);
@@ -268,6 +270,8 @@ pub fn generate_unit_candidates(
         PolicyStyle::SafeFarm => 0.45,
         PolicyStyle::Escape => 0.28,
         PolicyStyle::RegroupHeal => 1.15,
+        PolicyStyle::ChokeHold => 0.72,
+        PolicyStyle::RegroupVip => 0.65,
     };
 
     // Band `+` cross aura bonus helper (adjacent to ANY ally needing MP / Band units — includes Lord & combat casters!)
@@ -344,8 +348,8 @@ pub fn generate_unit_candidates(
             }
         }
 
-        let t_def = terrain_defence(st.terrain[tidx]) as f32;
-        let is_rec = on_recovery_terrain(st, tx, ty);
+        let t_def = terrain_defence(sim.terrain_idx(st, tidx)) as f32;
+        let is_rec = crate::engine::ai::on_recovery_terrain_sim(st, sim, tx, ty);
         let (in_dmg, max_hit, attackers) = estimate_cell_damage(st, sim, tm, slot, tx, ty, NONE);
         let has_ctrl = tm.cell_has_control[tidx] != 0;
         let eff_dmg = (in_dmg as f32) * (if vip && !is_escape { 1.25 } else { 1.0 }) * (if attackers >= 2 { 1.10 } else { 1.0 });
@@ -509,6 +513,62 @@ pub fn generate_unit_candidates(
         }
         pos_sc += band_cross_bonus(tx, ty);
 
+        // Step 3: 0-Item Choke-Point / Low-Frontage Geometry & Split-Army Regroup-to-VIP Subgoals
+        if is_choke {
+            let f = if tidx < ctx.frontage.len() { ctx.frontage[tidx] } else { 4 };
+            if !vip && !is_support {
+                if f <= 1 {
+                    pos_sc += 480.0;
+                } else if f == 2 {
+                    pos_sc += 310.0;
+                }
+                pos_sc += t_def * 12.0;
+                if is_rec {
+                    pos_sc += 360.0;
+                }
+                if attackers >= 2 {
+                    pos_sc -= ((attackers - 1) as f32) * 1_200.0; // Strictly hold 1-2 tile choke, refuse 3-4 way open surrounds!
+                } else if attackers == 1 && (o.hp as f32) - eff_dmg >= (mh as f32) * 0.40 {
+                    pos_sc += 280.0; // Ideal 1-on-1 choke defense!
+                }
+            } else if attackers == 0 {
+                pos_sc += 420.0 + t_def * 6.0;
+            }
+        } else if is_regroup_vip {
+            if !vip {
+                if let Some((vx, vy)) = uctx.vip_pos {
+                    let dv = manhattan(tx, ty, vx, vy);
+                    if dv <= 3 {
+                        pos_sc += 520.0; // Formed tight shield ring around VIP!
+                    } else {
+                        pos_sc -= (dv as f32) * 85.0; // Sprint back to rally with VIP!
+                    }
+                }
+            } else {
+                // VIP actively rallies toward the nearest healthy allied cluster while staying completely safe!
+                let (mut ax_sum, mut ay_sum, mut acnt) = (0usize, 0usize, 0usize);
+                for &os in &ctx.tracked_ours {
+                    if os == slot || sim.units[os as usize].status != status::FIELD {
+                        continue;
+                    }
+                    let ou = &sim.units[os as usize];
+                    ax_sum += ou.x as usize;
+                    ay_sum += ou.y as usize;
+                    acnt += 1;
+                }
+                if acnt > 0 {
+                    let acx = ax_sum / acnt;
+                    let acy = ay_sum / acnt;
+                    let d_prev = manhattan(u.x as usize, u.y as usize, acx, acy) as i32;
+                    let d_now = manhattan(tx, ty, acx, acy) as i32;
+                    pos_sc += ((d_prev - d_now) as f32) * 145.0;
+                }
+                if attackers == 0 {
+                    pos_sc += 560.0 + t_def * 10.0 + if is_rec { 480.0 } else { 0.0 };
+                }
+            }
+        }
+
         // Zero-enemy officer-specific ambush activation & unblocking!
         if zero_enemy_ambush {
             for az in &inp.ambushes {
@@ -584,7 +644,7 @@ pub fn generate_unit_candidates(
                         };
                         for dir in 0..4usize {
                             if let Some((nx, ny)) = neighbour(st, tx, ty, dir) {
-                                if move_cost(vmt, st.terrain_at(nx, ny)) < 100 {
+                                if move_cost(vmt, sim.terrain_at(st, nx, ny)) < 100 {
                                     passable_n += 1;
                                 }
                             }
@@ -622,6 +682,10 @@ pub fn generate_unit_candidates(
             }
         } else if is_farm {
             if vip && hp_ratio >= 0.72 { 38.0 } else { 12.0 }
+        } else if is_regroup_vip {
+            if vip { 0.0 } else { 95.0 }
+        } else if is_choke {
+            if vip || is_support { 0.0 } else { 42.0 }
         } else if is_regroup {
             0.0
         } else if is_bait {
@@ -758,7 +822,7 @@ pub fn generate_unit_candidates(
                 let mut exits = 0u8;
                 for dir in 0..4usize {
                     if let Some((nx, ny)) = neighbour(st, tx, ty, dir) {
-                        if move_cost(my_mt, st.terrain_at(nx, ny)) < 100 {
+                        if move_cost(my_mt, sim.terrain_at(st, nx, ny)) < 100 {
                             let occ = sim.unit_at(st, nx, ny);
                             if occ == NONE || side_of(occ) {
                                 exits += 1;
@@ -943,7 +1007,7 @@ pub fn generate_unit_candidates(
                     defence_power(eo, eu.morale, &st.items),
                     o.cls,
                     eo.cls,
-                    st.terrain_at(eu.x as usize, eu.y as usize),
+                    sim.terrain_at(st, eu.x as usize, eu.y as usize),
                     eo.hp,
                     false,
                 );
@@ -970,7 +1034,7 @@ pub fn generate_unit_candidates(
                         defence_power(o, u.morale, &st.items),
                         eo.cls,
                         o.cls,
-                        st.terrain[tidx],
+                        sim.terrain_idx(st, tidx),
                         o.hp,
                         true,
                     ) as f32;
@@ -997,7 +1061,7 @@ pub fn generate_unit_candidates(
                 let mut sc = pos_sc + vip_pos_adj + act_prog_bonus + (if is_escape && !vip { rescue_pull * 0.65 } else { 0.0 }) + (raw_exp as f32) * 24.0 * w_exp - counter_pen;
                 let eo_mhp = max_hp(eo).max(1) as f32;
                 let missing_r = 1.0 - (eo.hp as f32) / eo_mhp;
-                let foe_on_rec = on_recovery_terrain(st, eu.x as usize, eu.y as usize);
+                let foe_on_rec = crate::engine::ai::on_recovery_terrain_sim(st, sim, eu.x as usize, eu.y as usize);
                 if !protected_sb {
                     sc += missing_r * 1_350.0;
                     if es == uctx.focus_slot {
@@ -1077,7 +1141,7 @@ pub fn generate_unit_candidates(
                     let es = range_buf[fi];
                     let eu = &sim.units[es as usize];
                     let eo = sim.officer_of(es);
-                    let terr = st.terrain_at(eu.x as usize, eu.y as usize);
+                    let terr = sim.terrain_at(st, eu.x as usize, eu.y as usize);
                     if !tactic_terrain_ok(elem, terr) {
                         continue;
                     }
@@ -1104,7 +1168,7 @@ pub fn generate_unit_candidates(
                     let raw_exp = combat_exp(true, o.level, eo.level, kills, es) as i32;
                     let eo_mhp = max_hp(eo).max(1) as f32;
                     let missing_r = 1.0 - (eo.hp as f32) / eo_mhp;
-                    let foe_on_rec = on_recovery_terrain(st, eu.x as usize, eu.y as usize);
+                    let foe_on_rec = crate::engine::ai::on_recovery_terrain_sim(st, sim, eu.x as usize, eu.y as usize);
                     let mut sc = pos_sc + vip_pos_adj + act_prog_bonus + (raw_exp as f32) * 22.0 * w_exp + (est_dmg as f32) * 0.50 - (TACTIC_MP[tid as usize] as f32) * 2.2;
                     if !protected_sb {
                         sc += missing_r * 950.0;
@@ -1150,7 +1214,7 @@ pub fn generate_unit_candidates(
                     if uctx.vip_threateners.contains(&es) || is_escape {
                         sc += 1_250.0;
                     }
-                    if on_recovery_terrain(st, eu.x as usize, eu.y as usize) && !is_farm {
+                    if crate::engine::ai::on_recovery_terrain_sim(st, sim, eu.x as usize, eu.y as usize) && !is_farm {
                         sc += 450.0; // Confusing fort defenders disables counterattacks for safe 0-item melee focus-fire!
                     }
                     if es == ctx.boss_slot {
@@ -1391,7 +1455,7 @@ pub fn generate_unit_candidates(
                     let es = range_buf[fi];
                     let eu = &sim.units[es as usize];
                     let eo = sim.officer_of(es);
-                    if !tactic_terrain_ok(elem, st.terrain_at(eu.x as usize, eu.y as usize)) {
+                    if !tactic_terrain_ok(elem, sim.terrain_at(st, eu.x as usize, eu.y as usize)) {
                         continue;
                     }
                     let protected_defect = ctx.rem_turns > 3
@@ -1636,6 +1700,23 @@ pub fn generate_seed_plan_with_escape(
     // Primary navigation goals
     let goals: Vec<(usize, usize)> = if style == PolicyStyle::Escape && !inp.escape_coords.is_empty() {
         inp.escape_coords.iter().map(|&(x, y)| (x as usize, y as usize)).collect()
+    } else if style == PolicyStyle::RegroupVip
+        && ctx.leader_slot != NONE
+        && sim.units[ctx.leader_slot as usize].status == status::FIELD
+    {
+        let lu = &sim.units[ctx.leader_slot as usize];
+        vec![(lu.x as usize, lu.y as usize)]
+    } else if style == PolicyStyle::ChokeHold && !ctx.choke_coords.is_empty() {
+        let mut safe_chokes: Vec<(usize, usize)> = ctx
+            .choke_coords
+            .iter()
+            .copied()
+            .filter(|&(cx, cy)| tm.cell_enemy_count[cy * st.width + cx] <= 2)
+            .collect();
+        if safe_chokes.is_empty() {
+            safe_chokes = ctx.choke_coords.clone();
+        }
+        safe_chokes
     } else if style == PolicyStyle::BossStrike && ctx.boss_slot != NONE && sim.units[ctx.boss_slot as usize].status == status::FIELD {
         let bu = &sim.units[ctx.boss_slot as usize];
         vec![(bu.x as usize, bu.y as usize)]
@@ -1719,15 +1800,15 @@ pub fn generate_seed_plan_with_escape(
     for &s in &our_slots {
         let mt = sim.move_type_of(&sim.units[s as usize]);
         if goal_maps[mt].is_none() && !goals.is_empty() {
-            let mut m = distance_map_to(st, &goals, mt, false, vip_escape_extra.as_deref());
+            let mut m = distance_map_to_with_overrides(st, &sim.terrain_overrides, &goals, mt, false, vip_escape_extra.as_deref());
             let u = &sim.units[s as usize];
             if m[u.y as usize * st.width + u.x as usize] == 0xffff {
-                m = distance_map_to(st, &goals, mt, true, None);
+                m = distance_map_to_with_overrides(st, &sim.terrain_overrides, &goals, mt, true, None);
             }
             goal_maps[mt] = Some(m);
         }
         if want_rec_maps && rec_maps[mt].is_none() && !safe_rec.is_empty() {
-            rec_maps[mt] = Some(distance_map_to(st, &safe_rec, mt, false, None));
+            rec_maps[mt] = Some(distance_map_to_with_overrides(st, &sim.terrain_overrides, &safe_rec, mt, false, None));
         }
     }
 
@@ -1792,7 +1873,7 @@ pub fn generate_seed_plan_with_escape(
                 let eu = &sim.units[es as usize];
                 if manhattan(lu.x as usize, lu.y as usize, eu.x as usize, eu.y as usize) <= l_mp + 1 {
                     let eo = sim.officer_of(es);
-                    let dmg = physical_damage(l_atk, defence_power(eo, eu.morale, &st.items), lo.cls, eo.cls, st.terrain_at(eu.x as usize, eu.y as usize), eo.hp, false);
+                    let dmg = physical_damage(l_atk, defence_power(eo, eu.morale, &st.items), lo.cls, eo.cls, sim.terrain_at(st, eu.x as usize, eu.y as usize), eo.hp, false);
                     if dmg >= eo.hp {
                         // Only promote VIP turn order if an adjacent tile has ZERO remaining threats after kill!
                         for dir in 0..4usize {

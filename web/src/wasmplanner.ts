@@ -287,6 +287,30 @@ export function encodePlannerInput(
   }
   w.u16(exitActorMask);
 
+  // Forward Model v2 extension (magic 0x5646): exact MAP_CHIP switch terrain overrides & per-ambush spawn coords
+  w.u16(0x5646);
+  const trN = Math.min(255, ctx.treasures.length);
+  for (let i = 0; i < trN; i++) {
+    const chips = ctx.treasures[i].mapChips?.slice(0, 32) ?? [];
+    w.u8(chips.length);
+    for (const ch of chips) {
+      w.u8(ch.x);
+      w.u8(ch.y);
+      w.u8(ch.terrain);
+    }
+  }
+  const ambN = Math.min(255, ctx.ambushList.length);
+  for (let i = 0; i < ambN; i++) {
+    const az = ctx.ambushList[i];
+    w.u8(Math.min(255, az.spawnCount ?? 4));
+    const coords = az.spawnCoords?.slice(0, 64) ?? [];
+    w.u8(coords.length);
+    for (const [cx, cy] of coords) {
+      w.u8(cx);
+      w.u8(cy);
+    }
+  }
+
   return { bytes: w.finish(), officerNames };
 }
 
@@ -320,7 +344,7 @@ function formatActionText(bs: BattleState, a: Omit<DirectAction, 'text'>, names:
 }
 
 const PHASE_NAMES: DirectPhase[] = ['COMBAT', 'FINISH', 'FARM', 'ESCAPE'];
-const STYLE_LABELS = ['지형방어·각개격파', '교전·집중격파', '단독유인·안전방어', '마무리·보스집중', '안전육성·경험치', '탈출돌파', '재정비·회복후퇴'];
+const STYLE_LABELS = ['지형방어·각개격파', '교전·집중격파', '단독유인·안전방어', '마무리·보스집중', '안전육성·경험치', '탈출돌파', '재정비·회복후퇴', '지형거점·병목방어', '분산집결·주군호위'];
 const MACRO_TAGS = ['', ' · 거시:보스돌파', ' · 거시:탈출'];
 
 /** Runs the Rust/WASM Method 2 + Phase 3 planner synchronously. Returns null if WASM not yet loaded. */

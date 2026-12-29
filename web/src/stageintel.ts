@@ -96,6 +96,8 @@ export interface MapSwitchObjective {
   y1: number;
   x2: number;
   y2: number;
+  /** Exact terrain tiles modified when MAP_CHIP fires (DS:0x4ff5 table). */
+  mapChips?: { x: number; y: number; terrain: number }[];
 }
 
 export interface StageIntel {
@@ -751,7 +753,18 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
           const key = `${r.p1}:${tx1},${ty1},${tx2},${ty2}`;
           if (!seenSwitches.has(key)) {
             seenSwitches.add(key);
-            mapSwitches.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2 });
+            const MAP_CHIP_TERRAIN = [19, 10, 0, 3, 4, 8];
+            const mapChips = cmds
+              .filter((c): c is Extract<Command, { name: 'MAP_CHIP' }> => c.name === 'MAP_CHIP')
+              .map((c) => {
+                const k = c.c & 0x7f;
+                const terrain =
+                  k === 2
+                    ? (c.c & 1 ? 4 : 0)
+                    : (MAP_CHIP_TERRAIN[k + (c.c & 1 ? 0 : 2)] ?? 0);
+                return { x: c.a, y: c.b, terrain };
+              });
+            mapSwitches.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2, mapChips });
           }
         }
       }

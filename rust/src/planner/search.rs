@@ -1,16 +1,38 @@
-//! Method 2 + Phase 3 Rust Search Engine:
-//!   Stage 0: Full-battle reinforcement-aware macro playout (< 0.5ms)
+//! Method 2 + Option 2 Rust Search Engine:
+//!   Stage 0: Full-battle (up to 50 turns!) reinforcement/ambush/switch-aware macro playout
 //!   Stage 1: Multi-turn real-engine lookahead over clean diverse styles
-//!   Stage 2: TRUE Unit-Level Coordinate Ascent / Iterative Best-Response directly on MAIN.EXE!
-//!   Stage 3: 7-to-11 Seed Closed-Loop Monte Carlo CVaR Verification + Phase 3 NNUE Leaf Value!
+//!   Stage 2: Multi-turn (depth>=2 ALL units, depth=3 VIP) Unit-Level Coordinate Ascent on MAIN.EXE!
+//!   Stage 3: 7-Seed Tactical Crit Safety + 5-to-7 Seed FULL-BATTLE (up to 50 turns!) Playout Evaluation!
 
 use crate::engine::ai::*;
 use crate::engine::types::*;
 use crate::planner::candidates::*;
 use crate::planner::context::*;
 use crate::planner::nnue;
+use crate::planner::playout::*;
 use crate::planner::roles::*;
 use crate::planner::sim::*;
+
+/// Maps a PolicyStyle + escape flank flag to the matching full-battle PlayoutMode.
+#[inline]
+fn style_to_playout_mode(style: PolicyStyle, escape_committed: bool, flank_escape: bool, boss_rush: bool) -> PlayoutMode {
+    if escape_committed || style == PolicyStyle::Escape {
+        return if flank_escape {
+            PlayoutMode::EscapeFlank
+        } else {
+            PlayoutMode::EscapeDirect
+        };
+    }
+    if boss_rush || style == PolicyStyle::BossStrike {
+        return PlayoutMode::BossRush;
+    }
+    match style {
+        PolicyStyle::BaitSafe | PolicyStyle::RegroupHeal => PlayoutMode::Defense,
+        PolicyStyle::ChokeHold => PlayoutMode::ChokeHold,
+        PolicyStyle::RegroupVip => PlayoutMode::Regroup,
+        _ => PlayoutMode::Combat,
+    }
+}
 
 /// Evaluates a rollout leaf combining Lexicographic score + Phase 3 NNUE long-horizon value!
 #[inline]
@@ -30,83 +52,59 @@ fn eval_leaf(
     sc
 }
 
-/// Runs a fast unbranched full-battle macro playout (up to `max_turns` turns) including reinforcements!
-fn run_macro_playout(
+/// Runs a 2-seed full-battle playout (ALL the way to `max_turns`, up to 50 turns!) for Stage 0 macro evaluation.
+struct MacroSummary {
+    wins: u8,
+    non_exit_wins: u8,
+    vip_deaths: u8,
+    avg_deaths: f32,
+    max_esc_prog: i32,
+    avg_exp: f32,
+}
+
+fn eval_macro_mode_2seed(
+    root: &RolloutState,
     inp: &PlannerInput,
     ctx: &BattleCtx,
-    mode: u8, // 0=COMBAT, 1=DEFENSE, 2=BOSS_RUSH, 3=ESCAPE, 4=FIGHT_ESCAPE
+    mode: PlayoutMode,
     max_turns: usize,
     seed: u32,
     sc_buf: &mut AiScratch,
+    ws: &mut PlayoutWorkspace,
     sims_run: &mut u32,
-) -> (bool, bool, bool, u8, u32, i32, i32) {
-    let mut state = RolloutState::from_root(inp.sim.clone(), ctx);
-    let mut spawned = [false; 64];
-    let mut max_esc_prog = 0i32;
-
-    for step in 0..max_turns {
-        let sim_turn_1 = (inp.turn as usize) + 1 + step;
-        for (ri, rein) in inp.turn_reinforcements.iter().enumerate() {
-            if ri < 64 && !spawned[ri] && (rein.turn as usize) == sim_turn_1 {
-                spawned[ri] = true;
-                inject_reinforcements(&inp.st, &mut state.sim, rein);
+) -> MacroSummary {
+    let seeds = [seed, seed.wrapping_add(131_071)];
+    let mut wins = 0u8;
+    let mut non_exit_wins = 0u8;
+    let mut vip_deaths = 0u8;
+    let mut dead_sum = 0u32;
+    let mut max_esc = 0i32;
+    let mut exp_sum = 0.0f32;
+    for &sd in &seeds {
+        let r = run_full_battle_playout(root, None, inp, ctx, mode, max_turns, sd, sc_buf, ws, sims_run);
+        if r.won {
+            wins += 1;
+            if !r.won_by_early_exit {
+                non_exit_wins += 1;
             }
         }
-        let cur_ours = get_actable_ours(&inp.st, &state.sim).len();
-        let cur_foes = get_alive_enemies(&state.sim).len();
-        if cur_ours == 0 || cur_foes == 0 {
-            break;
+        if r.vip_dead {
+            vip_deaths += 1;
         }
-        let (style, flank_esc) = match mode {
-            3 => (PolicyStyle::Escape, true),
-            5 => (PolicyStyle::Escape, false),
-            4 => if step < 2 { (PolicyStyle::Phalanx, true) } else { (PolicyStyle::Escape, true) },
-            2 => if ctx.boss_slot != NONE && state.sim.units[ctx.boss_slot as usize].status == status::FIELD {
-                (PolicyStyle::BossStrike, true)
-            } else {
-                (PolicyStyle::Assault, true)
-            },
-            1 => {
-                if cur_foes >= cur_ours + 3 {
-                    (PolicyStyle::BaitSafe, true)
-                } else {
-                    (PolicyStyle::Phalanx, true)
-                }
-            }
-            _ => {
-                let rem_left = (ctx.rem_turns - step as i32).max(1);
-                if ctx.boss_slot != NONE && !inp.rout_victory_only && (rem_left <= ctx.finish_buffer + 2 || cur_foes <= 2) {
-                    (PolicyStyle::BossStrike, true)
-                } else if cur_foes > cur_ours + 2 {
-                    (PolicyStyle::Phalanx, true)
-                } else {
-                    (PolicyStyle::Assault, true)
-                }
-            }
-        };
-        let plan = generate_seed_plan_with_escape(inp, &state.sim, ctx, style, sc_buf, flank_esc);
-        if plan.is_empty() {
-            break;
+        dead_sum += r.ally_deaths;
+        if r.max_escape_progress > max_esc {
+            max_esc = r.max_escape_progress;
         }
-        state = step_full_turn(&state, &plan, inp, ctx, sc_buf, seed.wrapping_add(((step + 1) as u32) * 733));
-        *sims_run += 1;
-        if state.escape_progress > max_esc_prog {
-            max_esc_prog = state.escape_progress;
-        }
-        if state.won_turn > 0 || state.vip_dead_turn > 0 {
-            break;
-        }
+        exp_sum += r.weighted_exp;
     }
-
-    (
-        state.won_turn > 0 && state.vip_dead_turn == 0,
-        state.won_by_early_exit,
-        state.vip_dead_turn > 0,
-        state.won_turn,
-        state.dead_ally_mask.count_ones(),
-        max_esc_prog,
-        state.weighted_exp_gained as i32,
-    )
+    MacroSummary {
+        wins,
+        non_exit_wins,
+        vip_deaths,
+        avg_deaths: (dead_sum as f32) * 0.5,
+        max_esc_prog: max_esc,
+        avg_exp: exp_sum * 0.5,
+    }
 }
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -114,11 +112,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// Packed (map_id: u16 << 16 | last_turn: u16) for zero-unsafe sticky escape hysteresis.
 static LAST_ESCAPE_LOCK: AtomicU32 = AtomicU32::new(0xffff_ffff);
 
-/// Stage 0: Full-battle reinforcement-aware macro strategic directive.
+/// Stage 0: TRUE Full-Battle (up to 50 turns!) reinforcement/ambush/switch-aware macro strategic directive.
 fn decide_macro_directive(
+    root: &RolloutState,
     inp: &PlannerInput,
     ctx: &BattleCtx,
     sc_buf: &mut AiScratch,
+    ws: &mut PlayoutWorkspace,
     sims_run: &mut u32,
 ) -> MacroDirective {
     if inp.preferred_victory == 1 && ctx.escape_reachable {
@@ -151,68 +151,56 @@ fn decide_macro_directive(
     let has_rein = !inp.turn_reinforcements.is_empty();
     let has_boss_risk = ctx.boss_slot != NONE
         && !inp.rout_victory_only
-        && (ctx.rem_turns <= ctx.finish_buffer + 9
+        && (ctx.rem_turns <= ctx.finish_buffer + 12
             || ctx.pace_tight
-            || (ctx.nearby_charging_enemies == 0 && ctx.pace_ratio >= 0.56))
-        && (ctx.init_enemy_count <= 11 || ctx.pace_ratio >= 0.62);
+            || (ctx.nearby_charging_enemies == 0 && ctx.pace_ratio >= 0.50))
+        && (ctx.init_enemy_count <= 14 || ctx.pace_ratio >= 0.56);
 
     if !ctx.escape_reachable && !has_rein && !has_boss_risk {
         return MacroDirective::Combat;
     }
 
-    let max_turns = (ctx.rem_turns as usize).clamp(2, 16);
+    // TRUE Full-Battle Horizon: simulate ALL remaining turns (up to 50 turns, ZERO 16-turn truncation!)
+    let max_turns = (ctx.rem_turns as usize).clamp(2, 50);
     let seed = 54321u32.wrapping_add((inp.turn as u32) * 67);
 
-    let (c_won, _, c_vip_dead, _, c_dead, _, _) =
-        run_macro_playout(inp, ctx, 0, max_turns, seed, sc_buf, sims_run);
+    let c_res = eval_macro_mode_2seed(root, inp, ctx, PlayoutMode::Combat, max_turns, seed, sc_buf, ws, sims_run);
+    let combat_hopeless = c_res.vip_deaths >= 2 || (c_res.non_exit_wins == 0 && (c_res.vip_deaths >= 1 || c_res.avg_deaths >= 3.0));
 
-    let combat_hopeless = c_vip_dead || (!c_won && c_dead >= 3);
-    let mut d_vip_dead = c_vip_dead;
-    let mut d_hopeless = combat_hopeless;
-    if combat_hopeless && ctx.escape_reachable {
-        let (dw, _, dv, _, dd, _, _) =
-            run_macro_playout(inp, ctx, 1, max_turns, seed.wrapping_add(19), sc_buf, sims_run);
-        d_vip_dead = dv;
-        d_hopeless = dv || (!dw && dd >= 3);
-    }
+    let d_res = if c_res.non_exit_wins < 2 && ctx.escape_reachable {
+        eval_macro_mode_2seed(root, inp, ctx, PlayoutMode::Defense, max_turns, seed.wrapping_add(19), sc_buf, ws, sims_run)
+    } else {
+        MacroSummary {
+            wins: c_res.wins,
+            non_exit_wins: c_res.non_exit_wins,
+            vip_deaths: c_res.vip_deaths,
+            avg_deaths: c_res.avg_deaths,
+            max_esc_prog: c_res.max_esc_prog,
+            avg_exp: c_res.avg_exp,
+        }
+    };
+    let d_hopeless = d_res.vip_deaths >= 2 || (d_res.non_exit_wins == 0 && (d_res.vip_deaths >= 1 || d_res.avg_deaths >= 3.0));
 
     let zero_items = ctx.total_team_hp_items == 0;
     let outnumbered = projected >= (if inp.rout_victory_only { 12 } else { 18 }).max(((our_cnt * 11) + 4) / 5);
-    let has_beans = ctx.total_team_hp_items >= 4;
-    let all_combat_hopeless =
-        ((c_vip_dead && d_vip_dead) && (!has_beans || outnumbered || (our_cnt <= 2 && ctx.init_enemy_count >= 5)))
-            || (outnumbered && combat_hopeless && d_hopeless)
-            || (zero_items && !c_won && combat_hopeless && d_hopeless && projected >= our_cnt + 3);
+    let no_combat_win = c_res.non_exit_wins == 0 && d_res.non_exit_wins == 0;
+    let all_combat_hopeless = (combat_hopeless && d_hopeless)
+        || (no_combat_win && (outnumbered || zero_items || ctx.rem_turns <= 18));
 
-    if ctx.escape_reachable
-        && (all_combat_hopeless
-            || (inp.rout_victory_only && outnumbered && (!c_won || c_vip_dead)))
-    {
-        let esc_turns = ((ctx.escape_turns_needed as usize) + 6).max(max_turns).min(22);
-        let (_, mut e_exit, mut e_vip_dead, _, mut e_dead, mut e_prog, mut e_exp) =
-            run_macro_playout(inp, ctx, 3, esc_turns, seed, sc_buf, sims_run);
-        let mut escape_viable = (!e_vip_dead && (e_exit || e_prog >= 1))
-            || (outnumbered && (c_vip_dead || inp.rout_victory_only) && e_prog >= 2);
-        if !escape_viable {
-            let (_, d_exit, d_vdead, _, d_dead, d_prog, d_exp) =
-                run_macro_playout(inp, ctx, 5, esc_turns, seed, sc_buf, sims_run);
-            escape_viable = (!d_vdead && (d_exit || d_prog >= 1))
-                || (outnumbered && (c_vip_dead || inp.rout_victory_only) && d_prog >= 2);
-            if escape_viable {
-                e_exit = d_exit;
-                e_vip_dead = d_vdead;
-                e_dead = d_dead;
-                e_prog = d_prog;
-                e_exp = d_exp;
-            }
+    if ctx.escape_reachable && all_combat_hopeless {
+        let mut e_res = eval_macro_mode_2seed(root, inp, ctx, PlayoutMode::EscapeFlank, max_turns, seed, sc_buf, ws, sims_run);
+        let d_esc = eval_macro_mode_2seed(root, inp, ctx, PlayoutMode::EscapeDirect, max_turns, seed, sc_buf, ws, sims_run);
+        if d_esc.wins > e_res.wins || (d_esc.wins == e_res.wins && d_esc.vip_deaths < e_res.vip_deaths) {
+            e_res = d_esc;
         }
-        let _ = (e_exit, e_vip_dead, e_prog);
+        let escape_viable = e_res.wins > 0
+            || (e_res.vip_deaths < c_res.vip_deaths.min(d_res.vip_deaths) && e_res.max_esc_prog >= 2)
+            || (outnumbered && e_res.vip_deaths == 0 && e_res.max_esc_prog >= 2);
         if escape_viable {
             let next_rein = inp.turn_reinforcements.first().map_or(999i32, |r| r.turn as i32);
             if has_rein && next_rein - (inp.turn as i32) >= 3 && ctx.rem_turns >= ctx.escape_turns_needed + 6 {
-                let (fe_won, _, fe_vip_dead, _, fe_dead, _, fe_exp) =
-                    run_macro_playout(inp, ctx, 4, esc_turns, seed, sc_buf, sims_run);
-                if fe_won && !fe_vip_dead && fe_dead <= e_dead && fe_exp >= e_exp + 60 {
+                let fe = eval_macro_mode_2seed(root, inp, ctx, PlayoutMode::FightThenEscape, max_turns, seed, sc_buf, ws, sims_run);
+                if fe.wins >= e_res.wins && fe.vip_deaths == 0 && fe.avg_deaths <= e_res.avg_deaths && fe.avg_exp >= e_res.avg_exp + 60.0 {
                     return MacroDirective::Combat;
                 }
             }
@@ -221,11 +209,10 @@ fn decide_macro_directive(
         }
     }
 
-    if has_boss_risk && !c_won {
-        let (b_won, _, b_vip_dead, _, b_dead, _, _) =
-            run_macro_playout(inp, ctx, 2, max_turns, seed, sc_buf, sims_run);
-        let max_b_dead = (our_cnt / 4).max(1) as u32;
-        if b_won && !b_vip_dead && b_dead <= max_b_dead && !ctx.safe_farm_allowed {
+    if has_boss_risk && c_res.non_exit_wins < 2 {
+        let b_res = eval_macro_mode_2seed(root, inp, ctx, PlayoutMode::BossRush, max_turns, seed, sc_buf, ws, sims_run);
+        let max_b_dead = (our_cnt / 4).max(1) as f32;
+        if b_res.wins > c_res.non_exit_wins && b_res.vip_deaths == 0 && b_res.avg_deaths <= max_b_dead && !ctx.safe_farm_allowed {
             return MacroDirective::BossRush;
         }
     }
@@ -328,10 +315,11 @@ fn eval_plan_lookahead(
     (sc, node)
 }
 
-/// Stage 2 (THE METHOD 2 ENGINE): Unit-level Coordinate Ascent / Iterative Best Response directly
-/// evaluated through the real `MAIN.EXE` turn simulator!
-/// Tests each unit's top-K diverse legal candidates (respecting vacate-chains via `resolve_execution_order`),
-/// evaluates VIP moves with 2-turn closed-loop lookahead (anti-corner-trap/encirclement), and keeps every proven gain!
+/// Stage 2 (THE METHOD 2 ENGINE — ZERO 1-TURN MYOPIA!): Unit-level Coordinate Ascent / Iterative Best Response
+/// directly evaluated through the real `MAIN.EXE` turn simulator!
+/// Evaluates EVERY non-VIP unit at `depth = 2` (exact Turn 1 + fast exact-physics Turn 2) and VIP at `depth = 3`
+/// so 2-turn setups, gate switches, encirclements, and counter-charges are seen by EVERY unit!
+#[allow(clippy::too_many_arguments)]
 fn run_coordinate_ascent(
     root: &RolloutState,
     init_plan: &[DirectAction],
@@ -345,6 +333,7 @@ fn run_coordinate_ascent(
     seeds: &[u32],
     rounds: usize,
     sc_buf: &mut AiScratch,
+    ws: &mut PlayoutWorkspace,
     sims_run: &mut u32,
 ) -> (Vec<DirectAction>, f64) {
     let st = &inp.st;
@@ -354,6 +343,23 @@ fn run_coordinate_ascent(
     // Precompute per-unit diverse candidates K=7 once from root state
     let goals: Vec<(usize, usize)> = if escape_committed && !inp.escape_coords.is_empty() {
         inp.escape_coords.iter().map(|&(x, y)| (x as usize, y as usize)).collect()
+    } else if style == PolicyStyle::RegroupVip
+        && ctx.leader_slot != NONE
+        && root.sim.units[ctx.leader_slot as usize].status == status::FIELD
+    {
+        let lu = &root.sim.units[ctx.leader_slot as usize];
+        vec![(lu.x as usize, lu.y as usize)]
+    } else if style == PolicyStyle::ChokeHold && !ctx.choke_coords.is_empty() {
+        let mut safe_chokes: Vec<(usize, usize)> = ctx
+            .choke_coords
+            .iter()
+            .copied()
+            .filter(|&(cx, cy)| tm.cell_enemy_count[cy * st.width + cx] <= 2)
+            .collect();
+        if safe_chokes.is_empty() {
+            safe_chokes = ctx.choke_coords.clone();
+        }
+        safe_chokes
     } else if (boss_rush || style == PolicyStyle::BossStrike) && ctx.boss_slot != NONE && root.sim.units[ctx.boss_slot as usize].status == status::FIELD {
         let bu = &root.sim.units[ctx.boss_slot as usize];
         vec![(bu.x as usize, bu.y as usize)]
@@ -369,10 +375,10 @@ fn run_coordinate_ascent(
     for a in init_plan {
         let mt = root.sim.move_type_of(&root.sim.units[a.slot as usize]);
         if goal_maps[mt].is_none() && !goals.is_empty() {
-            let mut m = distance_map_to(st, &goals, mt, false, vip_escape_extra.as_deref());
+            let mut m = distance_map_to_with_overrides(st, &root.sim.terrain_overrides, &goals, mt, false, vip_escape_extra.as_deref());
             let u = &root.sim.units[a.slot as usize];
             if m[u.y as usize * st.width + u.x as usize] == 0xffff {
-                m = distance_map_to(st, &goals, mt, true, vip_escape_extra.as_deref());
+                m = distance_map_to_with_overrides(st, &root.sim.terrain_overrides, &goals, mt, true, vip_escape_extra.as_deref());
             }
             goal_maps[mt] = Some(m);
         }
@@ -398,7 +404,7 @@ fn run_coordinate_ascent(
             for a in init_plan {
                 let mt = root.sim.move_type_of(&root.sim.units[a.slot as usize]);
                 if rec_maps[mt].is_none() {
-                    rec_maps[mt] = Some(distance_map_to(st, &safe_rec, mt, false, None));
+                    rec_maps[mt] = Some(distance_map_to_with_overrides(st, &root.sim.terrain_overrides, &safe_rec, mt, false, None));
                 }
             }
         }
@@ -429,7 +435,7 @@ fn run_coordinate_ascent(
         }
         if switch_slot != NONE {
             let mt = root.sim.move_type_of(&root.sim.units[switch_slot as usize]);
-            switch_dist_map = Some(distance_map_to(st, &[(swx, swy)], mt, false, None));
+            switch_dist_map = Some(distance_map_to_with_overrides(st, &root.sim.terrain_overrides, &[(swx, swy)], mt, false, None));
         }
     }
 
@@ -513,8 +519,10 @@ fn run_coordinate_ascent(
         if vip { 0u8 } else if cls == CLASS_BAND || cls == CLASS_SUPPLY { 2u8 } else { 1u8 }
     });
 
-    // Multi-seed fast evaluation helper (depth=2 for VIP moves to catch 2-turn corner-traps/swarms, depth=1 for rest)
-    let eval_plan_depth = |plan: &[DirectAction], depth: usize, sc_buf: &mut AiScratch, sims_run: &mut u32| -> f64 {
+    let pmode = style_to_playout_mode(style, escape_committed, flank_escape, boss_rush);
+
+    // Multi-seed exact-Turn-1 + fast-exact-physics Turn 2..D evaluator (fixes 1-turn myopia for EVERY unit!)
+    let eval_plan_depth = |plan: &[DirectAction], depth: usize, sc_buf: &mut AiScratch, ws: &mut PlayoutWorkspace, sims_run: &mut u32| -> f64 {
         let mut sum = 0.0f64;
         let mut worst = f64::INFINITY;
         for &sd in seeds {
@@ -522,7 +530,7 @@ fn run_coordinate_ascent(
                 let node = step_full_turn(root, plan, inp, ctx, sc_buf, sd);
                 *sims_run += 1;
                 eval_leaf(&node, inp, ctx, escape_committed, safe_farm_mode, boss_rush)
-            } else {
+            } else if safe_farm_mode {
                 eval_plan_lookahead(
                     root,
                     plan,
@@ -538,6 +546,20 @@ fn run_coordinate_ascent(
                     sc_buf,
                     sims_run,
                 ).0
+            } else {
+                let (_, leaf) = run_full_battle_playout_with_state(
+                    root,
+                    Some(plan),
+                    inp,
+                    ctx,
+                    pmode,
+                    depth,
+                    sd,
+                    sc_buf,
+                    ws,
+                    sims_run,
+                );
+                eval_leaf(&leaf, inp, ctx, escape_committed, safe_farm_mode, boss_rush)
             };
             sum += sc;
             if sc < worst {
@@ -548,15 +570,12 @@ fn run_coordinate_ascent(
         mean * 0.65 + worst * 0.35
     };
 
+    // Depth >= 2 for EVERY non-VIP unit, Depth = 3 for VIP!
+    let unit_ca_depth = if ctx.rem_turns >= 2 { 2usize } else { 1usize };
+    let vip_ca_depth = if ctx.rem_turns >= 3 { 3usize } else { unit_ca_depth };
+
     let mut best_plan = init_plan.to_vec();
-    let mut best_score = eval_plan_depth(&best_plan, 1, sc_buf, sims_run);
-    let vip_ca_depth = if ctx.total_team_hp_items == 0 && ctx.rem_turns >= 3 && ctx.tracked_ours.len() <= 8 {
-        3usize
-    } else if ctx.rem_turns >= 2 {
-        2usize
-    } else {
-        1usize
-    };
+    let mut best_score = eval_plan_depth(&best_plan, unit_ca_depth, sc_buf, ws, sims_run);
 
     for _round in 0..rounds {
         let mut improved_any = false;
@@ -565,9 +584,9 @@ fn run_coordinate_ascent(
                 continue;
             };
             let is_vip_slot = ctx.is_vip(*slot);
-            let eval_d = if is_vip_slot { vip_ca_depth } else { 1 };
-            let baseline = if eval_d > 1 {
-                eval_plan_depth(&best_plan, eval_d, sc_buf, sims_run)
+            let eval_d = if is_vip_slot { vip_ca_depth } else { unit_ca_depth };
+            let baseline = if eval_d != unit_ca_depth {
+                eval_plan_depth(&best_plan, eval_d, sc_buf, ws, sims_run)
             } else {
                 best_score
             };
@@ -584,7 +603,7 @@ fn run_coordinate_ascent(
                 let Some(ordered) = resolve_execution_order(st, &root.sim, &trial) else {
                     continue;
                 };
-                let sc = eval_plan_depth(&ordered, eval_d, sc_buf, sims_run);
+                let sc = eval_plan_depth(&ordered, eval_d, sc_buf, ws, sims_run);
                 if sc > local_best_sc + 180.0 {
                     local_best_sc = sc;
                     local_best_plan = Some(ordered);
@@ -592,8 +611,8 @@ fn run_coordinate_ascent(
             }
             if let Some(p) = local_best_plan {
                 best_plan = p;
-                best_score = if eval_d > 1 {
-                    eval_plan_depth(&best_plan, 1, sc_buf, sims_run)
+                best_score = if eval_d != unit_ca_depth {
+                    eval_plan_depth(&best_plan, unit_ca_depth, sc_buf, ws, sims_run)
                 } else {
                     local_best_sc
                 };
@@ -605,15 +624,15 @@ fn run_coordinate_ascent(
         }
     }
 
-    // Emergency 2-Unit Joint Rescue if VIP still dies on Turn 1 OR Turn 2 in best_plan!
+    // Emergency 2-Unit Joint Rescue if VIP still dies on Turn 1..3 in best_plan!
     let mut rescue_score = if best_score < -5_000_000.0 {
         best_score
-    } else if vip_ca_depth >= 2 {
-        eval_plan_depth(&best_plan, 2, sc_buf, sims_run)
+    } else if vip_ca_depth > unit_ca_depth {
+        eval_plan_depth(&best_plan, vip_ca_depth, sc_buf, ws, sims_run)
     } else {
         best_score
     };
-    let rescue_d = if best_score < -5_000_000.0 { 1 } else { vip_ca_depth };
+    let rescue_d = if best_score < -5_000_000.0 { unit_ca_depth } else { vip_ca_depth };
     if rescue_score < -5_000_000.0 && ctx.leader_slot != NONE {
         if let Some(vip_pos_idx) = best_plan.iter().position(|a| a.slot == ctx.leader_slot) {
             if let Some((_, vip_cands)) = unit_cands.iter().find(|(s, _)| *s == ctx.leader_slot) {
@@ -635,7 +654,7 @@ fn run_coordinate_ascent(
                             let Some(ordered) = resolve_execution_order(st, &root.sim, &trial) else {
                                 continue;
                             };
-                            let sc = eval_plan_depth(&ordered, rescue_d, sc_buf, sims_run);
+                            let sc = eval_plan_depth(&ordered, rescue_d, sc_buf, ws, sims_run);
                             if sc > rescue_score + 100.0 {
                                 best_plan = ordered;
                                 rescue_score = sc;
@@ -766,9 +785,10 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     }
 
     let root = RolloutState::from_root(inp.sim.clone(), &ctx);
+    let mut ws = PlayoutWorkspace::new(st.width * st.height);
 
-    // Stage 0: Full-battle reinforcement-aware macro playout
-    let macro_dir = decide_macro_directive(inp, &ctx, &mut sc_buf, &mut sims_run);
+    // Stage 0: TRUE Full-Battle (up to 50 turns!) reinforcement/ambush/switch-aware macro playout
+    let macro_dir = decide_macro_directive(&root, inp, &ctx, &mut sc_buf, &mut ws, &mut sims_run);
     let boss_rush = macro_dir == MacroDirective::BossRush;
 
     // Build clean diverse seed portfolio
@@ -789,6 +809,15 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             || ctx.init_enemy_count <= 7)
     {
         styles.push(PolicyStyle::BossStrike);
+    }
+    if !ctx.choke_coords.is_empty()
+        && ctx.nearby_charging_enemies >= 2
+        && (ctx.total_team_hp_items == 0 || ctx.init_enemy_count >= ctx.tracked_ours.len() + 3)
+    {
+        styles.push(PolicyStyle::ChokeHold);
+    }
+    if ctx.split_army && macro_dir != MacroDirective::Escape {
+        styles.push(PolicyStyle::RegroupVip);
     }
     if ctx.safe_farm_allowed && macro_dir != MacroDirective::Escape && !boss_rush {
         styles.push(PolicyStyle::SafeFarm);
@@ -1028,9 +1057,19 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     let ca_rounds = if ctx.tracked_ours.len() <= 8 { 2 } else { 1 };
     let mut finalists: Vec<(PolicyStyle, bool, Vec<DirectAction>, f64)> = Vec::new();
 
-    for i in 0..candidates.len().min(3) {
+    for i in 0..candidates.len().min(4) {
         let (style, flank_esc, ref plan, sc, _) = candidates[i];
         finalists.push((style, flank_esc, plan.clone(), sc));
+    }
+    if !escape_committed
+        && !finalists.iter().any(|(s, _, _, _)| matches!(s, PolicyStyle::Assault | PolicyStyle::Phalanx | PolicyStyle::BossStrike))
+    {
+        if let Some((style, flank_esc, plan, sc, _)) = candidates
+            .iter()
+            .find(|(s, _, _, _, _)| matches!(s, PolicyStyle::Assault | PolicyStyle::Phalanx | PolicyStyle::BossStrike))
+        {
+            finalists.push((*style, *flank_esc, plan.clone(), *sc));
+        }
     }
     for i in 0..candidates.len().min(2) {
         let (style, flank_esc, ref plan, _, _) = candidates[i];
@@ -1048,6 +1087,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             &ca_seeds,
             ca_rounds,
             &mut sc_buf,
+            &mut ws,
             &mut sims_run,
         );
         if !finalists.iter().any(|(_, _, p, _)| p == &improved) {
@@ -1086,7 +1126,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         }
     }
 
-    // Stage 3: 7-to-11 Seed Closed-Loop Monte Carlo CVaR Verification blended with 3-4 Turn Lookahead
+    // Stage 3: 7-Seed Turn 1-2 Tactical Crit Safety + 5-to-7 Seed TRUE FULL-BATTLE (up to 50 turns!) Playout Evaluation!
     let t = inp.turn as u32;
     let seeds_7 = [
         98765u32.wrapping_add(t * 31),
@@ -1115,16 +1155,126 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     } else {
         2usize.min(lookahead_turns)
     };
+    let full_horizon = (ctx.rem_turns as usize).clamp(1, 50);
+    let has_untriggered_switch = inp.treasures.iter().any(|tr| tr.is_switch);
 
-    let mut best_idx = 0usize;
-    let mut best_final_sc = f64::NEG_INFINITY;
-    let mut best_v_dead = u32::MAX;
-    let mut best_exp = 0i32;
-    let mut best_win_pct = 50u8;
+    struct FinalistEval {
+        idx: usize,
+        full_score: f64,
+        mc_sc: f64,
+        v_dead: u32,
+        min_vhp: f32,
+        exp_g: i32,
+        win_pct: u8,
+        full_wins: u32,
+        full_seeds_run: u32,
+        full_non_exit_wins: u32,
+        full_vip_dead: u32,
+        full_vip_alive_turns_sum: u32,
+        full_ally_deaths: u32,
+        full_won_turn_sum: u32,
+        full_foe_hp_sum: f32,
+        full_foe_left_sum: usize,
+        full_ally_hp_sum: f32,
+        full_esc_dist_sum: u32,
+        full_switch_hits: u32,
+        full_exp_sum: f32,
+        tactical_sc: f64,
+    }
+
+    let compute_finalist_score = |fe: &FinalistEval, style: PolicyStyle, esc_comm: bool| -> f64 {
+        let k = (fe.full_seeds_run.max(1)) as f64;
+        let win_rate = (fe.full_wins as f64) / k;
+        let non_exit_rate = (fe.full_non_exit_wins as f64) / k;
+        let vip_surv_rate = (fe.full_seeds_run.saturating_sub(fe.full_vip_dead) as f64) / k;
+        let vip_horizon_ratio = (fe.full_vip_alive_turns_sum as f64) / (k * (full_horizon.max(1) as f64));
+        let avg_deaths = (fe.full_ally_deaths as f64) / k;
+        let avg_won_turn = if fe.full_wins > 0 {
+            (fe.full_won_turn_sum as f64) / (fe.full_wins as f64)
+        } else {
+            full_horizon as f64
+        };
+        let avg_foe_hp = (fe.full_foe_hp_sum as f64) / k;
+        let avg_foe_left = (fe.full_foe_left_sum as f64) / k;
+        let avg_ally_hp = (fe.full_ally_hp_sum as f64) / k;
+        let avg_esc_dist = (fe.full_esc_dist_sum as f64) / k;
+        let switch_rate = (fe.full_switch_hits as f64) / k;
+        let avg_full_exp = (fe.full_exp_sum as f64) / k;
+
+        // Tier 0A: Turn 1-2 Crit Safety (hard gate!)
+        if fe.v_dead > 0 {
+            return -5_000_000.0 * (fe.v_dead as f64)
+                + win_rate * 1_200_000.0
+                + vip_surv_rate * 500_000.0
+                + vip_horizon_ratio * 300_000.0
+                + fe.mc_sc * 0.25;
+        }
+
+        // Clean Lexicographic Hierarchy:
+        //   Tier 0B: Real 50-turn Full-Battle Win Rate (+2,400,000) — ALWAYS #1!
+        //   Tier 0C: When win_rate == 0:
+        //     - Active onslaught (charging enemies / escape): VIP survival (+950K) & capped-25t horizon (+850K) = +1.8M
+        //       strictly dominates chip damage (+380K) so survival/onslaught maps NEVER sacrifice VIP early!
+        //     - Passive garrison (0 charging enemies): real damage progress (+1,050K) dominates, and VIP survival
+        //       credit scales strictly with `damage_progress` (ZERO free bonus for 0-damage timeout stalling!).
+        let damage_progress = (1.0 - avg_foe_hp).clamp(0.0, 1.0);
+        let active_onslaught = esc_comm || ctx.nearby_charging_enemies > 0;
+        let horizon_cap = (full_horizon.min(25).max(1)) as f64;
+        let avg_vip_alive_turns = (fe.full_vip_alive_turns_sum as f64) / k;
+        let vip_horizon_capped = (avg_vip_alive_turns.min(horizon_cap)) / horizon_cap;
+
+        let mut sc = win_rate * 2_400_000.0;
+        if win_rate > 0.0 {
+            sc += vip_surv_rate * 450_000.0 + vip_horizon_ratio * 250_000.0;
+        } else if active_onslaught {
+            sc += vip_surv_rate * 950_000.0 + vip_horizon_capped * 850_000.0;
+        } else {
+            sc += damage_progress * (vip_surv_rate * 320_000.0 + vip_horizon_ratio * 180_000.0);
+        }
+        if esc_comm {
+            if avg_esc_dist < 500.0 {
+                sc -= avg_esc_dist * 38_000.0;
+            }
+        } else {
+            sc += non_exit_rate * 200_000.0;
+        }
+
+        // Tier 1: Real Full-Battle Enemy Damage, Ally Survival, Tempo, & Switch Progress!
+        let death_w = if win_rate > 0.0 || esc_comm { 65_000.0 } else { 26_000.0 };
+        sc -= avg_deaths * death_w;
+        let is_safe_farm = style == PolicyStyle::SafeFarm && !esc_comm && ctx.safe_farm_allowed;
+        if win_rate > 0.0 && !(is_safe_farm && win_rate >= 0.99 && ctx.rem_turns > 6) {
+            sc -= avg_won_turn * 1_600.0;
+        }
+        if win_rate < 0.99 && !esc_comm {
+            let dmg_w = if active_onslaught { 380_000.0 } else { 1_050_000.0 };
+            let left_w = if active_onslaught { 16_000.0 } else { 34_000.0 };
+            sc += damage_progress * dmg_w;
+            sc -= avg_foe_left * left_w;
+            sc += avg_ally_hp * 55_000.0;
+        }
+        if has_untriggered_switch {
+            sc += switch_rate * 160_000.0;
+        }
+
+        // Tier 2: Short-term Turn 1-4 Tactical Precision Tiebreaker
+        let tac_w = if win_rate > 0.0 { 0.35 } else { 0.65 };
+        sc += fe.tactical_sc * tac_w;
+
+        // Tier 3: Real Full-Battle EXP Growth (zero stalling because Tier 0B demands real wins!)
+        sc += avg_full_exp * 35.0;
+        if is_safe_farm && win_rate >= 0.99 && avg_deaths < 0.05 {
+            sc += (fe.exp_g as f64) * 60.0;
+        }
+        sc
+    };
+
+    let mut evals: Vec<FinalistEval> = Vec::with_capacity(finalists.len());
+    let base_playout_seeds = 5usize;
 
     for (idx, (style, flank_esc, plan, lookahead_sc)) in finalists.iter().enumerate() {
         let is_farm = *style == PolicyStyle::SafeFarm && !escape_committed;
-        let (mut mc_sc, mut v_dead, min_vhp, mut exp_g, mut wpct) = verify_multi_seed(
+        let (mut mc_sc, mut v_dead, min_vhp, mut exp_g, _) = verify_multi_seed(
             &root,
             plan,
             *style,
@@ -1158,21 +1308,141 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             mc_sc = res11.0;
             v_dead = res11.1;
             exp_g = res11.3;
-            wpct = res11.4;
         }
-        let blended = if v_dead > 0 {
+        let tactical_sc = if v_dead > 0 {
             mc_sc
         } else {
             (*lookahead_sc) * 0.45 + mc_sc * 0.55
         };
-        if blended > best_final_sc {
-            best_final_sc = blended;
-            best_idx = idx;
-            best_v_dead = v_dead;
-            best_exp = exp_g;
-            best_win_pct = wpct;
+
+        let mut fe = FinalistEval {
+            idx,
+            full_score: f64::NEG_INFINITY,
+            mc_sc,
+            v_dead,
+            min_vhp,
+            exp_g,
+            win_pct: 0,
+            full_wins: 0,
+            full_seeds_run: 0,
+            full_non_exit_wins: 0,
+            full_vip_dead: 0,
+            full_vip_alive_turns_sum: 0,
+            full_ally_deaths: 0,
+            full_won_turn_sum: 0,
+            full_foe_hp_sum: 0.0,
+            full_foe_left_sum: 0,
+            full_ally_hp_sum: 0.0,
+            full_esc_dist_sum: 0,
+            full_switch_hits: 0,
+            full_exp_sum: 0.0,
+            tactical_sc,
+        };
+
+        let pmode = style_to_playout_mode(*style, escape_committed, *flank_esc, boss_rush);
+        for &sd in &seeds_7[..base_playout_seeds] {
+            let r = run_full_battle_playout(
+                &root,
+                Some(plan),
+                inp,
+                &ctx,
+                pmode,
+                full_horizon,
+                sd,
+                &mut sc_buf,
+                &mut ws,
+                &mut sims_run,
+            );
+            fe.full_seeds_run += 1;
+            if r.won {
+                fe.full_wins += 1;
+                if !r.won_by_early_exit {
+                    fe.full_non_exit_wins += 1;
+                }
+                fe.full_won_turn_sum += r.won_turn as u32;
+            }
+            if r.vip_dead {
+                fe.full_vip_dead += 1;
+                fe.full_vip_alive_turns_sum += r.vip_dead_turn as u32;
+            } else {
+                fe.full_vip_alive_turns_sum += full_horizon as u32;
+            }
+            fe.full_ally_deaths += r.ally_deaths;
+            fe.full_foe_hp_sum += r.enemy_hp_ratio;
+            fe.full_foe_left_sum += r.enemies_left;
+            fe.full_ally_hp_sum += r.ally_hp_ratio;
+            fe.full_esc_dist_sum += (r.final_escape_dist.min(500)) as u32;
+            if r.switch_activated {
+                fe.full_switch_hits += 1;
+            }
+            fe.full_exp_sum += r.weighted_exp;
+        }
+        fe.full_score = compute_finalist_score(&fe, *style, escape_committed);
+        fe.win_pct = (((fe.full_wins as f32) / (fe.full_seeds_run.max(1) as f32)) * 100.0).round() as u8;
+        evals.push(fe);
+    }
+
+    // Statistical Tie-Breaker Upgrade: if top 2 finalists are close in win rate or VIP is in danger,
+    // extend BOTH top finalists from 5 -> 7 full-battle seeds!
+    evals.sort_by(|a, b| b.full_score.total_cmp(&a.full_score));
+    if evals.len() >= 2 {
+        let close_wins = evals[0].full_wins.abs_diff(evals[1].full_wins) <= 1;
+        let risky_vip = evals[0].min_vhp < 0.45 || evals[0].full_vip_dead > 0;
+        if close_wins || risky_vip {
+            for k in 0..2 {
+                let fidx = evals[k].idx;
+                let (style, flank_esc, ref plan, _) = finalists[fidx];
+                let pmode = style_to_playout_mode(style, escape_committed, flank_esc, boss_rush);
+                for &sd in &seeds_7[base_playout_seeds..] {
+                    let r = run_full_battle_playout(
+                        &root,
+                        Some(plan),
+                        inp,
+                        &ctx,
+                        pmode,
+                        full_horizon,
+                        sd,
+                        &mut sc_buf,
+                        &mut ws,
+                        &mut sims_run,
+                    );
+                    evals[k].full_seeds_run += 1;
+                    if r.won {
+                        evals[k].full_wins += 1;
+                        if !r.won_by_early_exit {
+                            evals[k].full_non_exit_wins += 1;
+                        }
+                        evals[k].full_won_turn_sum += r.won_turn as u32;
+                    }
+                    if r.vip_dead {
+                        evals[k].full_vip_dead += 1;
+                        evals[k].full_vip_alive_turns_sum += r.vip_dead_turn as u32;
+                    } else {
+                        evals[k].full_vip_alive_turns_sum += full_horizon as u32;
+                    }
+                    evals[k].full_ally_deaths += r.ally_deaths;
+                    evals[k].full_foe_hp_sum += r.enemy_hp_ratio;
+                    evals[k].full_foe_left_sum += r.enemies_left;
+                    evals[k].full_ally_hp_sum += r.ally_hp_ratio;
+                    evals[k].full_esc_dist_sum += (r.final_escape_dist.min(500)) as u32;
+                    if r.switch_activated {
+                        evals[k].full_switch_hits += 1;
+                    }
+                    evals[k].full_exp_sum += r.weighted_exp;
+                }
+                evals[k].full_score = compute_finalist_score(&evals[k], style, escape_committed);
+                evals[k].win_pct = (((evals[k].full_wins as f32) / (evals[k].full_seeds_run.max(1) as f32)) * 100.0).round() as u8;
+            }
+            evals.sort_by(|a, b| b.full_score.total_cmp(&a.full_score));
         }
     }
+
+    let best_eval = &evals[0];
+    let best_idx = best_eval.idx;
+    let mut best_final_sc = best_eval.mc_sc;
+    let mut best_v_dead = best_eval.v_dead;
+    let mut best_exp = best_eval.exp_g;
+    let mut best_win_pct = best_eval.win_pct;
 
     let (win_style, win_flank_esc, mut win_actions, _) = finalists.swap_remove(best_idx);
 
@@ -1312,7 +1582,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                     let occ = root.sim.unit_at[idx];
                     if occ != NONE && occ != vip_slot && side_of(occ) && plan_slots.contains(&occ) {
                         let (dmg, _, atk_c) = estimate_cell_damage(st, &root.sim, &tm, vip_slot, x, y, NONE);
-                        let tdef = terrain_defence(st.terrain[idx]) as f32;
+                        let tdef = terrain_defence(root.sim.terrain_idx(st, idx)) as f32;
                         let vsc = -(dmg as f32) - (atk_c as f32) * 600.0 + tdef * 12.0;
                         vacate_tiles.push((vsc, x, y, occ));
                     }

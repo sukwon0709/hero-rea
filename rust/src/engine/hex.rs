@@ -44,9 +44,43 @@ pub struct SimState {
     pub unit_at: Vec<u8>,
     pub rng: super::rules::Rng,
     pub weather: u8,
+    /// Dynamic MAP_CHIP terrain overrides (tile_idx, new_terrain); empty on 95%+ turns (0 heap allocs!).
+    pub terrain_overrides: Vec<(u16, u8)>,
 }
 
 impl SimState {
+    #[inline]
+    pub fn terrain_idx(&self, st: &StaticData, idx: usize) -> u8 {
+        if !self.terrain_overrides.is_empty() {
+            for &(ti, tv) in &self.terrain_overrides {
+                if ti as usize == idx {
+                    return tv;
+                }
+            }
+        }
+        st.terrain[idx]
+    }
+
+    #[inline]
+    pub fn terrain_at(&self, st: &StaticData, x: usize, y: usize) -> u8 {
+        self.terrain_idx(st, y * st.width + x)
+    }
+
+    #[inline]
+    pub fn set_terrain_override(&mut self, st: &StaticData, x: usize, y: usize, terr: u8) {
+        if x >= st.width || y >= st.height {
+            return;
+        }
+        let idx = (y * st.width + x) as u16;
+        for entry in &mut self.terrain_overrides {
+            if entry.0 == idx {
+                entry.1 = terr;
+                return;
+            }
+        }
+        self.terrain_overrides.push((idx, terr));
+    }
+
     #[inline]
     pub fn unit_at(&self, st: &StaticData, x: usize, y: usize) -> u8 {
         self.unit_at[y * st.width + x]
@@ -267,8 +301,121 @@ pub fn flood_move<F: FnMut(usize, usize)>(
             evaluate(sx, sy);
         }
     }
-    if move_cost(mt, st.terrain[sy * w + sx]) == 0xff {
+    if move_cost(mt, sim.terrain_idx(st, sy * w + sx)) == 0xff {
         return NONE;
+    }
+
+    const EMPTY: u16 = 0xffff;
+    const MAX_STACK_CELLS: usize = 2048;
+    let total_cells = w * h;
+
+    if total_cells <= MAX_STACK_CELLS && max_cost > 0 {
+        let mut head = [EMPTY; 256];
+        let mut next_node = [EMPTY; MAX_STACK_CELLS];
+        let mut cur_list = [0u16; 512];
+
+        let start_idx = (sy * w + sx) as u16;
+        head[0] = start_idx;
+        next_node[start_idx as usize] = EMPTY;
+
+        let mut d: u8 = 0;
+        loop {
+            if d >= max_cost {
+                return NONE;
+            }
+            // Drain bucket[d] and sort in ascending idx order to preserve 100% bit-exact row-major (y, x) visit order!
+            let mut cur_len = 0usize;
+            let mut cur = head[d as usize];
+            head[d as usize] = EMPTY;
+            while cur != EMPTY {
+                if cur_len < cur_list.len() {
+                    cur_list[cur_len] = cur;
+                    cur_len += 1;
+                }
+                cur = next_node[cur as usize];
+            }
+            if cur_len == 0 {
+                return NONE;
+            }
+            if cur_len > 1 {
+                // Fast insertion sort on tiny frontier (typically 4..32 cells)
+                for i in 1..cur_len {
+                    let key = cur_list[i];
+                    let mut j = i;
+                    while j > 0 && cur_list[j - 1] > key {
+                        cur_list[j] = cur_list[j - 1];
+                        j -= 1;
+                    }
+                    cur_list[j] = key;
+                }
+            }
+
+            let mut changed = false;
+            let mut next: u8 = 0xff;
+            for ci in 0..cur_len {
+                let idx = cur_list[ci] as usize;
+                let y = idx / w;
+                let x = idx - y * w;
+                if check_zoc && (x != sx || y != sy) && sim.enemy_adjacent(st, side, x, y) {
+                    continue;
+                }
+                for dir in 0..4usize {
+                    let (nx, ny, ni) = match dir {
+                        0 => {
+                            if y == 0 { continue; }
+                            (x, y - 1, idx - w)
+                        }
+                        1 => {
+                            if x + 1 >= w { continue; }
+                            (x + 1, y, idx + 1)
+                        }
+                        2 => {
+                            if y + 1 >= h { continue; }
+                            (x, y + 1, idx + w)
+                        }
+                        _ => {
+                            if x == 0 { continue; }
+                            (x - 1, y, idx - 1)
+                        }
+                    };
+                    if grid[ni] != NONE {
+                        continue;
+                    }
+                    let c = move_cost(mt, sim.terrain_idx(st, ni));
+                    if c == 0xff || (c as u16) + (d as u16) > (max_cost as u16) {
+                        continue;
+                    }
+                    let occ = sim.unit_at[ni];
+                    if occ != NONE && side_of(occ) != side {
+                        continue;
+                    }
+                    let nv = c + d;
+                    grid[ni] = nv;
+                    next_node[ni] = head[nv as usize];
+                    head[nv as usize] = ni as u16;
+                    changed = true;
+                    if nv < next {
+                        next = nv;
+                    }
+                    if find_foe {
+                        let foe = foe_map.unwrap()[ni];
+                        if foe != NONE && (sim.units[foe as usize].flags & unit_flag::VISIBLE) != 0 {
+                            return foe;
+                        }
+                    }
+                    if check_reach && nx == tx && ny == ty {
+                        return 1;
+                    }
+                    if do_eval {
+                        evaluate(nx, ny);
+                    }
+                }
+            }
+            d = next;
+            if !changed {
+                return NONE;
+            }
+        }
     }
 
     let mut d: u8 = 0;
@@ -317,7 +464,7 @@ pub fn flood_move<F: FnMut(usize, usize)>(
                     if grid[ni] != NONE {
                         continue;
                     }
-                    let c = move_cost(mt, st.terrain[ni]);
+                    let c = move_cost(mt, sim.terrain_idx(st, ni));
                     if c == 0xff || (c as u16) + (v as u16) > (max_cost as u16) {
                         continue;
                     }
@@ -395,7 +542,7 @@ pub fn walk_path(
             if g >= best_val {
                 continue;
             }
-            let c = move_cost(mt, st.terrain_at(nx, ny)) as i32;
+            let c = move_cost(mt, sim.terrain_at(st, nx, ny)) as i32;
             if c > left {
                 continue;
             }

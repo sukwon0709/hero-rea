@@ -849,7 +849,13 @@ export function buildBattleContext(
       const tx = Math.trunc((sw.x1 + sw.x2) / 2);
       const ty = Math.trunc((sw.y1 + sw.y2) / 2);
       if (tx >= 0 && ty >= 0 && tx < ai.width && ty < ai.height) {
-        treasures.push({ x: tx, y: ty, whoOfficer: sw.officer === 0x400 ? null : sw.officer, isSwitch: true });
+        treasures.push({
+          x: tx,
+          y: ty,
+          whoOfficer: sw.officer === 0x400 ? null : sw.officer,
+          isSwitch: true,
+          ...(sw.mapChips?.length ? { mapChips: sw.mapChips } : {}),
+        });
       }
     }
   }
@@ -864,7 +870,7 @@ export function buildBattleContext(
   }
 
   const ambushCells = new Set<number>();
-  const ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number }[] = [];
+  const ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number; spawnCount?: number; spawnCoords?: [number, number][] }[] = [];
   let ambushAreaSpawnCount = 0;
   const turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[] = [];
   const currentTurn1Based = bs.turn + 1;
@@ -879,7 +885,15 @@ export function buildBattleContext(
         continue;
       }
       if (az.kind !== 'area') continue;
-      ambushList.push({ officer: az.officer, x1: az.x1, y1: az.y1, x2: az.x2, y2: az.y2 });
+      ambushList.push({
+        officer: az.officer,
+        x1: az.x1,
+        y1: az.y1,
+        x2: az.x2,
+        y2: az.y2,
+        spawnCount: az.spawnCount || 4,
+        ...(az.spawnCoords?.length ? { spawnCoords: az.spawnCoords.slice() } : {}),
+      });
       ambushAreaSpawnCount += az.spawnCount || 4;
       for (let y = az.y1; y <= az.y2; y++) {
         for (let x = az.x1; x <= az.x2; x++) {

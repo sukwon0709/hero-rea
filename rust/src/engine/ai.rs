@@ -47,6 +47,12 @@ pub fn on_recovery_terrain(st: &StaticData, x: usize, y: usize) -> bool {
 }
 
 #[inline]
+pub fn on_recovery_terrain_sim(st: &StaticData, sim: &SimState, x: usize, y: usize) -> bool {
+    let t = sim.terrain_at(st, x, y);
+    t == TERRAIN_VILLAGE || t == TERRAIN_FORTRESS || t == TERRAIN_BARRACKS
+}
+
+#[inline]
 pub fn is_weak(sim: &SimState, u: &Unit) -> bool {
     let oid = u.officer as usize;
     if oid >= sim.officers.len() {
@@ -84,7 +90,7 @@ pub fn ai_prepare(st: &StaticData, sim: &SimState, sc: &mut AiScratch, slot: u8)
         for y in 0..st.height {
             let row = y * st.width;
             for x in 0..st.width {
-                if on_recovery_terrain(st, x, y) {
+                if on_recovery_terrain_sim(st, sim, x, y) {
                     sc.influence[row + x] = sc.influence[row + x].wrapping_add(50);
                 }
             }
@@ -101,7 +107,7 @@ pub fn spread_influence(st: &StaticData, sim: &SimState, sc: &mut AiScratch, v: 
         return;
     }
     let i = y * st.width + x;
-    if terrain_defence(st.terrain[i]) != 0xff && sc.influence[i] == 0 && sim.unit_at[i] == NONE {
+    if terrain_defence(sim.terrain_idx(st, i)) != 0xff && sc.influence[i] == 0 && sim.unit_at[i] == NONE {
         sc.influence[i] = sc.influence[i].wrapping_add(v as u8);
     }
     for dir in 0..4usize {
@@ -135,7 +141,7 @@ pub fn attack_score(st: &StaticData, sim: &SimState, slot: u8, t: u8) -> u16 {
     let mut dmg = 1i32;
     if (def >> 1) < atk {
         dmg = ((atk - (def >> 1))
-            * (100 - terrain_defence(st.terrain_at(tu.x as usize, tu.y as usize)) as i32))
+            * (100 - terrain_defence(sim.terrain_at(st, tu.x as usize, tu.y as usize)) as i32))
             / 100;
     }
     let mut bonus = (ou.hp as i32) / 6;
@@ -208,7 +214,7 @@ fn tactic_score(st: &StaticData, sim: &mut SimState, slot: u8, t: u8, ts: u8) ->
     let oc = *sim.officer_of(slot);
     let tu = sim.units[ts as usize];
     let ot = *sim.officer_of(ts);
-    let terr = st.terrain_at(tu.x as usize, tu.y as usize);
+    let terr = sim.terrain_at(st, tu.x as usize, tu.y as usize);
     let p = TACTIC_POWER[t as usize] as i32;
     let rain = WEATHER_TYPE[(sim.weather as usize).min(5)] == RAIN;
     if t <= 14 {
@@ -319,7 +325,7 @@ fn evaluate_cell(st: &StaticData, sim: &mut SimState, sc: &mut AiScratch, slot: 
             tac = best_tactic(st, sim, sc, slot, x, y);
             sc.influence[i] = sc.influence[i].wrapping_add(phys.max(tac));
         }
-        let def_bonus = (terrain_defence(st.terrain[i]) / 5).min(255 - sc.influence[i]);
+        let def_bonus = (terrain_defence(sim.terrain_idx(st, i)) / 5).min(255 - sc.influence[i]);
         sc.influence[i] += def_bonus;
         if own && sc.influence[i] < 255 {
             sc.influence[i] += 1;
@@ -369,24 +375,49 @@ fn evaluate_reachable(st: &StaticData, sim: &mut SimState, sc: &mut AiScratch, s
     if !scripted {
         evaluate_cell(st, sim, sc, slot, sx, sy);
     }
-    if move_cost(mt, st.terrain[sy * w + sx]) != 0xff {
-        let mut d: u8 = 0;
-        while d < max_cost {
-            let mut changed = false;
-            let mut next: u8 = 0xff;
-            let du = d as usize;
-            let min_y = sy.saturating_sub(du);
-            let max_y = (sy + du).min(h - 1);
-            let min_x = sx.saturating_sub(du);
-            let max_x = (sx + du).min(w - 1);
-            for y in min_y..=max_y {
-                let row = y * w;
-                for x in min_x..=max_x {
-                    let idx = row + x;
-                    let v = grid[idx];
-                    if v != d {
-                        continue;
+    if move_cost(mt, sim.terrain_idx(st, sy * w + sx)) != 0xff && max_cost > 0 {
+        const EMPTY: u16 = 0xffff;
+        const MAX_STACK_CELLS: usize = 2048;
+        if w * h <= MAX_STACK_CELLS {
+            let mut head = [EMPTY; 256];
+            let mut next_node = [EMPTY; MAX_STACK_CELLS];
+            let mut cur_list = [0u16; 256];
+            let start_idx = (sy * w + sx) as u16;
+            head[0] = start_idx;
+            next_node[start_idx as usize] = EMPTY;
+
+            let mut d: u8 = 0;
+            while d < max_cost {
+                let mut cur_len = 0usize;
+                let mut cur = head[d as usize];
+                head[d as usize] = EMPTY;
+                while cur != EMPTY {
+                    if cur_len < cur_list.len() {
+                        cur_list[cur_len] = cur;
+                        cur_len += 1;
                     }
+                    cur = next_node[cur as usize];
+                }
+                if cur_len == 0 {
+                    break;
+                }
+                if cur_len > 1 {
+                    for i in 1..cur_len {
+                        let key = cur_list[i];
+                        let mut j = i;
+                        while j > 0 && cur_list[j - 1] > key {
+                            cur_list[j] = cur_list[j - 1];
+                            j -= 1;
+                        }
+                        cur_list[j] = key;
+                    }
+                }
+                let mut changed = false;
+                let mut next: u8 = 0xff;
+                for ci in 0..cur_len {
+                    let idx = cur_list[ci] as usize;
+                    let y = idx / w;
+                    let x = idx - y * w;
                     if !scripted && (x != sx || y != sy) && sim.enemy_adjacent(st, side, x, y) {
                         continue;
                     }
@@ -400,16 +431,18 @@ fn evaluate_reachable(st: &StaticData, sim: &mut SimState, sc: &mut AiScratch, s
                         if grid[ni] != NONE {
                             continue;
                         }
-                        let c = move_cost(mt, st.terrain[ni]);
-                        if c == 0xff || (c as u16) + (v as u16) > (max_cost as u16) {
+                        let c = move_cost(mt, sim.terrain_idx(st, ni));
+                        if c == 0xff || (c as u16) + (d as u16) > (max_cost as u16) {
                             continue;
                         }
                         let occ = sim.unit_at[ni];
                         if occ != NONE && side_of(occ) != side {
                             continue;
                         }
-                        let nv = c + v;
+                        let nv = c + d;
                         grid[ni] = nv;
+                        next_node[ni] = head[nv as usize];
+                        head[nv as usize] = ni as u16;
                         changed = true;
                         if nv < next {
                             next = nv;
@@ -417,10 +450,64 @@ fn evaluate_reachable(st: &StaticData, sim: &mut SimState, sc: &mut AiScratch, s
                         evaluate_cell(st, sim, sc, slot, nx, ny);
                     }
                 }
+                d = next;
+                if !changed {
+                    break;
+                }
             }
-            d = next;
-            if !changed {
-                break;
+        } else {
+            let mut d: u8 = 0;
+            while d < max_cost {
+                let mut changed = false;
+                let mut next: u8 = 0xff;
+                let du = d as usize;
+                let min_y = sy.saturating_sub(du);
+                let max_y = (sy + du).min(h - 1);
+                let min_x = sx.saturating_sub(du);
+                let max_x = (sx + du).min(w - 1);
+                for y in min_y..=max_y {
+                    let row = y * w;
+                    for x in min_x..=max_x {
+                        let idx = row + x;
+                        let v = grid[idx];
+                        if v != d {
+                            continue;
+                        }
+                        if !scripted && (x != sx || y != sy) && sim.enemy_adjacent(st, side, x, y) {
+                            continue;
+                        }
+                        for dir in 0..4usize {
+                            let (nx, ny, ni) = match dir {
+                                0 => { if y == 0 { continue; } (x, y - 1, idx - w) }
+                                1 => { if x + 1 >= w { continue; } (x + 1, y, idx + 1) }
+                                2 => { if y + 1 >= h { continue; } (x, y + 1, idx + w) }
+                                _ => { if x == 0 { continue; } (x - 1, y, idx - 1) }
+                            };
+                            if grid[ni] != NONE {
+                                continue;
+                            }
+                            let c = move_cost(mt, sim.terrain_idx(st, ni));
+                            if c == 0xff || (c as u16) + (v as u16) > (max_cost as u16) {
+                                continue;
+                            }
+                            let occ = sim.unit_at[ni];
+                            if occ != NONE && side_of(occ) != side {
+                                continue;
+                            }
+                            let nv = c + v;
+                            grid[ni] = nv;
+                            changed = true;
+                            if nv < next {
+                                next = nv;
+                            }
+                            evaluate_cell(st, sim, sc, slot, nx, ny);
+                        }
+                    }
+                }
+                d = next;
+                if !changed {
+                    break;
+                }
             }
         }
     }
@@ -650,7 +737,7 @@ pub fn action_order(st: &StaticData, sim: &mut SimState, player_side: bool, out:
             }
             let u = &sim.units[i];
             let ok = match pass {
-                0 => (u.x as usize) < st.width && (u.y as usize) < st.height && on_recovery_terrain(st, u.x as usize, u.y as usize),
+                0 => (u.x as usize) < st.width && (u.y as usize) < st.height && on_recovery_terrain_sim(st, sim, u.x as usize, u.y as usize),
                 1 => is_weak(sim, u),
                 _ => true,
             };

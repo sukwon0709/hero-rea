@@ -104,6 +104,7 @@ export interface TreasureTarget {
   y: number;
   whoOfficer: number | null;
   isSwitch?: boolean;
+  mapChips?: { x: number; y: number; terrain: number }[];
 }
 
 export interface BattleContext {
@@ -154,7 +155,7 @@ export interface BattleContext {
   paceTight: boolean;
   avgSquadHpRatio: number;
   anyUnitCritical: boolean;
-  ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number }[];
+  ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number; spawnCount?: number; spawnCoords?: [number, number][] }[];
   ambushAreaSpawnCount: number;
   currentTurn1Based: number;
   turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[];

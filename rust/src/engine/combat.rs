@@ -68,7 +68,7 @@ pub fn fight(
     let a_morale = sim.units[a_idx].morale;
     let d_morale = sim.units[d_idx].morale;
     let hp = od_snap.hp;
-    let terrain = st.terrain_at(sim.units[d_idx].x as usize, sim.units[d_idx].y as usize);
+    let terrain = sim.terrain_at(st, sim.units[d_idx].x as usize, sim.units[d_idx].y as usize);
 
     // Archer volley RNG draws (1cb6:eab5)
     if kind == 1 && param != 7 && oa_snap.cls >= 3 && oa_snap.cls <= 5 {
@@ -220,7 +220,7 @@ pub fn cast_tactic(
         }
         let tx = sim.units[target as usize].x as usize;
         let ty = sim.units[target as usize].y as usize;
-        if !tactic_terrain_ok(e, st.terrain_at(tx, ty)) {
+        if !tactic_terrain_ok(e, sim.terrain_at(st, tx, ty)) {
             return (false, left);
         }
         let param = (e << 4) | p;
@@ -231,7 +231,7 @@ pub fn cast_tactic(
                 let Some((nx, ny)) = neighbour(st, tx, ty, dir) else {
                     continue;
                 };
-                if !tactic_terrain_ok(e, st.terrain_at(nx, ny)) {
+                if !tactic_terrain_ok(e, sim.terrain_at(st, nx, ny)) {
                     continue;
                 }
                 let v = sim.unit_at(st, nx, ny);
@@ -489,7 +489,7 @@ pub fn use_tactic_book_item(
     if !list[..n].contains(&target_slot) {
         return (false, left);
     }
-    let terr = st.terrain_at(tu.x as usize, tu.y as usize);
+    let terr = sim.terrain_at(st, tu.x as usize, tu.y as usize);
     if !tactic_terrain_ok(element, terr) {
         return (false, left);
     }
