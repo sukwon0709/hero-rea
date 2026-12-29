@@ -24,6 +24,8 @@ pub struct RolloutState {
     pub switch_activated: bool,
     pub treasure_collected: bool,
     pub ambush_popped: bool,
+    pub triggered_switch_mask: u32,
+    pub triggered_ambush_mask: u32,
     pub duel_bonus_exp: i32,
     pub enemies_killed: i32,
     pub enemy_hp_bars_removed: f32,
@@ -64,6 +66,8 @@ impl RolloutState {
             switch_activated: false,
             treasure_collected: false,
             ambush_popped: false,
+            triggered_switch_mask: 0,
+            triggered_ambush_mask: 0,
             duel_bonus_exp: 0,
             enemies_killed: 0,
             enemy_hp_bars_removed: 0.0,
@@ -113,7 +117,7 @@ fn run_side_turn_start(st: &StaticData, sim: &mut SimState, player_side: bool) {
         }
         let o_snap = sim.officers[oid];
         let terr = if on_field && (u.x as usize) < st.width && (u.y as usize) < st.height {
-            st.terrain_at(u.x as usize, u.y as usize)
+            sim.terrain_at(st, u.x as usize, u.y as usize)
         } else {
             0
         };
@@ -191,7 +195,7 @@ pub fn inject_reinforcements(st: &StaticData, sim: &mut SimState, rein: &ReinInf
                     if !st.in_bounds(nx, ny) {
                         continue;
                     }
-                    if move_cost(mt, st.terrain_at(nx as usize, ny as usize)) >= 100 {
+                    if move_cost(mt, sim.terrain_at(st, nx as usize, ny as usize)) >= 100 {
                         continue;
                     }
                     tiles.push((nx as usize, ny as usize));
@@ -257,111 +261,147 @@ pub fn inject_reinforcements(st: &StaticData, sim: &mut SimState, rein: &ReinInf
     }
 }
 
-/// Advances `parent` by EXACTLY 1 full MAIN.EXE turn (player actions -> NPCs -> enemy phase -> next regen).
-pub fn step_full_turn(
-    parent: &RolloutState,
-    actions: &[DirectAction],
+/// Executes a single player DirectAction on `next` in-place and fires all exact MAIN.EXE scenario triggers
+/// (escape exit, ambush spawn, MAP_CHIP switch, treasure, duel/defection, win/VIP-death).
+/// Returns `true` if the battle ended immediately (win or VIP death).
+pub fn apply_player_action_and_events(
+    next: &mut RolloutState,
+    act: &DirectAction,
     inp: &PlannerInput,
     ctx: &BattleCtx,
     sc: &mut AiScratch,
-    seed: u32,
-) -> RolloutState {
+) -> bool {
     let st = &inp.st;
-    let mut next = parent.clone();
-    next.sim.rng = Rng::new(seed);
-    next.depth = parent.depth.saturating_add(1);
     let depth = next.depth;
-
-    if next.won_turn > 0 || next.vip_dead_turn > 0 {
-        return next;
+    let s = act.slot;
+    if (s as usize) >= PLAYER_SLOTS || next.sim.units[s as usize].status != status::FIELD {
+        return false;
+    }
+    let pre_item = if act.kind == DirectKind::Item && act.id < 8 {
+        next.sim.officer_of(s).items[act.id as usize]
+    } else {
+        NONE
+    };
+    let (handled, left) = execute_direct_unit(st, &mut next.sim, sc, act);
+    if handled {
+        if act.kind == DirectKind::Item && pre_item != NONE {
+            if healing_item_spec(pre_item).is_some() {
+                next.items_used += 1;
+            } else if (0x22..=0x2a).contains(&pre_item) {
+                next.tactic_books_used += 1;
+            }
+        }
+        for &ls in left.as_slice() {
+            unit_leaves(st, &mut next.sim, ls);
+        }
     }
 
-    // 1) Execute player DirectActions in exact order
-    for act in actions {
-        let s = act.slot;
-        if (s as usize) >= PLAYER_SLOTS || next.sim.units[s as usize].status != status::FIELD {
-            continue;
-        }
-        let pre_item = if act.kind == DirectKind::Item && act.id < 8 {
-            next.sim.officer_of(s).items[act.id as usize]
-        } else {
-            NONE
-        };
-        let (handled, left) = execute_direct_unit(st, &mut next.sim, sc, act);
-        if handled {
-            if act.kind == DirectKind::Item && pre_item != NONE {
-                if healing_item_spec(pre_item).is_some() {
-                    next.items_used += 1;
-                } else if (0x22..=0x2a).contains(&pre_item) {
-                    next.tactic_books_used += 1;
-                }
-            }
-            for &ls in left.as_slice() {
-                unit_leaves(st, &mut next.sim, ls);
-            }
-        }
+    // Check scenario events after unit action (8ad2)
+    let u_now = next.sim.units[s as usize];
+    if u_now.status == status::FIELD {
+        let ux = u_now.x as usize;
+        let uy = u_now.y as usize;
+        let tidx = uy * st.width + ux;
 
-        // Check scenario events after unit action (8ad2)
-        let u_now = next.sim.units[s as usize];
-        if u_now.status == status::FIELD {
-            let ux = u_now.x as usize;
-            let uy = u_now.y as usize;
-            let tidx = uy * st.width + ux;
-
-            // Escape exit check
-            if ctx.escape_cells[tidx] && ctx.can_trigger_exit(inp, s) {
-                next.won_turn = depth;
-                next.won_by_early_exit = true;
-                break;
-            }
-            // Ambush check
-            if ctx.ambush_cells[tidx] {
-                next.ambush_popped = true;
-            }
-            // Treasure / Switch check
-            let oid = u_now.officer as usize;
-            let my_id = if oid < st.officer_ids.len() { st.officer_ids[oid] } else { oid as u16 };
-            for tr in &inp.treasures {
-                if tr.x == u_now.x && tr.y == u_now.y && (tr.who_officer == NONE_U16 || tr.who_officer == my_id) {
-                    if tr.is_switch {
-                        next.switch_activated = true;
-                    } else {
-                        next.treasure_collected = true;
-                    }
+        // Escape exit check
+        if ctx.escape_cells[tidx] && ctx.can_trigger_exit(inp, s) {
+            next.won_turn = depth;
+            next.won_by_early_exit = true;
+            return true;
+        }
+        let oid = u_now.officer as usize;
+        let my_id = if oid < st.officer_ids.len() { st.officer_ids[oid] } else { oid as u16 };
+        // Real Ambush check: actually spawn ambush enemies once when an eligible ally enters the ambush rectangle!
+        if ctx.ambush_cells[tidx] {
+            for (ai_idx, az) in inp.ambushes.iter().enumerate() {
+                if ai_idx >= 32 || ((next.triggered_ambush_mask >> ai_idx) & 1) != 0 {
+                    continue;
                 }
-            }
-            // Duel / Defection adjacency check
-            for d in &inp.duels {
-                if d.ally_slot == s && next.sim.units[d.enemy_slot as usize].status == status::FIELD {
-                    let eu = next.sim.units[d.enemy_slot as usize];
-                    if manhattan(ux, uy, eu.x as usize, eu.y as usize) == 1 {
-                        if d.is_defect {
-                            next.defect_triggered = true;
+                if u_now.x >= az.x1
+                    && u_now.x <= az.x2
+                    && u_now.y >= az.y1
+                    && u_now.y <= az.y2
+                    && (az.officer == NONE_U16 || az.officer == my_id)
+                {
+                    next.triggered_ambush_mask |= 1u32 << ai_idx;
+                    next.ambush_popped = true;
+                    if az.spawn_count > 0 {
+                        let fallback_coords = if az.spawn_coords.is_empty() {
+                            vec![((az.x1.saturating_add(az.x2)) / 2, (az.y1.saturating_add(az.y2)) / 2)]
                         } else {
-                            next.duel_triggered = true;
-                        }
-                        if d.gives_duel_exp {
-                            next.duel_bonus_exp += 100;
-                        }
-                        unit_leaves(st, &mut next.sim, d.enemy_slot);
-                        if d.ends_battle {
-                            next.won_turn = depth;
-                        }
+                            az.spawn_coords.clone()
+                        };
+                        let amb_rein = ReinInfo {
+                            turn: 0,
+                            spawn_count: az.spawn_count,
+                            spawn_coords: fallback_coords,
+                        };
+                        inject_reinforcements(st, &mut next.sim, &amb_rein);
                     }
                 }
             }
         }
-        if next.won_turn > 0 || check_combat_won(&next.sim, inp, ctx) {
-            if next.won_turn == 0 {
-                next.won_turn = depth;
+        // Real Treasure / MAP_CHIP Switch check: actually mutate sim.terrain_overrides to open castle gates / lower drawbridges!
+        for (ti_idx, tr) in inp.treasures.iter().enumerate() {
+            if tr.x == u_now.x && tr.y == u_now.y && (tr.who_officer == NONE_U16 || tr.who_officer == my_id) {
+                if tr.is_switch {
+                    next.switch_activated = true;
+                    if ti_idx < 32 && ((next.triggered_switch_mask >> ti_idx) & 1) == 0 {
+                        next.triggered_switch_mask |= 1u32 << ti_idx;
+                        for &(cx, cy, ct) in &tr.map_chips {
+                            next.sim.set_terrain_override(st, cx as usize, cy as usize, ct);
+                        }
+                    }
+                } else {
+                    next.treasure_collected = true;
+                }
             }
-            break;
         }
-        if check_vip_dead(&next.sim, ctx) {
-            next.vip_dead_turn = depth;
-            break;
+        // Duel / Defection adjacency check
+        for d in &inp.duels {
+            if d.ally_slot == s && next.sim.units[d.enemy_slot as usize].status == status::FIELD {
+                let eu = next.sim.units[d.enemy_slot as usize];
+                if manhattan(ux, uy, eu.x as usize, eu.y as usize) == 1 {
+                    if d.is_defect {
+                        next.defect_triggered = true;
+                    } else {
+                        next.duel_triggered = true;
+                    }
+                    if d.gives_duel_exp {
+                        next.duel_bonus_exp += 100;
+                    }
+                    unit_leaves(st, &mut next.sim, d.enemy_slot);
+                    if d.ends_battle {
+                        next.won_turn = depth;
+                    }
+                }
+            }
         }
     }
+    if next.won_turn > 0 || check_combat_won(&next.sim, inp, ctx) {
+        if next.won_turn == 0 {
+            next.won_turn = depth;
+        }
+        return true;
+    }
+    if check_vip_dead(&next.sim, ctx) {
+        next.vip_dead_turn = depth;
+        return true;
+    }
+    false
+}
+
+/// Runs NPCs, exact MAIN.EXE enemy turn start + AI phase, VIP/ally survival tracking, and next player turn regen.
+pub fn finish_turn_after_player(
+    next: &mut RolloutState,
+    pre_bhp: i32,
+    inp: &PlannerInput,
+    ctx: &BattleCtx,
+    sc: &mut AiScratch,
+    compute_metrics: bool,
+) {
+    let st = &inp.st;
+    let depth = next.depth;
 
     // 2) Allied non-controllable NPCs
     if next.won_turn == 0 && next.vip_dead_turn == 0 {
@@ -389,11 +429,6 @@ pub fn step_full_turn(
 
     // Record raw player-phase boss damage BEFORE enemy terrain regen (+20% HP/turn on castle/fort) erases chip hits!
     if ctx.boss_slot != NONE && ctx.init_boss_hp > 0 {
-        let pre_bhp = if parent.sim.units[ctx.boss_slot as usize].status == status::FIELD {
-            parent.sim.officer_of(ctx.boss_slot).hp as i32
-        } else {
-            0
-        };
         let post_bhp = if next.sim.units[ctx.boss_slot as usize].status == status::FIELD {
             next.sim.officer_of(ctx.boss_slot).hp as i32
         } else {
@@ -463,7 +498,14 @@ pub fn step_full_turn(
         run_side_turn_start(st, &mut next.sim, true);
     }
 
-    // Recompute summary metrics
+    if compute_metrics {
+        recompute_rollout_metrics(next, inp, ctx);
+    }
+}
+
+/// Recomputes summary metrics on a `RolloutState` (only needed at leaf evaluation or end of playout).
+pub fn recompute_rollout_metrics(next: &mut RolloutState, inp: &PlannerInput, ctx: &BattleCtx) {
+    let st = &inp.st;
     let mut end_enemies = 0usize;
     let mut end_enemy_hp = 0i32;
     for s in PLAYER_SLOTS..UNIT_SLOTS {
@@ -524,7 +566,7 @@ pub fn step_full_turn(
             let r = (o.hp as f32) / mh;
             hp_sum += r;
             concave_sum += r.max(0.0).sqrt();
-            def_sum += terrain_defence(st.terrain_at(u.x as usize, u.y as usize)) as f32;
+            def_sum += terrain_defence(next.sim.terrain_at(st, u.x as usize, u.y as usize)) as f32;
             if track_prog {
                 if let Some(ref pm) = ctx.progress_map {
                     let d = pm[u.y as usize * st.width + u.x as usize];
@@ -562,7 +604,38 @@ pub fn step_full_turn(
             next.escape_progress = ctx.init_escape_dist - best_d;
         }
     }
+}
 
+/// Advances `parent` by EXACTLY 1 full MAIN.EXE turn (player actions -> NPCs -> enemy phase -> next regen).
+pub fn step_full_turn(
+    parent: &RolloutState,
+    actions: &[DirectAction],
+    inp: &PlannerInput,
+    ctx: &BattleCtx,
+    sc: &mut AiScratch,
+    seed: u32,
+) -> RolloutState {
+    let mut next = parent.clone();
+    next.sim.rng = Rng::new(seed);
+    next.depth = parent.depth.saturating_add(1);
+
+    if next.won_turn > 0 || next.vip_dead_turn > 0 {
+        return next;
+    }
+
+    let pre_bhp = if ctx.boss_slot != NONE && parent.sim.units[ctx.boss_slot as usize].status == status::FIELD {
+        parent.sim.officer_of(ctx.boss_slot).hp as i32
+    } else {
+        0
+    };
+
+    for act in actions {
+        if apply_player_action_and_events(&mut next, act, inp, ctx, sc) {
+            break;
+        }
+    }
+
+    finish_turn_after_player(&mut next, pre_bhp, inp, ctx, sc, true);
     next
 }
 
@@ -895,8 +968,8 @@ pub fn evaluate_rollout(
             }
             let oo = node.sim.officer_of(os);
             let hp_r = (oo.hp as f32) / (max_hp(oo).max(1) as f32);
-            let on_rec = on_recovery_terrain(&inp.st, ou.x as usize, ou.y as usize);
-            let tdef = terrain_defence(inp.st.terrain_at(ou.x as usize, ou.y as usize));
+            let on_rec = crate::engine::ai::on_recovery_terrain_sim(&inp.st, &node.sim, ou.x as usize, ou.y as usize);
+            let tdef = terrain_defence(node.sim.terrain_at(&inp.st, ou.x as usize, ou.y as usize));
             if on_rec && hp_r < 0.85 {
                 rec_shuttle_val += if ctx.is_vip(os) { 820.0 } else { 480.0 };
             } else if on_rec || tdef >= 20 {

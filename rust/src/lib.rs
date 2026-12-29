@@ -113,7 +113,7 @@ mod tests {
             controllable_mask: 0b11,
             closeup: true,
         };
-        let mut sim = SimState { units, officers, unit_at: vec![NONE; w * h], rng: Rng::new(42), weather: 0 };
+        let mut sim = SimState { units, officers, unit_at: vec![NONE; w * h], rng: Rng::new(42), weather: 0, terrain_overrides: Vec::new() };
         sim.rebuild_unit_map(&st);
 
         let inp = PlannerInput {
@@ -157,5 +157,324 @@ mod tests {
             }
         }
         assert_eq!(sim_check.units[0].status, status::FIELD);
+    }
+
+    #[test]
+    fn test_forward_model_map_chip_and_ambush_parity() {
+        use crate::planner::candidates::reachable_tiles;
+        use crate::planner::sim::{step_full_turn, RolloutState};
+
+        // 7x5 map split vertically at x=3 by an impassable wall (terrain 18 = wall/cliff, move_cost 100),
+        // with a MAP_CHIP switch at (2,2) that turns (3,2) into plains (0), and an ambush zone at (4..6, 1..3).
+        let w = 7usize;
+        let h = 5usize;
+        let mut terrain = vec![0u8; w * h];
+        for y in 0..h {
+            terrain[y * w + 3] = 18; // impassable wall
+        }
+        let st = StaticData {
+            width: w,
+            height: h,
+            terrain,
+            learn: vec![0xff; TACTIC_COUNT * CLASS_COUNT],
+            items: [ItemInfo::default(); 256],
+            officer_ids: vec![0, 200],
+            controllable_mask: 0b1,
+            closeup: false,
+        };
+
+        let mut units = core::array::from_fn(|i| Unit::empty(i as u8));
+        let officers = vec![
+            make_off(0, 10, 80, 70, 80), // VIP ally
+            make_off(0, 8, 60, 50, 60),  // Boss far away on hold
+        ];
+        units[0] = Unit { officer: 0, slot: 0, x: 1, y: 2, status: status::FIELD, mode: ai_mode::PLAYER, ..Unit::empty(0) };
+        units[15] = Unit { officer: 1, slot: 15, x: 6, y: 4, status: status::FIELD, mode: ai_mode::HOLD, ..Unit::empty(15) };
+        let mut sim = SimState {
+            units,
+            officers,
+            unit_at: vec![NONE; w * h],
+            rng: Rng::new(42),
+            weather: 0,
+            terrain_overrides: Vec::new(),
+        };
+        sim.rebuild_unit_map(&st);
+
+        let inp = PlannerInput {
+            map_id: 99,
+            turn: 1,
+            turn_limit: 20,
+            leader_slot: 0,
+            boss_slot: 15,
+            preferred_victory: 0,
+            rout_victory_only: false,
+            any_ally_exit: false,
+            exit_actor_mask: 0,
+            has_multiple_victory: false,
+            allow_farm_now: false,
+            vip_officer_ids: vec![0],
+            escape_coords: vec![],
+            duels: vec![],
+            treasures: vec![TreasureInfo {
+                x: 2,
+                y: 2,
+                who_officer: 0xffff,
+                is_switch: true,
+                map_chips: vec![(3, 2, 0)],
+            }],
+            ambushes: vec![AmbushInfo {
+                x1: 4,
+                y1: 1,
+                x2: 6,
+                y2: 3,
+                officer: 0xffff,
+                spawn_count: 2,
+                spawn_coords: vec![(5, 1), (5, 3)],
+            }],
+            turn_reinforcements: vec![],
+            exp_weights: [1.0; PLAYER_SLOTS],
+            st,
+            sim,
+        };
+
+        let ctx = build_battle_ctx(&inp);
+        let root = RolloutState::from_root(inp.sim.clone(), &ctx);
+        let mut sc = AiScratch::new(w * h);
+        let mut grid = vec![NONE; w * h];
+
+        // Before stepping on switch (2,2), (4,2) across the wall must be unreachable!
+        reachable_tiles(&inp.st, &root.sim, 0, &mut grid);
+        assert_eq!(grid[2 * w + 4], NONE, "wall should block (4,2) before MAP_CHIP switch");
+
+        // Turn 1: Step on MAP_CHIP switch at (2,2).
+        let t1 = step_full_turn(
+            &root,
+            &[DirectAction { slot: 0, dest_x: 2, dest_y: 2, kind: DirectKind::Wait, id: 0, target: NONE }],
+            &inp,
+            &ctx,
+            &mut sc,
+            100,
+        );
+        assert_eq!(t1.triggered_switch_mask, 1, "MAP_CHIP switch should trigger");
+        assert_eq!(t1.sim.terrain_at(&inp.st, 3, 2), 0, "wall at (3,2) should open to plains");
+
+        // Turn 2: Now (4,2) across the opened gate MUST be reachable!
+        reachable_tiles(&inp.st, &t1.sim, 0, &mut grid);
+        assert_ne!(grid[2 * w + 4], NONE, "(4,2) must be reachable through opened MAP_CHIP gate");
+        assert_eq!(t1.triggered_ambush_mask, 0, "ambush should not fire before entering zone");
+
+        // Turn 2: Walk through the opened gate into the ambush rectangle at (4,2).
+        let t2 = step_full_turn(
+            &t1,
+            &[DirectAction { slot: 0, dest_x: 4, dest_y: 2, kind: DirectKind::Wait, id: 0, target: NONE }],
+            &inp,
+            &ctx,
+            &mut sc,
+            101,
+        );
+        assert_eq!(t2.triggered_ambush_mask, 1, "ambush must trigger upon entering zone");
+        let enemy_cnt = (PLAYER_SLOTS..UNIT_SLOTS)
+            .filter(|&s| t2.sim.units[s].status == status::FIELD)
+            .count();
+        assert_eq!(enemy_cnt, 3, "1 original boss + 2 spawned ambush enemies must be on field");
+    }
+
+    #[test]
+    fn test_fast_playout_40turn_benchmark() {
+        use crate::planner::candidates::generate_seed_plan_with_escape;
+        use crate::planner::playout::{run_full_battle_playout, PlayoutMode, PlayoutWorkspace};
+        use crate::planner::sim::{step_full_turn, RolloutState};
+        use std::time::Instant;
+
+        // Realistic 24x24 battle: 10 allies vs 18 enemies across mixed plains/forest/fortress/wall
+        let w = 24usize;
+        let h = 24usize;
+        let mut terrain = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if (x + y) % 7 == 0 {
+                    terrain[y * w + x] = 2; // forest
+                } else if x == 12 && y != 10 && y != 11 {
+                    terrain[y * w + x] = 18; // wall with choke at (12,10)-(12,11)
+                }
+            }
+        }
+        terrain[10 * w + 18] = TERRAIN_FORTRESS;
+        terrain[11 * w + 4] = TERRAIN_VILLAGE;
+
+        let mut units = core::array::from_fn(|i| Unit::empty(i as u8));
+        let mut officers = Vec::new();
+        let mut officer_ids = Vec::new();
+        // 10 allies on left side
+        for i in 0..10usize {
+            let cls = match i {
+                0 => 0,
+                1 | 2 => 6,
+                3 | 4 => 3,
+                5 | 6 => 11,
+                7 => CLASS_BAND,
+                8 => CLASS_SUPPLY,
+                _ => 0,
+            };
+            officers.push(make_off(cls, 18, 82, 75, 80));
+            officer_ids.push(i as u16);
+            units[i] = Unit {
+                officer: i as u16,
+                slot: i as u8,
+                x: (2 + (i % 4) * 2) as u8,
+                y: (6 + (i / 4) * 4) as u8,
+                morale: 100,
+                mp: 60,
+                status: status::FIELD,
+                mode: ai_mode::PLAYER,
+                ..Unit::empty(i as u8)
+            };
+        }
+        // 18 enemies on right side
+        for j in 0..18usize {
+            let slot = PLAYER_SLOTS + j;
+            let cls = match j % 5 {
+                0 => 0,
+                1 => 6,
+                2 => 3,
+                3 => 11,
+                _ => CLASS_SORCERER,
+            };
+            officers.push(make_off(cls, 19, 80, 72, 78));
+            officer_ids.push((100 + j) as u16);
+            units[slot] = Unit {
+                officer: (10 + j) as u16,
+                slot: slot as u8,
+                x: (14 + (j % 5) * 2) as u8,
+                y: (4 + (j / 5) * 4) as u8,
+                morale: 100,
+                mp: 50,
+                status: status::FIELD,
+                mode: if j == 0 { ai_mode::HOLD } else { ai_mode::ATTACK_NEAREST },
+                ..Unit::empty(slot as u8)
+            };
+        }
+        units[PLAYER_SLOTS].x = 18;
+        units[PLAYER_SLOTS].y = 10;
+
+        let mut learn = vec![0xffu8; TACTIC_COUNT * CLASS_COUNT];
+        // Realistic MAIN.EXE tactic table: only Lord/Band/Supply/Sorcerer learn their class tactics
+        for t in [0usize, 1, 21, 24] {
+            learn[t * CLASS_COUNT + 0] = 1; // Lord/infantry
+        }
+        for t in [21usize, 24, 25, 30] {
+            learn[t * CLASS_COUNT + CLASS_BAND as usize] = 1;
+            learn[t * CLASS_COUNT + CLASS_SUPPLY as usize] = 1;
+        }
+        for t in [0usize, 1, 2, 5, 6, 10, 11, 15, 16] {
+            learn[t * CLASS_COUNT + CLASS_SORCERER as usize] = 1;
+        }
+        let st = StaticData {
+            width: w,
+            height: h,
+            terrain,
+            learn,
+            items: [ItemInfo::default(); 256],
+            officer_ids,
+            controllable_mask: (1u16 << 10) - 1,
+            closeup: false,
+        };
+        let mut sim = SimState {
+            units,
+            officers,
+            unit_at: vec![NONE; w * h],
+            rng: Rng::new(12345),
+            weather: 0,
+            terrain_overrides: Vec::new(),
+        };
+        sim.rebuild_unit_map(&st);
+
+        let inp = PlannerInput {
+            map_id: 77,
+            turn: 0,
+            turn_limit: 40,
+            leader_slot: 0,
+            boss_slot: PLAYER_SLOTS as u8,
+            preferred_victory: 0,
+            rout_victory_only: false,
+            any_ally_exit: false,
+            exit_actor_mask: 0,
+            has_multiple_victory: false,
+            allow_farm_now: false,
+            vip_officer_ids: vec![0],
+            escape_coords: vec![],
+            duels: vec![],
+            treasures: vec![],
+            ambushes: vec![],
+            turn_reinforcements: vec![],
+            exp_weights: [1.0; PLAYER_SLOTS],
+            st,
+            sim,
+        };
+
+        let ctx = build_battle_ctx(&inp);
+        let root = RolloutState::from_root(inp.sim.clone(), &ctx);
+        let mut sc_buf = AiScratch::new(w * h);
+        let mut ws = PlayoutWorkspace::new(w * h);
+
+        // 1) Old full generate_seed_plan + step_full_turn (5 runs)
+        let t0 = Instant::now();
+        let mut old_turns = 0u32;
+        for run in 0..5u32 {
+            let mut st_r = root.clone();
+            for step in 0..40usize {
+                let plan = generate_seed_plan_with_escape(&inp, &st_r.sim, &ctx, PolicyStyle::Phalanx, &mut sc_buf, true);
+                if plan.is_empty() {
+                    break;
+                }
+                st_r = step_full_turn(&st_r, &plan, &inp, &ctx, &mut sc_buf, 1000 + run * 97 + step as u32 * 733);
+                old_turns += 1;
+                if st_r.won_turn > 0 || st_r.vip_dead_turn > 0 {
+                    break;
+                }
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 2) New fast full-battle playout (20 runs)
+        let t1 = Instant::now();
+        let mut new_turns = 0u32;
+        let mut wins = 0u32;
+        for run in 0..20u32 {
+            let mut sr = 0u32;
+            let res = run_full_battle_playout(
+                &root,
+                None,
+                &inp,
+                &ctx,
+                PlayoutMode::Combat,
+                40,
+                1000 + run * 97,
+                &mut sc_buf,
+                &mut ws,
+                &mut sr,
+            );
+            new_turns += sr;
+            if res.won {
+                wins += 1;
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let old_us_per_turn = (old_ms * 1000.0) / (old_turns.max(1) as f64);
+        let new_us_per_turn = (new_ms * 1000.0) / (new_turns.max(1) as f64);
+        let speedup = old_us_per_turn / new_us_per_turn.max(0.001);
+        eprintln!(
+            "[PLAYOUT BENCH 10v18 24x24] old={:.1}us/turn ({} turns, {:.2}ms/40t) | new={:.1}us/turn ({} turns, {:.2}ms/40t) | speedup={:.2}x | wins={}/20",
+            old_us_per_turn,
+            old_turns,
+            old_us_per_turn * 40.0 / 1000.0,
+            new_us_per_turn,
+            new_turns,
+            new_us_per_turn * 40.0 / 1000.0,
+            speedup,
+            wins
+        );
+        assert!(new_turns > 0);
     }
 }

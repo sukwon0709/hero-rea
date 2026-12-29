@@ -34,6 +34,8 @@ pub enum PolicyStyle {
     SafeFarm = 4,
     Escape = 5,
     RegroupHeal = 6,
+    ChokeHold = 7,
+    RegroupVip = 8,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +55,7 @@ pub struct TreasureInfo {
     pub y: u8,
     pub who_officer: u16, // 0xffff = anyone
     pub is_switch: bool,
+    pub map_chips: Vec<(u8, u8, u8)>, // (x, y, new_terrain) when MAP_CHIP switch fires
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +66,7 @@ pub struct AmbushInfo {
     pub y2: u8,
     pub officer: u16, // 0xffff = any
     pub spawn_count: u8,
+    pub spawn_coords: Vec<(u8, u8)>,
 }
 
 #[derive(Clone, Debug)]
@@ -139,9 +143,33 @@ pub fn get_alive_enemies(sim: &SimState) -> Vec<u8> {
     out
 }
 
-/// Fast bucketed Dijkstra distance map from `goals` for `move_type`.
+/// Fast bucketed Dijkstra distance map from `goals` for `move_type` (static terrain).
 pub fn distance_map_to(
     st: &StaticData,
+    goals: &[(usize, usize)],
+    move_type: usize,
+    ignore_impassable: bool,
+    extra_cost: Option<&[u8]>,
+) -> Vec<u16> {
+    distance_map_to_with_overrides(st, &[], goals, move_type, ignore_impassable, extra_cost)
+}
+
+#[inline]
+fn terrain_with_ov(st: &StaticData, overrides: &[(u16, u8)], idx: usize) -> u8 {
+    if !overrides.is_empty() {
+        for &(ti, tv) in overrides {
+            if ti as usize == idx {
+                return tv;
+            }
+        }
+    }
+    st.terrain[idx]
+}
+
+/// Fast bucketed Dijkstra distance map honoring dynamic MAP_CHIP `overrides` (opened gates/drawbridges).
+pub fn distance_map_to_with_overrides(
+    st: &StaticData,
+    overrides: &[(u16, u8)],
     goals: &[(usize, usize)],
     move_type: usize,
     ignore_impassable: bool,
@@ -177,7 +205,7 @@ pub fn distance_map_to(
             let x = idx % w;
             let y = idx / w;
             let step_from = {
-                let raw = move_cost(move_type, st.terrain[idx]);
+                let raw = move_cost(move_type, terrain_with_ov(st, overrides, idx));
                 let base = if raw >= 100 {
                     if ignore_impassable { 6 } else { 0xff }
                 } else {
@@ -206,7 +234,7 @@ pub fn distance_map_to(
                     2 => { if y + 1 >= h { continue; } idx + w }
                     _ => { if x == 0 { continue; } idx - 1 }
                 };
-                if !ignore_impassable && move_cost(move_type, st.terrain[ni]) >= 100 {
+                if !ignore_impassable && move_cost(move_type, terrain_with_ov(st, overrides, ni)) >= 100 {
                     continue;
                 }
                 if nd < dist[ni] {
@@ -399,41 +427,60 @@ pub fn compute_threat_map(st: &StaticData, sim: &SimState, enemy_slots: &[u8]) -
             0
         };
 
-        for idx in 0..n {
-            if grid[idx] == NONE {
-                continue;
-            }
-            let occ = sim.unit_at[idx];
-            if occ != NONE && occ != es {
-                continue;
-            }
-            let rx = (idx % st.width) as i32;
-            let ry = (idx / st.width) as i32;
-            for i in 0..n_phys {
-                let cx = rx + offs[i].0 as i32;
-                let cy = ry + offs[i].1 as i32;
-                if cx >= 0 && cy >= 0 && cx < w && cy < h {
-                    hit[cy as usize * st.width + cx as usize] |= 1;
+        let max_r = (mp as usize) + 3;
+        let ry0 = (eu.y as usize).saturating_sub(mp as usize);
+        let ry1 = ((eu.y as usize) + (mp as usize)).min(st.height - 1);
+        let rx0 = (eu.x as usize).saturating_sub(mp as usize);
+        let rx1 = ((eu.x as usize) + (mp as usize)).min(st.width - 1);
+
+        // Mark cells reachable for attack from every reachable stop tile (exact bounding box!)
+        for ry in ry0..=ry1 {
+            let row = ry * st.width;
+            for rx in rx0..=rx1 {
+                let idx = row + rx;
+                if grid[idx] == NONE {
+                    continue;
                 }
-            }
-            for i in 0..n_tac {
-                let cx = rx + tac_offs[i].0 as i32;
-                let cy = ry + tac_offs[i].1 as i32;
-                if cx >= 0 && cy >= 0 && cx < w && cy < h {
-                    hit[cy as usize * st.width + cx as usize] |= 2;
+                let occ = sim.unit_at[idx];
+                if occ != NONE && occ != es {
+                    continue;
+                }
+                let rxi = rx as i32;
+                let ryi = ry as i32;
+                for i in 0..n_phys {
+                    let cx = rxi + offs[i].0 as i32;
+                    let cy = ryi + offs[i].1 as i32;
+                    if cx >= 0 && cy >= 0 && cx < w && cy < h {
+                        hit[cy as usize * st.width + cx as usize] |= 1;
+                    }
+                }
+                for i in 0..n_tac {
+                    let cx = rxi + tac_offs[i].0 as i32;
+                    let cy = ryi + tac_offs[i].1 as i32;
+                    if cx >= 0 && cy >= 0 && cx < w && cy < h {
+                        hit[cy as usize * st.width + cx as usize] |= 2;
+                    }
                 }
             }
         }
 
-        for idx in 0..n {
-            if hit[idx] != 0 {
-                cell_enemy_count[idx] = cell_enemy_count[idx].saturating_add(1);
-                cell_sum_atk[idx] = cell_sum_atk[idx].saturating_add(approx_atk);
-                if approx_atk > cell_max_single_atk[idx] {
-                    cell_max_single_atk[idx] = approx_atk;
-                }
-                if has_ctrl {
-                    cell_has_control[idx] = 1;
+        let by0 = (eu.y as usize).saturating_sub(max_r);
+        let by1 = ((eu.y as usize) + max_r).min(st.height - 1);
+        let bx0 = (eu.x as usize).saturating_sub(max_r);
+        let bx1 = ((eu.x as usize) + max_r).min(st.width - 1);
+        for y in by0..=by1 {
+            let row = y * st.width;
+            for x in bx0..=bx1 {
+                let idx = row + x;
+                if hit[idx] != 0 {
+                    cell_enemy_count[idx] = cell_enemy_count[idx].saturating_add(1);
+                    cell_sum_atk[idx] = cell_sum_atk[idx].saturating_add(approx_atk);
+                    if approx_atk > cell_max_single_atk[idx] {
+                        cell_max_single_atk[idx] = approx_atk;
+                    }
+                    if has_ctrl {
+                        cell_has_control[idx] = 1;
+                    }
                 }
             }
         }
@@ -467,7 +514,7 @@ pub fn estimate_cell_damage(
     let u = &sim.units[slot as usize];
     let o = sim.officer_of(slot);
     let def = defence_power(o, u.morale, &st.items);
-    let terr = st.terrain[idx];
+    let terr = sim.terrain_idx(st, idx);
     let mut total = 0i32;
     let mut max_hit = 0i32;
     let mut attackers = 0u8;
@@ -538,6 +585,9 @@ pub struct BattleCtx {
     pub escape_reachable: bool,
     pub escape_turns_needed: i32,
     pub all_rec_coords: Vec<(usize, usize)>,
+    pub frontage: Vec<u8>,
+    pub choke_coords: Vec<(usize, usize)>,
+    pub split_army: bool,
     pub escape_cells: Vec<bool>,
     pub ambush_cells: Vec<bool>,
     pub progress_map: Option<Vec<u16>>,
@@ -948,6 +998,102 @@ pub fn build_battle_ctx(inp: &PlannerInput) -> BattleCtx {
         init_unit_exp[os as usize] = (o.level as i32) * 100 + (o.exp as i32);
     }
 
+    // Automatic Map Choke-Point / Low-Frontage Geometry (zero hardcoding!)
+    // Computes passable 4-neighbor count (`frontage`) for every tile and detects defensive choke tiles
+    // near our squad (frontage <= 2 OR terrain_defence >= 15/recovery terrain within 1..=10 tiles of our squad).
+    let mut frontage = vec![4u8; n];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            if move_cost(0, sim.terrain_idx(st, idx)) >= 100 {
+                frontage[idx] = 0;
+                continue;
+            }
+            let mut cnt = 0u8;
+            for dir in 0..4usize {
+                if let Some((nx, ny)) = neighbour(st, x, y, dir) {
+                    if move_cost(0, sim.terrain_at(st, nx, ny)) < 100 {
+                        cnt += 1;
+                    }
+                }
+            }
+            frontage[idx] = cnt;
+        }
+    }
+    let mut choke_coords: Vec<(usize, usize)> = Vec::new();
+    if !our_slots.is_empty() && !enemy_slots.is_empty() {
+        let (mut ox_sum, mut oy_sum) = (0usize, 0usize);
+        for &os in &our_slots {
+            ox_sum += sim.units[os as usize].x as usize;
+            oy_sum += sim.units[os as usize].y as usize;
+        }
+        let ocx = ox_sum / our_slots.len();
+        let ocy = oy_sum / our_slots.len();
+        let (mut ex_sum, mut ey_sum) = (0usize, 0usize);
+        for &es in &enemy_slots {
+            ex_sum += sim.units[es as usize].x as usize;
+            ey_sum += sim.units[es as usize].y as usize;
+        }
+        let ecx = ex_sum / enemy_slots.len();
+        let ecy = ey_sum / enemy_slots.len();
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let idx = row + x;
+                let f = frontage[idx];
+                if f == 0 {
+                    continue;
+                }
+                let t = sim.terrain_idx(st, idx);
+                let tdef = terrain_defence(t);
+                let is_rec = crate::engine::ai::on_recovery_terrain_sim(st, sim, x, y);
+                let is_choke = (f <= 2 && tdef >= 10) || is_rec;
+                if !is_choke {
+                    continue;
+                }
+                let d_our = manhattan(x, y, ocx, ocy);
+                let d_foe = manhattan(x, y, ecx, ecy);
+                if d_our <= 8 && d_our <= d_foe + 2 {
+                    choke_coords.push((x, y));
+                }
+            }
+        }
+    }
+
+    // Automatic Isolated-VIP Split-Army Detection:
+    // Only trigger RegroupVip when VIP is genuinely isolated (< 3 allies within 4 tiles),
+    // median non-VIP distance to VIP >= 10, AND enemies are actively charging!
+    // Never pull a split army backward on passive garrison maps where VIP is already safe.
+    let mut split_army = false;
+    if nearby_charging_enemies >= 2
+        && our_slots.len() >= 4
+        && inp.leader_slot != NONE
+        && sim.units[inp.leader_slot as usize].status == status::FIELD
+    {
+        let lu = &sim.units[inp.leader_slot as usize];
+        let mut dists: Vec<usize> = Vec::with_capacity(our_slots.len());
+        let mut near_vip = 0usize;
+        for &os in &our_slots {
+            if os == inp.leader_slot {
+                continue;
+            }
+            let ou = &sim.units[os as usize];
+            let d = manhattan(ou.x as usize, ou.y as usize, lu.x as usize, lu.y as usize);
+            if d <= 4 {
+                near_vip += 1;
+            }
+            dists.push(d);
+        }
+        if !dists.is_empty() && near_vip < 3 {
+            dists.sort_unstable();
+            let median = dists[dists.len() / 2];
+            if median >= 10 {
+                split_army = true;
+            }
+        }
+    }
+
     BattleCtx {
         rem_turns,
         finish_buffer,
@@ -973,6 +1119,9 @@ pub fn build_battle_ctx(inp: &PlannerInput) -> BattleCtx {
         escape_reachable,
         escape_turns_needed,
         all_rec_coords,
+        frontage,
+        choke_coords,
+        split_army,
         escape_cells,
         ambush_cells,
         progress_map,

@@ -163,7 +163,7 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         let y = r.u8()?;
         let who_officer = r.u16()?;
         let is_switch = r.u8()? != 0;
-        treasures.push(TreasureInfo { x, y, who_officer, is_switch });
+        treasures.push(TreasureInfo { x, y, who_officer, is_switch, map_chips: Vec::new() });
     }
 
     // Ambushes
@@ -176,7 +176,7 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         let y2 = r.u8()?;
         let officer = r.u16()?;
         let spawn_count = r.u8()?;
-        ambushes.push(AmbushInfo { x1, y1, x2, y2, officer, spawn_count });
+        ambushes.push(AmbushInfo { x1, y1, x2, y2, officer, spawn_count, spawn_coords: Vec::new() });
     }
 
     // Turn reinforcements
@@ -195,6 +195,33 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
 
     let exit_actor_mask = r.u16().unwrap_or(0);
 
+    // Optional Forward Model v2 extension (magic 0x5646)
+    if r.u16() == Some(0x5646) {
+        for tr in &mut treasures {
+            if let Some(cn) = r.u8() {
+                let mut chips = Vec::with_capacity(cn as usize);
+                for _ in 0..cn {
+                    if let (Some(cx), Some(cy), Some(ct)) = (r.u8(), r.u8(), r.u8()) {
+                        chips.push((cx, cy, ct));
+                    }
+                }
+                tr.map_chips = chips;
+            }
+        }
+        for az in &mut ambushes {
+            if let (Some(sc), Some(cc)) = (r.u8(), r.u8()) {
+                az.spawn_count = sc;
+                let mut coords = Vec::with_capacity(cc as usize);
+                for _ in 0..cc {
+                    if let (Some(sx), Some(sy)) = (r.u8(), r.u8()) {
+                        coords.push((sx, sy));
+                    }
+                }
+                az.spawn_coords = coords;
+            }
+        }
+    }
+
     let st = StaticData {
         width,
         height,
@@ -211,6 +238,7 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         unit_at: vec![NONE; width * height],
         rng: Rng::new(rng_seed),
         weather,
+        terrain_overrides: Vec::new(),
     };
     sim.rebuild_unit_map(&st);
 

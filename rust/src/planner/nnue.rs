@@ -2,7 +2,7 @@
 //! Pure-Markov spatial + resource + tempo features (~3 KB weights, <2µs inference).
 //! Trained offline on clean high-speed Rust/WASM self-play campaign trajectories!
 
-use crate::engine::ai::on_recovery_terrain;
+use crate::engine::ai::on_recovery_terrain_sim;
 use crate::engine::rules::*;
 use crate::engine::types::*;
 use crate::planner::context::*;
@@ -50,8 +50,8 @@ pub fn extract_features(node: &RolloutState, inp: &PlannerInput, ctx: &BattleCtx
         our_max_hp_sum += mh;
         our_lv_sum += o.level as f32;
         our_mp_sum += u.mp as f32;
-        our_def_sum += terrain_defence(st.terrain_at(u.x as usize, u.y as usize)) as f32;
-        if on_recovery_terrain(st, u.x as usize, u.y as usize) {
+        our_def_sum += terrain_defence(sim.terrain_at(st, u.x as usize, u.y as usize)) as f32;
+        if on_recovery_terrain_sim(st, sim, u.x as usize, u.y as usize) {
             our_rec_cnt += 1;
         }
         our_x_sum += u.x as f32;
@@ -61,7 +61,7 @@ pub fn extract_features(node: &RolloutState, inp: &PlannerInput, ctx: &BattleCtx
             vip_hp_ratio = (o.hp as f32) / mh;
             vip_x = u.x as f32;
             vip_y = u.y as f32;
-            if on_recovery_terrain(st, u.x as usize, u.y as usize) {
+            if on_recovery_terrain_sim(st, sim, u.x as usize, u.y as usize) {
                 vip_on_rec = 1.0;
             }
         }
@@ -105,7 +105,7 @@ pub fn extract_features(node: &RolloutState, inp: &PlannerInput, ctx: &BattleCtx
         }
         if s as u8 == ctx.boss_slot {
             boss_hp_ratio = (o.hp as f32) / mh;
-            if on_recovery_terrain(st, u.x as usize, u.y as usize) {
+            if on_recovery_terrain_sim(st, sim, u.x as usize, u.y as usize) {
                 boss_on_rec = 1.0;
             }
         }
