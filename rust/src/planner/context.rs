@@ -58,6 +58,24 @@ pub struct TreasureInfo {
     pub map_chips: Vec<(u8, u8, u8)>, // (x, y, new_terrain) when MAP_CHIP switch fires
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct WakeupAction {
+    pub slot: u8,
+    pub mode: u8,
+    pub tx: u8,
+    pub ty: u8,
+    pub target_slot: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NpcExit {
+    pub slot: u8,
+    pub x1: u8,
+    pub y1: u8,
+    pub x2: u8,
+    pub y2: u8,
+}
+
 #[derive(Clone, Debug)]
 pub struct AmbushInfo {
     pub x1: u8,
@@ -67,6 +85,7 @@ pub struct AmbushInfo {
     pub officer: u16, // 0xffff = any
     pub spawn_count: u8,
     pub spawn_coords: Vec<(u8, u8)>,
+    pub wakeups: Vec<WakeupAction>,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +93,7 @@ pub struct ReinInfo {
     pub turn: u8,
     pub spawn_count: u8,
     pub spawn_coords: Vec<(u8, u8)>,
+    pub wakeups: Vec<WakeupAction>,
 }
 
 /// Complete turn input passed across the binary WASM/native boundary.
@@ -90,6 +110,8 @@ pub struct PlannerInput {
     pub exit_actor_mask: u16,
     pub has_multiple_victory: bool,
     pub allow_farm_now: bool,
+    pub survive_victory_turn: u8, // 1-based auto-victory turn (0 = none)
+    pub npc_exits: Vec<NpcExit>,
     pub vip_officer_ids: Vec<u16>,
     pub escape_coords: Vec<(u8, u8)>,
     pub duels: Vec<DuelInfo>,

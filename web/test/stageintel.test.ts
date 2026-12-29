@@ -998,4 +998,87 @@ describe('stageintel live script analyzer', () => {
     // Pure REINFORCE ambush without MAP_CHIP remains classified as an ambush
     expect(isInAmbushZone(intel, 0, 3, 2)).toBe(true);
   });
+
+  it('extracts Forward Model v3 script parity: SET_AI wakeups without fake spawns, surviveVictoryTurn, npcExits, and victory adjacency', () => {
+    const buf = makeDumpWithContext();
+    const ds = buf.subarray(1);
+    // Slot 2: green NPC escort unit (officer 7, NOT in player mask bit 2)
+    const r2 = 0xe2a2 + 2 * 14;
+    ds[r2] = 7;
+    ds[r2 + 3] = 3;
+    ds[r2 + 4] = 5;
+    ds[r2 + 5] = 0xff;
+    ds[r2 + 9] = 2;
+    ds[r2 + 0xb] = 1;
+    ds[r2 + 0xc] = 100;
+    const o7 = 0x7a94 + 7 * 0x2c;
+    ds[o7 + 0x18] = 60;
+    ds[o7 + 0x19] = 50;
+    ds[o7 + 0x1a] = 50;
+    ds[o7 + 0x1e] = 500 & 0xff;
+    ds[o7 + 0x1f] = 500 >> 8;
+    ds[o7 + 0x20] = 1;
+    ds[o7 + 0x21] = 10;
+
+    const stage = makeStage(
+      [
+        // Event 0: trigger 11 pure SET_AI garrison wakeup (no PLACE/REINFORCE) -> spawnCount=0, wakeups=[...]
+        { index: 0, trigger: 11, group: 0, resident: false, p1: 0x400, p2: (8 << 8) | 2, p3: (12 << 8) | 6, code: 100 },
+        // Event 1: trigger 9 turn 10 -> BATTLE_END (survive-to-turn auto-victory)
+        { index: 1, trigger: 9, group: 0, resident: false, p1: 10, p2: 0, p3: 0, code: 200 },
+        // Event 2: trigger 6 green NPC (officer 7) reaches (1, 1) -> BATTLE_END (npcExits)
+        { index: 2, trigger: 6, group: 0, resident: false, p1: 7, p2: (1 << 8) | 1, p3: 0, code: 300 },
+        // Event 3: trigger 4 wildcard 0x400 adjacent to enemy officer 5 -> BATTLE_END (victory adjacency event)
+        { index: 3, trigger: 4, group: 0, resident: false, p1: 0x400, p2: 5, p3: 0, code: 400 },
+      ],
+      new Map<number, Command[]>([
+        [
+          100,
+          [
+            { op: 0x1c, name: 'SET_AI', size: 6, officer: 5, algo: 1, a: 2, b: 3 } as unknown as Command,
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          200,
+          [
+            { op: 0x28, name: 'BATTLE_END', size: 1 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          300,
+          [
+            { op: 0x28, name: 'BATTLE_END', size: 1 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+        [
+          400,
+          [
+            { op: 0x28, name: 'BATTLE_END', size: 1 },
+            { op: 0x00, name: 'END', size: 1 },
+          ],
+        ],
+      ]),
+    );
+
+    const s = parseState(buf)!;
+    const intel = analyzeStageIntel(s, stage)!;
+    expect(intel.ambushes).toHaveLength(1);
+    expect(intel.ambushes![0].spawnCount).toBe(0);
+    expect(intel.ambushes![0].wakeups).toEqual([
+      { officer: 5, mode: 1, targetOfficer: 0xffff, tx: 0xff, ty: 0xff },
+    ]);
+    expect(intel.surviveVictoryTurn).toBe(10);
+    expect(intel.npcExits).toEqual([{ officer: 7, x1: 1, y1: 1, x2: 1, y2: 1, teamBonusExp: 0 }]);
+    expect(intel.exits).toHaveLength(0);
+    expect(intel.adjEvents).toEqual([
+      { actorOfficer: 0x400, enemyOfficer: 5, kind: 'victory', endsBattle: true, removesCount: 0 },
+    ]);
+    const desc = describeStageIntel(intel, s).join('\n');
+    expect(desc).toContain('거점 각성 구역 경보');
+    expect(desc).toContain('생존 승리 조건: 10턴까지 생존 시 자동 승리');
+    expect(desc).toContain('즉시 승리');
+  });
 });

@@ -176,7 +176,16 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         let y2 = r.u8()?;
         let officer = r.u16()?;
         let spawn_count = r.u8()?;
-        ambushes.push(AmbushInfo { x1, y1, x2, y2, officer, spawn_count, spawn_coords: Vec::new() });
+        ambushes.push(AmbushInfo {
+            x1,
+            y1,
+            x2,
+            y2,
+            officer,
+            spawn_count,
+            spawn_coords: Vec::new(),
+            wakeups: Vec::new(),
+        });
     }
 
     // Turn reinforcements
@@ -190,7 +199,12 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         for _ in 0..cc {
             spawn_coords.push((r.u8()?, r.u8()?));
         }
-        turn_reinforcements.push(ReinInfo { turn: turn_r, spawn_count, spawn_coords });
+        turn_reinforcements.push(ReinInfo {
+            turn: turn_r,
+            spawn_count,
+            spawn_coords,
+            wakeups: Vec::new(),
+        });
     }
 
     let exit_actor_mask = r.u16().unwrap_or(0);
@@ -219,6 +233,39 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
                 }
                 az.spawn_coords = coords;
             }
+        }
+    }
+
+    // Optional Forward Model v3 extension (magic 0x5647): survive_victory_turn, npc_exits, exact SET_AI wakeups!
+    let mut survive_victory_turn = 0u8;
+    let mut npc_exits: Vec<NpcExit> = Vec::new();
+    if r.u16() == Some(0x5647) {
+        survive_victory_turn = r.u8().unwrap_or(0);
+        if let Some(ne_cnt) = r.u8() {
+            npc_exits.reserve(ne_cnt as usize);
+            for _ in 0..ne_cnt {
+                if let (Some(slot), Some(x1), Some(y1), Some(x2), Some(y2)) = (r.u8(), r.u8(), r.u8(), r.u8(), r.u8()) {
+                    npc_exits.push(NpcExit { slot, x1, y1, x2, y2 });
+                }
+            }
+        }
+        let read_wakeups = |rd: &mut Reader<'_>| -> Vec<WakeupAction> {
+            let Some(wn) = rd.u8() else { return Vec::new() };
+            let mut out = Vec::with_capacity(wn as usize);
+            for _ in 0..wn {
+                if let (Some(slot), Some(mode), Some(tx), Some(ty), Some(target_slot)) =
+                    (rd.u8(), rd.u8(), rd.u8(), rd.u8(), rd.u8())
+                {
+                    out.push(WakeupAction { slot, mode, tx, ty, target_slot });
+                }
+            }
+            out
+        };
+        for rein in &mut turn_reinforcements {
+            rein.wakeups = read_wakeups(&mut r);
+        }
+        for az in &mut ambushes {
+            az.wakeups = read_wakeups(&mut r);
         }
     }
 
@@ -254,6 +301,8 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         exit_actor_mask,
         has_multiple_victory,
         allow_farm_now,
+        survive_victory_turn,
+        npc_exits,
         vip_officer_ids,
         escape_coords,
         duels,

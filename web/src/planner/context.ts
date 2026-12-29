@@ -802,11 +802,16 @@ export function buildBattleContext(
     }
     return NONE;
   };
+  const matchingAllySlots = (actorOfficer: number): number[] => {
+    if (actorOfficer === 0x400) return ourSlots.slice();
+    const s = findAllySlot(actorOfficer);
+    return s !== NONE ? [s] : [];
+  };
   if (intel?.duels) {
     for (const d of intel.duels) {
-      const aSlot = findAllySlot(d.actorOfficer);
       const eSlot = findEnemySlot(d.enemyOfficer);
-      if (aSlot !== NONE && eSlot !== NONE) {
+      if (eSlot === NONE) continue;
+      for (const aSlot of matchingAllySlots(d.actorOfficer)) {
         const ends = Boolean(d.endsBattle) || (Boolean(d.defeatsEnemy) && (eSlot === bossSlot || enemySlots.length <= 1));
         const prio = Boolean(d.unlocksMap) || Boolean(d.givesItem);
         activeDuels.push({
@@ -823,11 +828,11 @@ export function buildBattleContext(
   }
   if (intel?.adjEvents) {
     for (const ev of intel.adjEvents) {
-      const aSlot = findAllySlot(ev.actorOfficer);
       const eSlot = findEnemySlot(ev.enemyOfficer);
-      if (aSlot !== NONE && eSlot !== NONE) {
+      if (eSlot === NONE) continue;
+      for (const aSlot of matchingAllySlots(ev.actorOfficer)) {
         const ends = Boolean(ev.endsBattle);
-        const prio = ev.kind === 'defect' || ev.kind === 'item' || Boolean(ev.unlocksMap);
+        const prio = ev.kind === 'defect' || ev.kind === 'item' || ev.kind === 'victory' || Boolean(ev.unlocksMap);
         activeDuels.push({
           allySlot: aSlot,
           enemySlot: eSlot,
@@ -870,17 +875,19 @@ export function buildBattleContext(
   }
 
   const ambushCells = new Set<number>();
-  const ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number; spawnCount?: number; spawnCoords?: [number, number][] }[] = [];
+  const ambushList: BattleContext['ambushList'] = [];
   let ambushAreaSpawnCount = 0;
-  const turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[] = [];
+  const turnReinforcements: BattleContext['turnReinforcements'] = [];
   const currentTurn1Based = bs.turn + 1;
   if (intel?.ambushes) {
     for (const az of intel.ambushes) {
-      if (az.kind === 'turn' && az.turn > currentTurn1Based && az.spawnCount > 0) {
+      const hasWake = (az.wakeups?.length ?? 0) > 0;
+      if (az.kind === 'turn' && az.turn > currentTurn1Based && (az.spawnCount > 0 || hasWake)) {
         turnReinforcements.push({
           turn: az.turn,
           spawnCount: az.spawnCount,
           spawnCoords: az.spawnCoords ? az.spawnCoords.slice() : [],
+          ...(hasWake ? { wakeups: az.wakeups!.slice() } : {}),
         });
         continue;
       }
@@ -891,10 +898,11 @@ export function buildBattleContext(
         y1: az.y1,
         x2: az.x2,
         y2: az.y2,
-        spawnCount: az.spawnCount || 4,
+        spawnCount: az.spawnCount,
         ...(az.spawnCoords?.length ? { spawnCoords: az.spawnCoords.slice() } : {}),
+        ...(hasWake ? { wakeups: az.wakeups!.slice() } : {}),
       });
-      ambushAreaSpawnCount += az.spawnCount || 4;
+      ambushAreaSpawnCount += az.spawnCount;
       for (let y = az.y1; y <= az.y2; y++) {
         for (let x = az.x1; x <= az.x2; x++) {
           if (x >= 0 && y >= 0 && x < ai.width && y < ai.height) ambushCells.add(y * ai.width + x);
@@ -902,6 +910,14 @@ export function buildBattleContext(
       }
     }
   }
+  const surviveVictoryTurn = intel?.surviveVictoryTurn ?? 0;
+  const npcExits = (intel?.npcExits ?? []).map((ex) => ({
+    officer: ex.officer,
+    x1: ex.x1,
+    y1: ex.y1,
+    x2: ex.x2,
+    y2: ex.y2,
+  }));
 
   const allRecCoords: [number, number][] = [];
   for (let ry = 0; ry < ai.height; ry++) {
@@ -1272,6 +1288,8 @@ export function buildBattleContext(
     ambushAreaSpawnCount,
     currentTurn1Based,
     turnReinforcements,
+    surviveVictoryTurn,
+    npcExits,
     isVipSlot,
     canUnitTriggerExit,
     isFarmableSandbag,

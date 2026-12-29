@@ -153,8 +153,32 @@ fn run_side_turn_start(st: &StaticData, sim: &mut SimState, player_side: bool) {
     }
 }
 
-/// Injects scheduled enemy reinforcements during full-battle macro playouts.
+/// Applies exact MAIN.EXE SET_AI garrison wakeups in-place on existing on-field enemies (ZERO fake clone spawns!).
+pub fn apply_wakeups(sim: &mut SimState, wakes: &[WakeupAction]) {
+    for w in wakes {
+        let s = w.slot as usize;
+        if s < UNIT_SLOTS && sim.units[s].status == status::FIELD {
+            sim.units[s].flags &= !unit_flag::SCRIPTED;
+            sim.units[s].mode = w.mode;
+            if w.target_slot != NONE {
+                sim.units[s].target = w.target_slot;
+            } else if w.tx != NONE && w.ty != NONE {
+                sim.units[s].target = NONE;
+                sim.units[s].tx = w.tx;
+                sim.units[s].ty = w.ty;
+            }
+        }
+    }
+}
+
+/// Injects scheduled REAL enemy reinforcements during full-battle macro playouts (NEVER for SET_AI wakeups).
 pub fn inject_reinforcements(st: &StaticData, sim: &mut SimState, rein: &ReinInfo) {
+    if !rein.wakeups.is_empty() {
+        apply_wakeups(sim, &rein.wakeups);
+    }
+    if rein.spawn_count == 0 {
+        return;
+    }
     let alive = get_alive_enemies(sim);
     let mut sum_lv = 0i32;
     let mut sum_f = 0i32;
@@ -325,6 +349,9 @@ pub fn apply_player_action_and_events(
                 {
                     next.triggered_ambush_mask |= 1u32 << ai_idx;
                     next.ambush_popped = true;
+                    if !az.wakeups.is_empty() {
+                        apply_wakeups(&mut next.sim, &az.wakeups);
+                    }
                     if az.spawn_count > 0 {
                         let fallback_coords = if az.spawn_coords.is_empty() {
                             vec![((az.x1.saturating_add(az.x2)) / 2, (az.y1.saturating_add(az.y2)) / 2)]
@@ -335,6 +362,7 @@ pub fn apply_player_action_and_events(
                             turn: 0,
                             spawn_count: az.spawn_count,
                             spawn_coords: fallback_coords,
+                            wakeups: Vec::new(),
                         };
                         inject_reinforcements(st, &mut next.sim, &amb_rein);
                     }
@@ -403,7 +431,7 @@ pub fn finish_turn_after_player(
     let st = &inp.st;
     let depth = next.depth;
 
-    // 2) Allied non-controllable NPCs
+    // 2) Allied non-controllable NPCs (plus exact green-NPC escort exit victory detection!)
     if next.won_turn == 0 && next.vip_dead_turn == 0 {
         let mut order = [0u8; 30];
         let n_ord = action_order(st, &mut next.sim, true, &mut order);
@@ -415,6 +443,17 @@ pub fn finish_turn_after_player(
             let (_, left) = ai_take_turn(st, &mut next.sim, sc, s);
             for &ls in left.as_slice() {
                 unit_leaves(st, &mut next.sim, ls);
+            }
+            if !inp.npc_exits.is_empty() && next.sim.units[s as usize].status == status::FIELD {
+                let nu = &next.sim.units[s as usize];
+                if inp
+                    .npc_exits
+                    .iter()
+                    .any(|ex| ex.slot == s && nu.x >= ex.x1 && nu.x <= ex.x2 && nu.y >= ex.y1 && nu.y <= ex.y2)
+                {
+                    next.won_turn = depth;
+                    break;
+                }
             }
             if check_combat_won(&next.sim, inp, ctx) {
                 next.won_turn = depth;
@@ -491,6 +530,14 @@ pub fn finish_turn_after_player(
     }
     if depth == 1 {
         next.ally_deaths_t1 = new_deaths_this_turn;
+    }
+
+    // 3b) Scripted Survive-to-Turn Auto-Victory (trigger 9 -> BATTLE_END fires at start of next turn!)
+    if next.won_turn == 0 && next.vip_dead_turn == 0 && inp.survive_victory_turn > 0 {
+        let next_turn_1 = (inp.turn as usize) + 1 + (depth as usize);
+        if next_turn_1 >= inp.survive_victory_turn as usize {
+            next.won_turn = depth;
+        }
     }
 
     // 4) Next-turn player regen & flag reset
