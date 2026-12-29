@@ -155,10 +155,26 @@ export interface BattleContext {
   paceTight: boolean;
   avgSquadHpRatio: number;
   anyUnitCritical: boolean;
-  ambushList: { officer: number; x1: number; y1: number; x2: number; y2: number; spawnCount?: number; spawnCoords?: [number, number][] }[];
+  ambushList: {
+    officer: number;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    spawnCount?: number;
+    spawnCoords?: [number, number][];
+    wakeups?: { officer: number; mode: number; tx: number; ty: number; targetOfficer: number }[];
+  }[];
   ambushAreaSpawnCount: number;
   currentTurn1Based: number;
-  turnReinforcements: { turn: number; spawnCount: number; spawnCoords: [number, number][] }[];
+  turnReinforcements: {
+    turn: number;
+    spawnCount: number;
+    spawnCoords: [number, number][];
+    wakeups?: { officer: number; mode: number; tx: number; ty: number; targetOfficer: number }[];
+  }[];
+  surviveVictoryTurn: number;
+  npcExits: { officer: number; x1: number; y1: number; x2: number; y2: number }[];
   isVipSlot: (ai: AiState, cs: CombatState, slot: number) => boolean;
   canUnitTriggerExit: (ai: AiState, cs: CombatState, slot: number) => boolean;
   isFarmableSandbag: (ai: AiState, es: number, enemyCount: number, ourCount: number) => boolean;

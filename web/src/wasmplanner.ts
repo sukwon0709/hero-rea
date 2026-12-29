@@ -302,13 +302,69 @@ export function encodePlannerInput(
   const ambN = Math.min(255, ctx.ambushList.length);
   for (let i = 0; i < ambN; i++) {
     const az = ctx.ambushList[i];
-    w.u8(Math.min(255, az.spawnCount ?? 4));
+    w.u8(Math.min(255, az.spawnCount ?? 0));
     const coords = az.spawnCoords?.slice(0, 64) ?? [];
     w.u8(coords.length);
     for (const [cx, cy] of coords) {
       w.u8(cx);
       w.u8(cy);
     }
+  }
+
+  // Forward Model v3 extension (magic 0x5647): surviveVictoryTurn, green NPC escort exits, and EXACT SET_AI wakeups!
+  w.u16(0x5647);
+  w.u8(Math.min(255, ctx.surviveVictoryTurn ?? 0));
+
+  const findUnitSlotByOfficer = (offId: number, lo: number, hi: number): number => {
+    if (offId === 0xffff) return NONE;
+    for (let s = lo; s < hi; s++) {
+      if (ai.units[s].status === Status.Field && cs.officerIds?.[ai.units[s].officer] === offId) return s;
+    }
+    return NONE;
+  };
+
+  // Green NPC escort exits (slots < PLAYER_SLOTS)
+  const resolvedNpcExits: { slot: number; x1: number; y1: number; x2: number; y2: number }[] = [];
+  for (const ex of ctx.npcExits ?? []) {
+    const slot = findUnitSlotByOfficer(ex.officer, 0, PLAYER_SLOTS);
+    if (slot !== NONE) resolvedNpcExits.push({ slot, x1: ex.x1, y1: ex.y1, x2: ex.x2, y2: ex.y2 });
+  }
+  w.u8(Math.min(255, resolvedNpcExits.length));
+  for (let i = 0; i < Math.min(255, resolvedNpcExits.length); i++) {
+    const ex = resolvedNpcExits[i];
+    w.u8(ex.slot);
+    w.u8(ex.x1);
+    w.u8(ex.y1);
+    w.u8(ex.x2);
+    w.u8(ex.y2);
+  }
+
+  const writeWakeups = (wakeups?: { officer: number; mode: number; tx: number; ty: number; targetOfficer: number }[]) => {
+    const resolved: { slot: number; mode: number; tx: number; ty: number; targetSlot: number }[] = [];
+    for (const wk of wakeups ?? []) {
+      const slot = findUnitSlotByOfficer(wk.officer, PLAYER_SLOTS, UNIT_SLOTS);
+      if (slot === NONE) continue;
+      const targetSlot = findUnitSlotByOfficer(wk.targetOfficer, 0, UNIT_SLOTS);
+      resolved.push({ slot, mode: wk.mode, tx: wk.tx, ty: wk.ty, targetSlot });
+    }
+    const n = Math.min(64, resolved.length);
+    w.u8(n);
+    for (let i = 0; i < n; i++) {
+      const r = resolved[i];
+      w.u8(r.slot);
+      w.u8(r.mode);
+      w.u8(r.tx);
+      w.u8(r.ty);
+      w.u8(r.targetSlot);
+    }
+  };
+
+  const reinN = Math.min(255, ctx.turnReinforcements.length);
+  for (let i = 0; i < reinN; i++) {
+    writeWakeups(ctx.turnReinforcements[i].wakeups);
+  }
+  for (let i = 0; i < ambN; i++) {
+    writeWakeups(ctx.ambushList[i].wakeups);
   }
 
   return { bytes: w.finish(), officerNames };

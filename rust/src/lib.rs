@@ -128,6 +128,8 @@ mod tests {
             exit_actor_mask: 0,
             has_multiple_victory: false,
             allow_farm_now: true,
+            survive_victory_turn: 0,
+            npc_exits: vec![],
             vip_officer_ids: vec![0],
             escape_coords: vec![],
             duels: vec![],
@@ -212,6 +214,8 @@ mod tests {
             exit_actor_mask: 0,
             has_multiple_victory: false,
             allow_farm_now: false,
+            survive_victory_turn: 0,
+            npc_exits: vec![],
             vip_officer_ids: vec![0],
             escape_coords: vec![],
             duels: vec![],
@@ -230,6 +234,7 @@ mod tests {
                 officer: 0xffff,
                 spawn_count: 2,
                 spawn_coords: vec![(5, 1), (5, 3)],
+                wakeups: vec![],
             }],
             turn_reinforcements: vec![],
             exp_weights: [1.0; PLAYER_SLOTS],
@@ -401,6 +406,8 @@ mod tests {
             exit_actor_mask: 0,
             has_multiple_victory: false,
             allow_farm_now: false,
+            survive_victory_turn: 0,
+            npc_exits: vec![],
             vip_officer_ids: vec![0],
             escape_coords: vec![],
             duels: vec![],
@@ -476,5 +483,127 @@ mod tests {
             wins
         );
         assert!(new_turns > 0);
+    }
+
+    #[test]
+    fn test_forward_model_v3_wakeup_survive_and_npc_exit_parity() {
+        use crate::planner::sim::{step_full_turn, RolloutState};
+
+        let w = 10usize;
+        let h = 5usize;
+        let st = StaticData {
+            width: w,
+            height: h,
+            terrain: vec![0u8; w * h],
+            learn: vec![0xff; TACTIC_COUNT * CLASS_COUNT],
+            items: [ItemInfo::default(); 256],
+            officer_ids: vec![0, 344, 200],
+            controllable_mask: 0b01, // slot 0 = controllable VIP, slot 1 = green NPC escort
+            closeup: false,
+        };
+
+        let mut units = core::array::from_fn(|i| Unit::empty(i as u8));
+        let officers = vec![
+            make_off(0, 15, 80, 75, 80),
+            make_off(0, 15, 70, 70, 70),
+            make_off(0, 15, 80, 75, 80),
+        ];
+        units[0] = Unit { officer: 0, slot: 0, x: 1, y: 2, status: status::FIELD, mode: ai_mode::PLAYER, ..Unit::empty(0) };
+        units[1] = Unit {
+            officer: 1,
+            slot: 1,
+            x: 5,
+            y: 2,
+            tx: 8,
+            ty: 2,
+            status: status::FIELD,
+            mode: ai_mode::MOVE_NO_ATTACK,
+            ..Unit::empty(1)
+        };
+        units[15] = Unit { officer: 2, slot: 15, x: 9, y: 4, status: status::FIELD, mode: ai_mode::HOLD, ..Unit::empty(15) };
+
+        let mut sim = SimState {
+            units,
+            officers,
+            unit_at: vec![NONE; w * h],
+            rng: Rng::new(7),
+            weather: 0,
+            terrain_overrides: Vec::new(),
+        };
+        sim.rebuild_unit_map(&st);
+
+        // 1) Pure SET_AI ambush wakeup (spawn_count = 0): flips slot 15 HOLD -> ATTACK_NEAREST with ZERO fake clones!
+        let inp_wake = PlannerInput {
+            map_id: 101,
+            turn: 0,
+            turn_limit: 20,
+            leader_slot: 0,
+            boss_slot: 15,
+            preferred_victory: 0,
+            rout_victory_only: false,
+            any_ally_exit: false,
+            exit_actor_mask: 0,
+            has_multiple_victory: false,
+            allow_farm_now: false,
+            survive_victory_turn: 2, // surviving Turn 1 reaches Turn 2 -> auto-victory!
+            npc_exits: vec![NpcExit { slot: 1, x1: 8, y1: 2, x2: 8, y2: 2 }],
+            vip_officer_ids: vec![0],
+            escape_coords: vec![],
+            duels: vec![],
+            treasures: vec![],
+            ambushes: vec![AmbushInfo {
+                x1: 2,
+                y1: 1,
+                x2: 4,
+                y2: 3,
+                officer: 0xffff,
+                spawn_count: 0,
+                spawn_coords: vec![],
+                wakeups: vec![WakeupAction {
+                    slot: 15,
+                    mode: ai_mode::ATTACK_NEAREST,
+                    tx: NONE,
+                    ty: NONE,
+                    target_slot: NONE,
+                }],
+            }],
+            turn_reinforcements: vec![],
+            exp_weights: [1.0; PLAYER_SLOTS],
+            st: st.clone(),
+            sim: sim.clone(),
+        };
+
+        let ctx = build_battle_ctx(&inp_wake);
+        let root = RolloutState::from_root(inp_wake.sim.clone(), &ctx);
+        let mut sc = AiScratch::new(w * h);
+        let t1 = step_full_turn(
+            &root,
+            &[DirectAction { slot: 0, dest_x: 2, dest_y: 2, kind: DirectKind::Wait, id: 0, target: NONE }],
+            &inp_wake,
+            &ctx,
+            &mut sc,
+            99,
+        );
+        assert_eq!(t1.triggered_ambush_mask, 1);
+        assert_eq!(t1.sim.units[15].mode, ai_mode::ATTACK_NEAREST, "SET_AI must wake existing slot 15");
+        let enemy_cnt = (PLAYER_SLOTS..UNIT_SLOTS)
+            .filter(|&s| t1.sim.units[s].status == status::FIELD)
+            .count();
+        assert_eq!(enemy_cnt, 1, "Pure SET_AI wakeup must spawn ZERO fake clone enemies");
+        assert_eq!(t1.won_turn, 1, "NPC reaching (8,2) or surviving to turn 2 must register win");
+
+        // 2) Verify survive_victory_turn alone (with npc_exits empty) wins cleanly at turn 2
+        let mut inp_surv = inp_wake.clone();
+        inp_surv.npc_exits.clear();
+        let ctx_s = build_battle_ctx(&inp_surv);
+        let t1_s = step_full_turn(
+            &RolloutState::from_root(inp_surv.sim.clone(), &ctx_s),
+            &[DirectAction { slot: 0, dest_x: 1, dest_y: 2, kind: DirectKind::Wait, id: 0, target: NONE }],
+            &inp_surv,
+            &ctx_s,
+            &mut sc,
+            99,
+        );
+        assert_eq!(t1_s.won_turn, 1, "survive_victory_turn=2 must win when Turn 1 completes with VIP alive");
     }
 }

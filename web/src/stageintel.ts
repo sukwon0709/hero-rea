@@ -61,8 +61,8 @@ export interface AdjacencyEvent {
   actorOfficer: number;
   /** Adjacent target enemy officer ID. */
   enemyOfficer: number;
-  /** Effect kind: 'defect' (UNIT_FORCE), 'remove' (enemy leaves), 'halve' (enemy halved), 'item' (ADD_ITEM), 'unlock' (MAP_CHIP). */
-  kind: 'defect' | 'remove' | 'halve' | 'item' | 'unlock';
+  /** Effect kind: 'defect' (UNIT_FORCE), 'remove' (enemy leaves), 'halve' (enemy halved), 'item' (ADD_ITEM), 'unlock' (MAP_CHIP), 'victory' (instant win). */
+  kind: 'defect' | 'remove' | 'halve' | 'item' | 'unlock' | 'victory';
   /** True if triggering this event ends the battle or defeats the enemy commander. */
   endsBattle?: boolean;
   /** Number of on-field enemy officers removed/defected/retreated by this event. */
@@ -71,6 +71,19 @@ export interface AdjacencyEvent {
   routsOfficers?: number[];
   /** True if this event directly or via SET_FLAG chains into MAP_CHIP (lowering a drawbridge / opening a gate). */
   unlocksMap?: boolean;
+}
+
+export interface WakeupEffect {
+  /** Existing on-field enemy officer ID whose AI mode changes via SET_AI. */
+  officer: number;
+  /** Exact MAIN.EXE AiMode mapped through ORDER_TO_MODE[algo]. */
+  mode: number;
+  /** Target x coordinate for algo 4/6 (0xff if unused). */
+  tx: number;
+  /** Target y coordinate for algo 4/6 (0xff if unused). */
+  ty: number;
+  /** Target officer ID for algo 3/5 (0xffff if unused). */
+  targetOfficer: number;
 }
 
 export interface AmbushWarning {
@@ -83,10 +96,12 @@ export interface AmbushWarning {
   y2: number;
   /** Turn number when kind === 'turn'. */
   turn: number;
-  /** Estimated number of enemy units reinforced or woken up. */
+  /** True number of NEW enemy units spawned via PLACE / REINFORCE / BATTLE_UNITS (NEVER SET_AI wakeups!). */
   spawnCount: number;
-  /** Optional spawn coordinates parsed from PLACE / BATTLE_UNITS commands. */
+  /** Optional spawn coordinates parsed from PLACE / REINFORCE / BATTLE_UNITS commands. */
   spawnCoords?: [number, number][];
+  /** Existing on-field enemy units woken up / retargeted via SET_AI (zero clone spawning!). */
+  wakeups?: WakeupEffect[];
 }
 
 export interface MapSwitchObjective {
@@ -113,15 +128,19 @@ export interface StageIntel {
   hasCombatVictory: boolean;
   /** True when combat victory requires eliminating ALL enemies (trigger 7) rather than defeating a single commander. */
   routVictoryOnly?: boolean;
-  /** Active position/area victory exits (unitAt / unitInArea -> BATTLE_END without GAME_OVER). */
+  /** Active position/area victory exits for player-controlled units (unitAt / unitInArea -> BATTLE_END without GAME_OVER). */
   exits: ExitObjective[];
+  /** Active position/area victory exits for allied green NPC units (e.g. escorted civilians reaching exit). */
+  npcExits?: ExitObjective[];
+  /** 1-based battle turn when a scripted turn event triggers automatic victory (trigger 9 -> BATTLE_END). */
+  surviveVictoryTurn?: number;
   /** Preferred victory strategy: 'combat-team-exp' (avoid premature exit) or 'exit' (escape-only stage). */
   preferredVictory: 'combat-team-exp' | 'exit';
   /** Active collectible item/treasure cells (unitAt / unitInArea -> ADD_ITEM without ending battle). */
   treasures?: TreasureObjective[];
-  /** Active non-duel beneficial adjacency events (persuasion, defection, enemy retreat/halve). */
+  /** Active non-duel beneficial adjacency events (persuasion, defection, enemy retreat/halve, instant win). */
   adjEvents?: AdjacencyEvent[];
-  /** Active enemy reinforcement / ambush warnings (area lines, upcoming turns, officer defeats). */
+  /** Active enemy reinforcement / ambush / garrison wakeup warnings (area lines, upcoming turns, officer defeats). */
   ambushes?: AmbushWarning[];
   /** Active position/area MAP_CHIP switch cells (lowering a drawbridge or opening a castle gate). */
   mapSwitches?: MapSwitchObjective[];
@@ -216,23 +235,26 @@ function activeGroupRecords(stage: Stage, ctx: ScriptContextInfo): EventRecord[]
   return out;
 }
 
-/** Counts enemy reinforcements / ambush spawns / garrison wake-ups triggered by a command list. */
+const SCRIPT_ORDER_TO_MODE = [3, 1, 2, 0, 0, 4, 4];
+
+/** Separates REAL enemy reinforcement spawns (PLACE/REINFORCE/BATTLE_UNITS) from SET_AI garrison wakeups! */
 function extractEnemySpawns(
   cmds: Command[],
-  ourOfficers: Set<number>,
+  excludedAllyOfficers: Set<number>,
   reserveCoords?: ReadonlyMap<number, [number, number][]>,
-): { count: number; spawnCoords: [number, number][] } {
+): { count: number; spawnCoords: [number, number][]; wakeups: WakeupEffect[] } {
   let count = 0;
   const spawnCoords: [number, number][] = [];
+  const wakeups: WakeupEffect[] = [];
   const usedIdx = new Map<number, number>();
   for (const c of cmds) {
     if (c.name === 'PLACE') {
-      if (!ourOfficers.has(c.officer)) {
+      if (!excludedAllyOfficers.has(c.officer)) {
         count++;
         spawnCoords.push([c.x, c.y]);
       }
     } else if (c.name === 'REINFORCE') {
-      if (!ourOfficers.has(c.officer)) {
+      if (!excludedAllyOfficers.has(c.officer)) {
         count++;
         const list = reserveCoords?.get(c.officer);
         if (list && list.length > 0) {
@@ -249,12 +271,18 @@ function extractEnemySpawns(
         }
       }
     } else if (c.name === 'SET_AI') {
-      // algo 1 = AttackNearest, 3/4 = MoveTo (ORDER_TO_MODE): waking a sleeping enemy garrison!
+      // algo 1 = AttackNearest, 3 = MoveTo(officer), 4 = MoveTo(x,y): waking an EXISTING sleeping enemy garrison!
       const wakesAggressive = c.algo === 1 || c.algo === 3 || c.algo === 4;
-      if (wakesAggressive && !ourOfficers.has(c.officer)) count++;
+      if (wakesAggressive && !excludedAllyOfficers.has(c.officer)) {
+        const mode = SCRIPT_ORDER_TO_MODE[c.algo] ?? 1;
+        const tx = c.algo === 4 || c.algo === 6 ? c.a : 0xff;
+        const ty = c.algo === 4 || c.algo === 6 ? c.b : 0xff;
+        const targetOfficer = c.algo === 3 || c.algo === 5 ? (c.a | (c.b << 8)) : 0xffff;
+        wakeups.push({ officer: c.officer, mode, tx, ty, targetOfficer });
+      }
     }
   }
-  return { count, spawnCoords };
+  return { count, spawnCoords, wakeups };
 }
 
 /** Checks whether a command list directly ends the battle, unlocks map tiles (MAP_CHIP), or removes/routs enemies. */
@@ -515,11 +543,13 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
 
   const duels: DuelOpportunity[] = [];
   const exits: ExitObjective[] = [];
+  const npcExits: ExitObjective[] = [];
   const treasures: TreasureObjective[] = [];
   const adjEvents: AdjacencyEvent[] = [];
   const ambushes: AmbushWarning[] = [];
   const mapSwitches: MapSwitchObjective[] = [];
   let scriptDeadline: number | undefined;
+  let surviveVictoryTurn: number | undefined;
   let combatVictoryBonusExp = 0;
   let hasTargetDefeatedVictory = false;
 
@@ -563,6 +593,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
 
   if (stage && ctx) {
     const reserveCoords = new Map<number, [number, number][]>();
+    const excludedAllyOfficers = new Set<number>(allAllyOfficers);
     const addReserve = (officer: number, x: number, y: number) => {
       let arr = reserveCoords.get(officer);
       if (!arr) {
@@ -574,11 +605,15 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     for (const c of stage.commands.values()) {
       if (c.name === 'BATTLE_SETUP') {
         for (const u of c.units) {
-          if (u.officer !== 0xffff && (u.flags & 1) !== 0) addReserve(u.officer, u.x, u.y);
+          if (u.officer === 0xffff) continue;
+          if ((u.flags & 1) !== 0) addReserve(u.officer, u.x, u.y);
+          else if (!enemyOfficers.has(u.officer)) excludedAllyOfficers.add(u.officer);
         }
-      } else if (c.name === 'BATTLE_UNITS' && c.side === 0) {
+      } else if (c.name === 'BATTLE_UNITS') {
         for (const u of c.units) {
-          if (u.officer !== 0xffff) addReserve(u.officer, u.x, u.y);
+          if (u.officer === 0xffff) continue;
+          if (c.side === 0) addReserve(u.officer, u.x, u.y);
+          else if (!enemyOfficers.has(u.officer)) excludedAllyOfficers.add(u.officer);
         }
       }
     }
@@ -620,7 +655,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               });
             }
           } else {
-            // Non-duel beneficial adjacency events: defection/recruit, enemy leaves, enemy halved, free item, or MAP_CHIP unlock
+            // Non-duel beneficial adjacency events: defection/recruit, enemy leaves, enemy halved, free item, MAP_CHIP unlock, or instant battle victory!
             const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, ctx, flags);
             const kind: AdjacencyEvent['kind'] | null = cmds.some((c) => c.name === 'UNIT_FORCE' && c.officer === r.p2)
               ? 'defect'
@@ -632,7 +667,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                     ? 'item'
                     : term.unlocksMap
                       ? 'unlock'
-                      : null;
+                      : term.endsBattle
+                        ? 'victory'
+                        : null;
             if (kind) {
               const key = `${r.p1}:${r.p2}:${kind}`;
               if (!seenAdj.has(key)) {
@@ -659,9 +696,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       const isVictory = directVictory || leaveRes.isVictory;
 
       // 2) Turn-based (trigger 9, p1 = 1-based battle turn) or defeat/area-triggered enemy reinforcements & garrison wake-ups
-      const { count: enemySpawns, spawnCoords } = extractEnemySpawns(cmds, ourOfficers, reserveCoords);
+      const { count: enemySpawns, spawnCoords, wakeups } = extractEnemySpawns(cmds, excludedAllyOfficers, reserveCoords);
       const currentTurn1Based = s.turn + 1;
-      if (enemySpawns > 0 && !isVictory && !hasGameOver) {
+      if ((enemySpawns > 0 || wakeups.length > 0) && !isVictory && !hasGameOver) {
         if (r.trigger === 9 && r.p1 > currentTurn1Based) {
           const key = `turn:${r.p1}`;
           if (!seenAmbushes.has(key)) {
@@ -676,6 +713,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               turn: r.p1,
               spawnCount: enemySpawns,
               ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
+              ...(wakeups.length > 0 ? { wakeups } : {}),
             });
           }
         } else if (r.trigger === 12 && enemyOfficers.has(r.p1)) {
@@ -692,6 +730,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               turn: 0,
               spawnCount: enemySpawns,
               ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
+              ...(wakeups.length > 0 ? { wakeups } : {}),
             });
           }
         } else if ((r.trigger === 6 || r.trigger === 11) && !cmds.some((c) => c.name === 'MAP_CHIP')) {
@@ -718,6 +757,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                 turn: 0,
                 spawnCount: enemySpawns,
                 ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
+                ...(wakeups.length > 0 ? { wakeups } : {}),
               });
             }
           }
@@ -727,6 +767,10 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       // 2b) Turn-based scripted GAME_OVER deadline (e.g. fire spreads on turn 28)
       if (r.trigger === 9 && r.p1 > 0 && hasGameOver) {
         scriptDeadline = scriptDeadline === undefined ? r.p1 : Math.min(scriptDeadline, r.p1);
+      }
+      // 2c) Turn-based scripted survive-to-turn auto-victory (trigger 9 -> BATTLE_END without GAME_OVER)
+      if (r.trigger === 9 && r.p1 > 0 && isVictory && !hasGameOver) {
+        surviveVictoryTurn = surviveVictoryTurn === undefined ? r.p1 : Math.min(surviveVictoryTurn, r.p1);
       }
 
       // 3) Collectible treasure / hidden item cells (unitAt / unitInArea -> ADD_ITEM without ending battle)
@@ -782,12 +826,29 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
         const x = (r.p2 >> 8) & 0xff;
         const y = r.p2 & 0xff;
         exits.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, teamBonusExp: bonusExp });
+      } else if (r.trigger === 6 && allAllyOfficers.has(r.p1) && !ourOfficers.has(r.p1)) {
+        const x = (r.p2 >> 8) & 0xff;
+        const y = r.p2 & 0xff;
+        npcExits.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, teamBonusExp: bonusExp });
       } else if (r.trigger === 11 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
         const x1 = (r.p2 >> 8) & 0xff;
         const y1 = r.p2 & 0xff;
         const x2 = (r.p3 >> 8) & 0xff;
         const y2 = r.p3 & 0xff;
         exits.push({
+          officer: r.p1,
+          x1: Math.min(x1, x2),
+          y1: Math.min(y1, y2),
+          x2: Math.max(x1, x2),
+          y2: Math.max(y1, y2),
+          teamBonusExp: bonusExp,
+        });
+      } else if (r.trigger === 11 && allAllyOfficers.has(r.p1) && !ourOfficers.has(r.p1)) {
+        const x1 = (r.p2 >> 8) & 0xff;
+        const y1 = r.p2 & 0xff;
+        const x2 = (r.p3 >> 8) & 0xff;
+        const y2 = r.p3 & 0xff;
+        npcExits.push({
           officer: r.p1,
           x1: Math.min(x1, x2),
           y1: Math.min(y1, y2),
@@ -810,6 +871,8 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     hasCombatVictory,
     ...(routVictoryOnly ? { routVictoryOnly: true } : {}),
     exits,
+    ...(npcExits.length ? { npcExits } : {}),
+    ...(surviveVictoryTurn !== undefined ? { surviveVictoryTurn } : {}),
     preferredVictory,
     treasures,
     adjEvents,
@@ -976,7 +1039,9 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
             ? '적군 반감'
             : ev.kind === 'unlock'
               ? '지형·적교 개방'
-              : '아이템';
+              : ev.kind === 'victory'
+                ? '즉시 승리'
+                : '아이템';
     const ends = isBattleEndingEvent(ev, s, victorySlot);
     const tail = ends && otherEnemyCount(ev.enemyOfficer) > 0 ? ' [적 소탕 후 마무리]' : '';
     lines.push(`특수 인접 이벤트(${label}): ${nameOf(ev.actorOfficer)} ↔ ${nameOf(ev.enemyOfficer)}${tail}`);
@@ -986,11 +1051,23 @@ export function describeStageIntel(intel: StageIntel | null | undefined, s: Batt
   }
   const cur1Based = s.turn + 1;
   for (const am of intel.ambushes ?? []) {
+    const wakeN = am.wakeups?.length ?? 0;
+    const desc =
+      am.spawnCount > 0 && wakeN > 0
+        ? `적 증원 ${am.spawnCount}·각성 ${wakeN}부대`
+        : am.spawnCount > 0
+          ? `적 증원 ~${am.spawnCount}부대`
+          : `적 거점 각성 ${wakeN}부대`;
     if (am.kind === 'area') {
-      lines.push(`매복 구역 경보: (${am.x1},${am.y1})~(${am.x2},${am.y2}) 진입 시 적 증원 ~${am.spawnCount}부대`);
+      const label = am.spawnCount > 0 ? '매복 구역 경보' : '거점 각성 구역 경보';
+      lines.push(`${label}: (${am.x1},${am.y1})~(${am.x2},${am.y2}) 진입 시 ${desc}`);
     } else if (am.kind === 'turn' && am.turn > cur1Based && am.turn <= cur1Based + 5) {
-      lines.push(`적 증원 예고: ${am.turn}턴 적 증원 ~${am.spawnCount}부대`);
+      const label = am.spawnCount > 0 ? '적 증원 예고' : '적 거점 각성 예고';
+      lines.push(`${label}: ${am.turn}턴 ${desc}`);
     }
+  }
+  if (intel.surviveVictoryTurn !== undefined && intel.surviveVictoryTurn > cur1Based) {
+    lines.push(`생존 승리 조건: ${intel.surviveVictoryTurn}턴까지 생존 시 자동 승리`);
   }
   const fmtExit = (ex: ExitObjective) =>
     ex.x1 === ex.x2 && ex.y1 === ex.y2 ? `(${ex.x1},${ex.y1})` : `(${ex.x1},${ex.y1})~(${ex.x2},${ex.y2})`;

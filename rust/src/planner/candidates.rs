@@ -723,7 +723,7 @@ pub fn generate_unit_candidates(
                 }
             }
         }
-        // Active duel / defection approach gradient when distance > 1 (prevents recruitable-defect timeouts!)
+        // Active duel / defection / instant-win adjacency approach gradient when distance > 1
         if !is_escape && !lethal && !my_duels.is_empty() {
             let mut best_duel_pull = 0.0f32;
             for d in &my_duels {
@@ -792,6 +792,17 @@ pub fn generate_unit_candidates(
                 vip_pos_adj += 1_500.0;
             } else {
                 vip_pos_adj -= eff_dmg * 2.2 + (attackers as f32) * 750.0;
+            }
+            let mut min_ed = 99usize;
+            for &es in &alive_enemies {
+                let eu = &sim.units[es as usize];
+                let d = manhattan(tx, ty, eu.x as usize, eu.y as usize);
+                if d < min_ed {
+                    min_ed = d;
+                }
+            }
+            if min_ed < 99 {
+                vip_pos_adj += (min_ed.min(10) as f32) * 85.0;
             }
             if is_rec {
                 vip_pos_adj += 550.0;
