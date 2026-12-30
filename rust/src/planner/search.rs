@@ -508,14 +508,14 @@ fn score_playout_stats(
         // 100%-win active FightThenEscape schedules that earn materially higher EXP before cleanly exiting!
         if (is_escape_plan || won_by_exit_cleanly) && style != PolicyStyle::Escape {
             let passive_esc_delay = matches!(style, PolicyStyle::BaitSafe | PolicyStyle::RegroupHeal | PolicyStyle::ChokeHold);
-            sc -= if passive_esc_delay && win_rate >= 0.80 && ctx.vip_hp_ratio >= 0.65 {
-                320_000.0
-            } else if proven_esc_farm {
+            sc -= if proven_esc_farm && (ctx.total_team_hp_items > 0 || !passive_esc_delay) {
                 if exit_has_higher_bonus {
                     0.0
                 } else {
                     8_000.0
                 }
+            } else if passive_esc_delay && win_rate >= 0.80 && ctx.vip_hp_ratio >= 0.65 {
+                320_000.0
             } else if win_rate >= 0.80 {
                 140_000.0
             } else {
@@ -2047,6 +2047,8 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             (PolicyStyle::Phalanx, true, 10, PlayoutSchedule::single(PlayoutMode::FortressHold)),
             (PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 6, PlayoutMode::EscapeFlank)),
             (PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 6, PlayoutMode::ExitHoldFarm)),
+            (PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::EscapeFlank)),
+            (PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::ExitHoldFarm)),
             (PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 4, PlayoutMode::EscapeFlank)),
             (PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 8, PlayoutMode::EscapeFlank)),
             (PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 8, PlayoutMode::EscapeFlank)),
@@ -2054,12 +2056,20 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             (PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 10, PlayoutMode::ExitHoldFarm)),
         ];
         if full_horizon >= 16 {
+            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 16, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 16, PlayoutMode::ExitHoldFarm)));
             eb_specs.push((PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 14, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 16, PlayoutMode::ExitHoldFarm)));
             eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 14, PlayoutMode::EscapeFlank)));
+        }
+        if full_horizon >= 22 {
+            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 22, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 20, PlayoutMode::EscapeFlank)));
         }
         if !ctx.all_rec_coords.is_empty() && !ctx.has_band_unit && !ctx.has_area_heal && full_horizon >= 10 {
             eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 6, PlayoutMode::RecShuttleFarm)));
             if full_horizon >= 14 && ctx.tracked_ours.len() >= 3 {
+                eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::RecShuttleFarm)));
                 eb_specs.push((PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 8, PlayoutMode::RecShuttleFarm)));
                 eb_specs.push((PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 12, PlayoutMode::RecShuttleFarm)));
             }

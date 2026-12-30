@@ -1078,6 +1078,36 @@ pub fn generate_rec_shuttle_turn(
         let mut fallback_sc = f32::NEG_INFINITY;
 
         let can_exit_here = !inp.escape_coords.is_empty() && ctx.can_trigger_exit(inp, slot);
+        let has_safe_wait_tile = tiles.iter().any(|&(tx, ty)| {
+            if reserved_cells.contains(&(tx, ty)) {
+                return false;
+            }
+            if can_exit_here
+                && ctx.escape_cells.get(ty * st.width + tx).copied().unwrap_or(false)
+                && tiles.len() > 1
+            {
+                return false;
+            }
+            if let Some((da, de)) = ending_duel {
+                if da == slot
+                    && manhattan(tx, ty, cur_sim.units[de as usize].x as usize, cur_sim.units[de as usize].y as usize) == 1
+                {
+                    return false;
+                }
+            }
+            let idx = ty * st.width + tx;
+            if ctx.ambush_cells.get(idx).copied().unwrap_or(false) {
+                return false;
+            }
+            let (t_inc, _, _, a_cnt, _) =
+                tile_threat(st, &cur_sim, &alive_enemies, dead_mask, awake_wait_mask, slot, tx, ty);
+            let is_r = on_recovery_terrain_sim(st, &cur_sim, tx, ty);
+            t_inc == 0
+                || (is_r
+                    && t_inc < 185
+                    && (!vip || (a_cnt <= 1 && (o.hp as i32) - t_inc >= margin.max((mh * 30) / 100)))
+                    && (o.hp as i32) > t_inc + margin)
+        });
         for &(tx, ty) in &tiles {
             if reserved_cells.contains(&(tx, ty)) {
                 continue;
@@ -1497,6 +1527,7 @@ pub fn generate_rec_shuttle_turn(
 
             // Option 2B: Legal Healing Items (콩/보리/쌀/술) — emergency survival & remote-front sustain (NEVER waste on NPCs or safe units next to free villages!)
             {
+                let scarce_rec_farm = ctx.total_team_hp_items <= 8 && !rec_pool.is_empty();
                 let my_mp_f = (move_points(o, &st.items) as f32).max(2.0);
                 let mut seen_hi = [false; 256];
                 for idx_i in 0..8usize {
@@ -1540,8 +1571,11 @@ pub fn generate_rec_shuttle_turn(
                         }
                         let need_hp = (spec.kind & 1) != 0
                             && if self_use {
-                                let emergency_self = !survive_wait
-                                    || (total_inc > 0 && (o.hp as i32) - total_inc < (mh * (if vip { 44 } else { 36 })) / 100 && !rec_heals_net);
+                                let emergency_self = (!survive_wait && (!has_safe_wait_tile || total_inc >= (o.hp as i32) - margin))
+                                    || (!has_safe_wait_tile
+                                        && total_inc > 0
+                                        && (o.hp as i32) - total_inc < (mh * (if vip { 44 } else { 36 })) / 100
+                                        && !rec_heals_net);
                                 let far_from_rec = rec_pool.is_empty() || rec_d > (my_mp_f * 2.4).max(10.0);
                                 emergency_self
                                     || (far_from_rec
@@ -1559,10 +1593,15 @@ pub fn generate_rec_shuttle_turn(
                             continue;
                         }
                         let missing = (a_mhp - ao.hp as i32).max(0) as f32;
-                        let save_bonus = if self_use && !survive_wait { 4_200.0 } else { 0.0 };
-                        let sc_it = 6_200.0
+                        let save_bonus = if self_use && !survive_wait && !has_safe_wait_tile { 4_200.0 } else { 0.0 };
+                        let base_it = if scarce_rec_farm && !a_vip && has_safe_wait_tile {
+                            4_800.0
+                        } else {
+                            6_200.0
+                        };
+                        let sc_it = base_it
                             + save_bonus
-                            + (if need_hp { missing * (if a_vip { 13.5 } else { 8.5 }) } else { 1_600.0 })
+                            + (if need_hp { missing * (if a_vip { 13.5 } else { 7.5 }) } else { 1_600.0 })
                             + (if !self_use && inp.exp_weights[aslot as usize] > inp.exp_weights[slot as usize] * 1.15 { 750.0 } else { 0.0 })
                             - (total_inc as f32) * 3.8;
                         if sc_it > best_sc {
@@ -2707,8 +2746,8 @@ fn run_phase_b_farm(
                 });
             }
 
-            // Option A2: Legal Healing Items (콩/보리/쌀) during Phase B — ONLY when no nearby free recovery village or emergency!
-            if rem_left >= 5 && !on_sb_rec && !blocks_sb_path {
+            // Option A2: Legal Healing Items (콩/보리/쌀) during Phase B — ONLY when no free recovery villages exist or abundant items!
+            if rem_left >= 5 && !on_sb_rec && !blocks_sb_path && (rec_pool.is_empty() || ctx.total_team_hp_items > 8) {
                 let my_mp_f = (move_points(o, &st.items) as f32).max(2.0);
                 let mut seen_hi = [false; 256];
                 for idx_i in 0..8usize {

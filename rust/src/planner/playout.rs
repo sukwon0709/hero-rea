@@ -847,8 +847,13 @@ pub fn run_scheduled_playout_with_state(
                 }
             }
             let item_backed_hold = ctx.total_team_hp_items > 0;
-            let exit_contested = exit_foes_near >= 2
-                || (foe_reaches_exit && (!item_backed_hold || our_len <= 2 || escorts_near_exit == 0));
+            let strong_item_escort = item_backed_hold && our_len >= 4 && escorts_near_exit >= 2 && vip_hp_r >= 0.65;
+            let exit_contested = if strong_item_escort {
+                exit_foes_near >= 4 || (foe_reaches_exit && exit_foes_near >= 3)
+            } else {
+                exit_foes_near >= 2
+                    || (foe_reaches_exit && (!item_backed_hold || our_len <= 2 || escorts_near_exit == 0))
+            };
             let eta = if er_d_exit < 0xffff {
                 ((er_d_exit as i32) + (er_mp as i32) - 1) / (er_mp as i32) + 1
             } else {
@@ -862,7 +867,7 @@ pub fn run_scheduled_playout_with_state(
                 || vip_hp_r < 0.58
                 || exit_contested
                 || (our_len <= 2 && foe_len >= 3)
-                || (foe_len >= 4 && (!item_backed_hold || escorts_near_exit < 2))
+                || (foe_len >= (if strong_item_escort { 7 } else { 4 }) && (!item_backed_hold || escorts_near_exit < 2 || strong_item_escort))
                 || (foe_len == 0 && !can_idle_farm_empty);
             if exit_hold_approach || exit_hold_release {
                 spare_sb = false;
@@ -1019,7 +1024,9 @@ pub fn run_scheduled_playout_with_state(
                     (PolicyStyle::BossStrike, true)
                 } else if mobile_foes == 0 || rem_left <= ctx.finish_buffer + 5 {
                     (PolicyStyle::Assault, true)
-                } else if (zero_items && wait_enemies >= 2 && charging_enemies == 0) || charging_enemies >= our_len + 2 {
+                } else if ((zero_items || (!ctx.has_band_unit && !ctx.has_area_heal)) && wait_enemies >= 2 && charging_enemies == 0)
+                    || charging_enemies >= our_len + 2
+                {
                     (PolicyStyle::BaitSafe, true)
                 } else {
                     (PolicyStyle::Phalanx, true)

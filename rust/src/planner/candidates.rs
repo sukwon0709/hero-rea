@@ -805,9 +805,16 @@ pub fn generate_unit_candidates(
                 continue;
             }
         }
-        // Defer premature ends_battle duel triggers during SafeFarm OR spare_sandbag sweep OR normal sweep when enemies remain & clock is ample
+        // Defer premature ends_battle duel triggers during SafeFarm OR spare_sandbag sweep OR normal sweep OR exit-bonus maps when clock is ample
         let spare_sb = is_farm || uctx.spare_sandbag;
+        let defer_exit_duel_global = !is_boss_strike
+            && !is_special_win
+            && inp.exit_bonus_exp > inp.combat_bonus_exp
+            && ctx.escape_reachable
+            && !inp.escape_coords.is_empty()
+            && live_rem_turns > 3;
         let defer_ending_duel = spare_sb
+            || defer_exit_duel_global
             || (!is_special_win
                 && !is_boss_strike
                 && !is_escape
@@ -823,14 +830,32 @@ pub fn generate_unit_candidates(
                     continue;
                 }
                 let eu = &sim.units[d.enemy_slot as usize];
+                let vip_live_threatened = !spare_sb
+                    && ctx.leader_slot != NONE
+                    && sim.units[ctx.leader_slot as usize].status == status::FIELD
+                    && {
+                        let vu = &sim.units[ctx.leader_slot as usize];
+                        let vo = sim.officer_of(ctx.leader_slot);
+                        if (vo.hp as f32) / (max_hp(vo).max(1) as f32) >= 0.45 {
+                            false
+                        } else {
+                            let eo = sim.officer_of(d.enemy_slot);
+                            let emp = if eu.mode == ai_mode::HOLD { 0 } else { move_points(eo, &st.items) as usize };
+                            let erng = if CLASS_RANGE[eo.cls as usize] >= 2 { 2 } else { 1 };
+                            manhattan(vu.x as usize, vu.y as usize, eu.x as usize, eu.y as usize) <= emp + erng
+                        }
+                    };
+                if vip_live_threatened {
+                    continue;
+                }
                 let dm = manhattan(tx, ty, eu.x as usize, eu.y as usize);
                 if dm == 1 {
                     adj_ends = true;
                     break;
                 }
                 // If an ending-duel foe is mobile/charging or WAIT (e.g. #3 Sindo Chunyu Qiong!), stay outside its
-                // enemy-phase walk+adjacent reach during ExitHoldFarm / spare_sb so it cannot walk up and prematurely end the battle!
-                if (is_exit_hold_farm || is_farm || (uctx.spare_sandbag && inp.exit_bonus_exp > inp.combat_bonus_exp))
+                // enemy-phase walk+adjacent reach during ExitHoldFarm / spare_sb / exit-bonus Escape so it cannot walk up and prematurely end the battle!
+                if (is_exit_hold_farm || is_farm || defer_exit_duel_global || (uctx.spare_sandbag && inp.exit_bonus_exp > inp.combat_bonus_exp))
                     && d.ends_battle
                     && eu.mode != ai_mode::HOLD
                     && (eu.flags & unit_flag::CONFUSED) == 0
@@ -842,7 +867,7 @@ pub fn generate_unit_candidates(
                     }
                 }
             }
-            if adj_ends {
+            if adj_ends && tiles.len() > 1 {
                 continue;
             }
         }
@@ -1062,12 +1087,18 @@ pub fn generate_unit_candidates(
                 });
                 if is_escape
                     && !can_exit
-                    && zero_items
                     && !is_zoc_intercept
                     && my_mp_u16 > vip_mp
-                    && uctx.vip_pos.map_or(false, |(vx, vy)| manhattan(tx, ty, vx, vy) > 6)
+                    && uctx.vip_pos.map_or(false, |(vx, vy)| {
+                        let d_v = manhattan(tx, ty, vx, vy);
+                        if zero_items {
+                            d_v > 6
+                        } else {
+                            alive_enemies.len() >= 5 && d_v > 9
+                        }
+                    })
                 {
-                    pos_sc -= 1_400.0; // Fast cavalry escorts hold convoy cohesion instead of solo-dying 7+ tiles ahead!
+                    pos_sc -= if zero_items { 1_400.0 } else { 1_150.0 }; // Fast cavalry escorts hold convoy cohesion instead of solo-dying 10+ tiles away!
                 }
             }
             if attackers > 0 && u.morale < (if vip { 46 } else { 34 }) {
@@ -1086,7 +1117,8 @@ pub fn generate_unit_candidates(
                     && alive_enemies.len() >= 3)
             {
                 if attackers >= 1 && attackers <= max_pull && (o.hp as f32) - eff_dmg >= (mh as f32) * 0.44 {
-                    pos_sc += (if is_baiter { 880.0 } else { 420.0 }) + t_def * 8.0 + if is_rec { 280.0 } else { 0.0 };
+                    let single_pull_bonus = if !ctx.has_band_unit && !ctx.has_area_heal && attackers == 1 { 300.0 } else { 0.0 };
+                    pos_sc += (if is_baiter { 880.0 } else { 420.0 }) + single_pull_bonus + t_def * 8.0 + if is_rec { 280.0 } else { 0.0 };
                 }
             } else if is_bait {
                 if attackers >= 1 {
@@ -2004,6 +2036,8 @@ pub fn generate_unit_candidates(
                         340.0
                     } else if d.is_defect {
                         180.0
+                    } else if !ctx.has_band_unit && !ctx.has_area_heal && !d.ends_battle && d.gives_duel_exp && hp_ratio >= 0.50 {
+                        185.0
                     } else {
                         115.0
                     };
@@ -2396,6 +2430,20 @@ pub fn generate_unit_candidates(
             if manhattan(tx, ty, eu.x as usize, eu.y as usize) != 1 {
                 return false;
             }
+            let vip_live_threatened = ctx.leader_slot != NONE
+                && sim.units[ctx.leader_slot as usize].status == status::FIELD
+                && {
+                    let vu = &sim.units[ctx.leader_slot as usize];
+                    let vo = sim.officer_of(ctx.leader_slot);
+                    if (vo.hp as f32) / (max_hp(vo).max(1) as f32) >= 0.45 {
+                        false
+                    } else {
+                        let eo = sim.officer_of(d.enemy_slot);
+                        let emp = if eu.mode == ai_mode::HOLD { 0 } else { move_points(eo, &st.items) as usize };
+                        let erng = if CLASS_RANGE[eo.cls as usize] >= 2 { 2 } else { 1 };
+                        manhattan(vu.x as usize, vu.y as usize, eu.x as usize, eu.y as usize) <= emp + erng
+                    }
+                };
             let defer_exit_duel = d.ends_battle
                 && !is_boss_strike
                 && !is_special_win
@@ -2403,7 +2451,7 @@ pub fn generate_unit_candidates(
                 && ctx.escape_reachable
                 && !inp.escape_coords.is_empty()
                 && live_rem_turns > 3
-                && !(uctx.vip_hp_ratio < 0.45 && uctx.vip_threateners.contains(&d.enemy_slot));
+                && !vip_live_threatened;
             defer_exit_duel || (spare_sb && (d.ends_battle || (d.is_defect && alive_enemies.len() <= 2)))
         });
         if triggers_suppressed_duel && tiles.len() > 1 {
@@ -3960,6 +4008,25 @@ pub fn generate_unit_candidates(
                             uctx.role_plan.is_in_danger(aslot, ao.hp, a_vip)
                         };
                         let scarce_rec = ctx.total_team_hp_items <= 8 && (!ctx.all_rec_coords.is_empty() || ctx.has_heal_tactic);
+                        let exit_wins_now = is_escape
+                            && !can_exit
+                            && !hold_exit_soft
+                            && !suppress_exit_tile
+                            && ctx.escape_reachable
+                            && ctx.escape_map.as_deref().map_or(false, |em| {
+                                let er = ctx.exit_runner_slot(inp, sim);
+                                if er != NONE && sim.units[er as usize].status == status::FIELD {
+                                    let eu = &sim.units[er as usize];
+                                    let eo = sim.officer_of(er);
+                                    let ed = em[eu.y as usize * st.width + eu.x as usize];
+                                    ed <= (move_points(eo, &st.items) as u16)
+                                } else {
+                                    false
+                                }
+                            });
+                        if exit_wins_now && !a_vip {
+                            continue;
+                        }
                         let a_on_rec = if aslot == slot {
                             crate::engine::ai::on_recovery_terrain_sim(st, sim, tx, ty)
                         } else {
