@@ -502,7 +502,36 @@ pub struct ThreatMap {
     pub enemy_can_hit: Vec<Vec<u8>>, // per-enemy bit/flag (1=can hit cell)
 }
 
+/// Returns a bitmask of enemy slots (0..64) scheduled to wake from HOLD via same-turn `SET_AI` (`rein.turn == inp.turn + 1`).
+#[inline]
+pub fn waking_now_mask(inp: &PlannerInput) -> u64 {
+    if inp.turn_reinforcements.is_empty() {
+        return 0;
+    }
+    let cur_t1 = (inp.turn as usize) + 1;
+    let mut mask = 0u64;
+    for rein in &inp.turn_reinforcements {
+        if (rein.turn as usize) == cur_t1 {
+            for w in &rein.wakeups {
+                if w.mode != ai_mode::HOLD && (w.slot as usize) < 64 {
+                    mask |= 1u64 << (w.slot as u32);
+                }
+            }
+        }
+    }
+    mask
+}
+
 pub fn compute_threat_map(st: &StaticData, sim: &SimState, enemy_slots: &[u8]) -> ThreatMap {
+    compute_threat_map_with_wakeups(st, sim, enemy_slots, 0)
+}
+
+pub fn compute_threat_map_with_wakeups(
+    st: &StaticData,
+    sim: &SimState,
+    enemy_slots: &[u8],
+    waking_mask: u64,
+) -> ThreatMap {
     let n = st.width * st.height;
     let mut cell_enemy_count = vec![0u8; n];
     let mut cell_max_single_atk = vec![0u16; n];
@@ -520,7 +549,8 @@ pub fn compute_threat_map(st: &StaticData, sim: &SimState, enemy_slots: &[u8]) -
             continue;
         }
         let eo = sim.officer_of(es);
-        let mp = if eu.mode == ai_mode::HOLD {
+        let wakes_now = (es as usize) < 64 && ((waking_mask >> (es as u32)) & 1) != 0;
+        let mp = if eu.mode == ai_mode::HOLD && !wakes_now {
             0
         } else {
             move_points(eo, &st.items)

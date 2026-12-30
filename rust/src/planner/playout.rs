@@ -847,8 +847,24 @@ pub fn run_scheduled_playout_with_state(
                 }
             }
             let item_backed_hold = ctx.total_team_hp_items > 0;
+            let early_non_band = !ctx.has_band_unit && !ctx.has_area_heal;
             let strong_item_escort = item_backed_hold && our_len >= 4 && escorts_near_exit >= 2 && vip_hp_r >= 0.65;
-            let exit_contested = if strong_item_escort {
+            let clean_mopup_hold = early_non_band && our_len >= 3 && foe_len <= 2 && escorts_near_exit >= 1 && vip_hp_r >= 0.65;
+            let safe_uncontested_hold = early_non_band
+                && our_len >= 4
+                && escorts_near_exit >= 2
+                && vip_hp_r >= 0.72
+                && foe_len <= 6
+                && exit_foes_near <= 1
+                && !foe_reaches_exit;
+            let early_dominant_hold = early_non_band
+                && our_len >= 3
+                && escorts_near_exit >= 2
+                && vip_hp_r >= 0.70
+                && (foe_len <= our_len || (charging_enemies <= 1 && foe_len <= 6));
+            let exit_contested = if clean_mopup_hold || early_dominant_hold {
+                false
+            } else if strong_item_escort {
                 exit_foes_near >= 4 || (foe_reaches_exit && exit_foes_near >= 3)
             } else {
                 exit_foes_near >= 2
@@ -862,12 +878,17 @@ pub fn run_scheduled_playout_with_state(
             exit_hold_release_buf = (eta + 2).clamp(3, 18);
             let can_idle_farm_empty = foe_len == 0
                 && (ctx.has_band_unit || ctx.has_area_heal || ctx.has_heal_tactic);
+            let foe_cap_exceeded = if strong_item_escort || safe_uncontested_hold || early_dominant_hold {
+                foe_len >= 7
+            } else {
+                foe_len >= 4 && (!item_backed_hold || escorts_near_exit < 2)
+            };
             exit_hold_approach = !any_in_pocket;
             exit_hold_release = rem_left <= exit_hold_release_buf
                 || vip_hp_r < 0.58
                 || exit_contested
                 || (our_len <= 2 && foe_len >= 3)
-                || (foe_len >= (if strong_item_escort { 7 } else { 4 }) && (!item_backed_hold || escorts_near_exit < 2 || strong_item_escort))
+                || foe_cap_exceeded
                 || (foe_len == 0 && !can_idle_farm_empty);
             if exit_hold_approach || exit_hold_release {
                 spare_sb = false;
@@ -1035,18 +1056,28 @@ pub fn run_scheduled_playout_with_state(
             PlayoutMode::KiteAmbush => {
                 // Closed-loop event-reactive ambush handling: advance in Phalanx until ambush/defeat-wakeup pops,
                 // then immediately absorb & shred the waking wave in ChokeHold/BaitSafe for 4 turns before counterattacking!
+                let prefer_exit_win = inp.exit_bonus_exp > inp.combat_bonus_exp
+                    && ctx.escape_reachable
+                    && !inp.escape_coords.is_empty()
+                    && inp.preferred_victory != 1;
+                let esc_buf = (ctx.escape_turns_needed + 3).clamp(5, 16);
+                let esc_emerg = (ctx.escape_turns_needed + 1).clamp(3, 10);
                 let in_ambush_shock = state.ambush_popped
                     && state.depth <= state.ambush_popped_turn.saturating_add(4)
                     && charging_enemies >= 3;
-                if vip_hp_r < 0.58 {
+                if prefer_exit_win && rem_left <= esc_emerg && vip_hp_r >= 0.28 {
+                    (PolicyStyle::Escape, true)
+                } else if vip_hp_r < 0.58 {
                     (PolicyStyle::RegroupHeal, true)
+                } else if prefer_exit_win && (foe_len <= 1 || (rem_left <= esc_buf && foe_len <= 4)) {
+                    (PolicyStyle::Escape, true)
                 } else if in_ambush_shock {
                     if !ctx.choke_coords.is_empty() && state.depth <= state.ambush_popped_turn.saturating_add(2) {
                         (PolicyStyle::ChokeHold, true)
                     } else {
                         (PolicyStyle::BaitSafe, true)
                     }
-                } else if !spare_sb && ctx.boss_slot != NONE && !inp.rout_victory_only && (rem_left <= ctx.finish_buffer + 4 || foe_len <= 2) {
+                } else if !spare_sb && !prefer_exit_win && ctx.boss_slot != NONE && !inp.rout_victory_only && (rem_left <= ctx.finish_buffer + 4 || foe_len <= 2) {
                     (PolicyStyle::BossStrike, true)
                 } else if mobile_foes == 0 || rem_left <= ctx.finish_buffer + 5 {
                     (PolicyStyle::Assault, true)

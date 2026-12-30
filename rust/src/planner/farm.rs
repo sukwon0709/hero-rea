@@ -2030,10 +2030,13 @@ fn run_closeout_turn(
             if reserved_cells.contains(&(tx, ty)) {
                 continue;
             }
-            if !is_duelist && !prefer_exit_closeout {
-                if let Some(de) = duel_foe {
-                    let eu = &cur_sim.units[de as usize];
-                    if manhattan(tx, ty, eu.x as usize, eu.y as usize) == 1 && tiles.len() > 1 {
+            if let Some((da, de)) = ending_duel {
+                let eu = &cur_sim.units[de as usize];
+                if manhattan(tx, ty, eu.x as usize, eu.y as usize) == 1 && tiles.len() > 1 {
+                    if prefer_exit_closeout && da == slot && rem_left > 2 && !vip_in_danger {
+                        continue; // Never accidentally trigger +0-bonus ending duel during +50 exit closeout!
+                    }
+                    if !is_duelist && !prefer_exit_closeout {
                         continue; // Keep adjacent duel tiles open for the ending duelist!
                     }
                 }
@@ -2222,7 +2225,7 @@ fn run_closeout_turn(
                         && exit_runner.is_some()
                         && !inp.rout_victory_only
                         && es == ctx.boss_slot
-                        && kills
+                        && (kills || (dmg * 3 / 2) + 30 >= rem_h)
                         && rem_left > 1
                     {
                         continue;

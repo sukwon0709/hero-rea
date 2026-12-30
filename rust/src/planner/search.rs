@@ -128,14 +128,30 @@ fn eval_plan_lookahead(
     sc_buf: &mut AiScratch,
     sims_run: &mut u32,
 ) -> (f64, RolloutState) {
-    let mut node = step_full_turn(root, first_turn, inp, ctx, sc_buf, seed);
-    *sims_run += 1;
+    let cur_t1 = (inp.turn as usize) + 1;
     let mut spawned = [false; 64];
+    let has_d0_rein = inp.turn_reinforcements.iter().enumerate().any(|(ri, r)| ri < 64 && (r.turn as usize) == cur_t1);
+    let mut node = if has_d0_rein {
+        let mut root_d0 = root.clone();
+        for (ri, rein) in inp.turn_reinforcements.iter().enumerate() {
+            if ri < 64 && !spawned[ri] && (rein.turn as usize) == cur_t1 {
+                spawned[ri] = true;
+                inject_reinforcements(&inp.st, &mut root_d0.sim, rein);
+                if (rein.effect_flags & 16) != 0 {
+                    root_d0.victory_switches_expired = true;
+                }
+            }
+        }
+        step_full_turn(&root_d0, first_turn, inp, ctx, sc_buf, seed)
+    } else {
+        step_full_turn(root, first_turn, inp, ctx, sc_buf, seed)
+    };
+    *sims_run += 1;
     for d in 1..lookahead_turns {
         if node.won_turn > 0 || node.vip_dead_turn > 0 {
             break;
         }
-        let sim_turn_1 = (inp.turn as usize) + 1 + d;
+        let sim_turn_1 = cur_t1 + d;
         for (ri, rein) in inp.turn_reinforcements.iter().enumerate() {
             if ri < 64 && !spawned[ri] && (rein.turn as usize) == sim_turn_1 {
                 spawned[ri] = true;
@@ -783,7 +799,12 @@ fn build_search_maps(
 ) -> SearchMaps {
     let st = &inp.st;
     let enemy_slots = get_alive_enemies(sim);
-    let tm = compute_threat_map(st, sim, &enemy_slots);
+    let tm = crate::planner::context::compute_threat_map_with_wakeups(
+        st,
+        sim,
+        &enemy_slots,
+        crate::planner::context::waking_now_mask(inp),
+    );
     let spec = compute_special_assignments(inp, sim, ctx, &tm, style, plan_slots, 0);
 
     let locked_sw = locked_gate_switch_goals(inp, sim, ctx, 0);
@@ -1382,10 +1403,14 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         };
         let mut exit_foes_near = 0usize;
         let mut foe_reaches_exit = false;
+        let mut root_charging_foes = 0usize;
         for es in PLAYER_SLOTS..UNIT_SLOTS {
             let eu = &inp.sim.units[es];
             if eu.status != status::FIELD || (eu.flags & unit_flag::CONFUSED) != 0 {
                 continue;
+            }
+            if eu.mode != ai_mode::HOLD && eu.mode != ai_mode::WAIT {
+                root_charging_foes += 1;
             }
             let eo = inp.sim.officer_of(es as u8);
             if eo.cls == CLASS_BAND || eo.cls == CLASS_SUPPLY {
@@ -1406,20 +1431,46 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             }
         }
         let item_backed_hold = ctx.total_team_hp_items > 0;
-        let exit_contested = exit_foes_near >= 2
-            || (foe_reaches_exit && (!item_backed_hold || ctx.tracked_ours.len() <= 2 || escorts_near_exit == 0));
+        let early_non_band = !ctx.has_band_unit && !ctx.has_area_heal;
+        let strong_item_escort = item_backed_hold && ctx.tracked_ours.len() >= 4 && escorts_near_exit >= 2 && ctx.vip_hp_ratio >= 0.65;
+        let clean_mopup_hold = early_non_band && ctx.tracked_ours.len() >= 3 && ctx.init_enemy_count <= 2 && escorts_near_exit >= 1 && ctx.vip_hp_ratio >= 0.65;
+        let safe_uncontested_hold = early_non_band
+            && ctx.tracked_ours.len() >= 4
+            && escorts_near_exit >= 2
+            && ctx.vip_hp_ratio >= 0.72
+            && ctx.init_enemy_count <= 6
+            && exit_foes_near <= 1
+            && !foe_reaches_exit;
+        let early_dominant_hold = early_non_band
+            && ctx.tracked_ours.len() >= 3
+            && escorts_near_exit >= 2
+            && ctx.vip_hp_ratio >= 0.70
+            && (ctx.init_enemy_count <= ctx.tracked_ours.len() || (root_charging_foes <= 1 && ctx.init_enemy_count <= 6));
+        let exit_contested = if clean_mopup_hold || early_dominant_hold {
+            false
+        } else if strong_item_escort {
+            exit_foes_near >= 4 || (foe_reaches_exit && exit_foes_near >= 3)
+        } else {
+            exit_foes_near >= 2
+                || (foe_reaches_exit && (!item_backed_hold || ctx.tracked_ours.len() <= 2 || escorts_near_exit == 0))
+        };
         let eta = if er_d_exit < 0xffff {
             ((er_d_exit as i32) + (er_mp as i32) - 1) / (er_mp as i32) + 1
         } else {
             12
         };
         let release_buf = (eta + 2).clamp(3, 18);
+        let foe_cap_exceeded = if strong_item_escort || safe_uncontested_hold || early_dominant_hold {
+            ctx.init_enemy_count >= 7
+        } else {
+            ctx.init_enemy_count >= 4 && (!item_backed_hold || escorts_near_exit < 2)
+        };
         let approach = !any_in_pocket;
         let release = ctx.rem_turns <= release_buf
             || ctx.vip_hp_ratio < 0.58
             || exit_contested
             || (ctx.tracked_ours.len() <= 2 && ctx.init_enemy_count >= 3)
-            || (ctx.init_enemy_count >= 4 && (!item_backed_hold || escorts_near_exit < 2));
+            || foe_cap_exceeded;
         (approach, release)
     };
     let exit_hold_root_esc = exit_hold_root_approach || exit_hold_root_release;
@@ -2064,7 +2115,19 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         }
         if full_horizon >= 22 {
             eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 22, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 22, PlayoutMode::ExitHoldFarm)));
             eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 20, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 20, PlayoutMode::ExitHoldFarm)));
+        }
+        if ctx.has_area_ambushes {
+            eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::KiteAmbush, 12, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::KiteAmbush, 14, PlayoutMode::ExitHoldFarm)));
+            if full_horizon >= 18 {
+                eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::KiteAmbush, 18, PlayoutMode::ExitHoldFarm)));
+            }
+            if full_horizon >= 22 {
+                eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::KiteAmbush, 22, PlayoutMode::EscapeFlank)));
+            }
         }
         if !ctx.all_rec_coords.is_empty() && !ctx.has_band_unit && !ctx.has_area_heal && full_horizon >= 10 {
             eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 6, PlayoutMode::RecShuttleFarm)));

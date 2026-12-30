@@ -2652,8 +2652,17 @@ pub fn generate_unit_candidates(
                 {
                     continue;
                 }
+                let free_esc_poke = !lethal
+                    && attackers == 0
+                    && prog >= 2
+                    && !ctx.escape_cells[tidx]
+                    && ctx.rem_turns > ctx.escape_turns_needed + 3
+                    && ((eu.flags & unit_flag::CONFUSED) != 0
+                        || CLASS_ATTACK_TYPE[eo.cls as usize] != 0
+                        || !matches!(CLASS_ATTACK_TYPE[o.cls as usize], 0 | 2 | 5));
                 if is_escape
                     && (vip || can_exit)
+                    && !free_esc_poke
                     && (!kills || (prog < 2 && manhattan(eu.x as usize, eu.y as usize, u.x as usize, u.y as usize) > 2))
                 {
                     continue;
@@ -3170,7 +3179,12 @@ pub fn generate_unit_candidates(
                         est_dmg /= 2;
                     }
                     let kills = est_dmg >= eo.hp as i32;
-                    if is_escape && (vip || can_exit) && (!kills || prog < 2) {
+                    let free_esc_tac = !lethal
+                        && attackers == 0
+                        && prog >= 2
+                        && !ctx.escape_cells[tidx]
+                        && ctx.rem_turns > ctx.escape_turns_needed + 3;
+                    if is_escape && (vip || can_exit) && !free_esc_tac && (!kills || prog < 2) {
                         continue;
                     }
                     let tac_min_prog = if is_nonvip_special_runner && my_duels.iter().any(|d| d.ends_battle) {
@@ -4074,7 +4088,7 @@ pub fn generate_unit_candidates(
                 }
             }
         }
-        if !book_items.is_empty() && !is_escape {
+        if !book_items.is_empty() && (!is_escape || (!lethal && (!can_exit || (attackers == 0 && prog >= 1)))) {
             let mut seen_books = [false; 256];
             for &(idx, id) in &book_items {
                 if seen_books[id as usize] {
@@ -4777,7 +4791,8 @@ pub fn generate_seed_plan_full(
     }
 
     let enemy_slots = get_alive_enemies(&sim);
-    let mut tm = compute_threat_map(st, &sim, &enemy_slots);
+    let wake_mask = crate::planner::context::waking_now_mask(inp);
+    let mut tm = crate::planner::context::compute_threat_map_with_wakeups(st, &sim, &enemy_slots, wake_mask);
     let spec = compute_special_assignments(inp, &sim, ctx, &tm, style, &our_slots, triggered_switch_mask);
 
     // Primary navigation goals
@@ -5617,7 +5632,7 @@ pub fn generate_seed_plan_full(
         // exact post-ally-move ZOC walls (prevents #10 T3 solo-VIP walk-in) AND newly killed enemy lanes (#12 T6)!
         if (ctx.is_vip(s) || (esc_side == 13 && ctx.can_trigger_exit(inp, s))) && tm_dirty {
             let live_foes = get_alive_enemies(&sim);
-            tm = compute_threat_map(st, &sim, &live_foes);
+            tm = crate::planner::context::compute_threat_map_with_wakeups(st, &sim, &live_foes, wake_mask);
             escort_center = compute_vip_rear_anchor(st, &sim, ctx, &tm, &ordered, &live_foes);
             vip_front_dist = 0xffffu16;
             for &os in &ordered {
