@@ -152,18 +152,32 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
             is_map_unlock: (df & 4) != 0,
             gives_duel_exp: (df & 8) != 0,
             priority: (df & 16) != 0,
+            map_chips: Vec::new(),
+            routs_slots: Vec::new(),
         });
     }
 
-    // Treasures / switches
+    // Treasures / switches (bit 0 = is_switch, bit 1 = is_victory_switch)
     let tr_cnt = r.u8()? as usize;
     let mut treasures = Vec::with_capacity(tr_cnt);
     for _ in 0..tr_cnt {
         let x = r.u8()?;
         let y = r.u8()?;
         let who_officer = r.u16()?;
-        let is_switch = r.u8()? != 0;
-        treasures.push(TreasureInfo { x, y, who_officer, is_switch, map_chips: Vec::new() });
+        let sw_flags = r.u8()?;
+        let is_switch = (sw_flags & 1) != 0;
+        let is_victory_switch = (sw_flags & 2) != 0;
+        treasures.push(TreasureInfo {
+            x,
+            y,
+            who_officer,
+            is_switch,
+            is_victory_switch,
+            map_chips: Vec::new(),
+            spawn_count: 0,
+            spawn_coords: Vec::new(),
+            spawn_slots: Vec::new(),
+        });
     }
 
     // Ambushes
@@ -184,7 +198,9 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
             officer,
             spawn_count,
             spawn_coords: Vec::new(),
+            spawn_slots: Vec::new(),
             wakeups: Vec::new(),
+            effect_flags: 0,
         });
     }
 
@@ -203,7 +219,9 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
             turn: turn_r,
             spawn_count,
             spawn_coords,
+            spawn_slots: Vec::new(),
             wakeups: Vec::new(),
+            effect_flags: 0,
         });
     }
 
@@ -269,6 +287,84 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         }
     }
 
+    // Optional Forward Model v4 extension (magic 0x5648): per-duel unlocks_map flag & exact MAP_CHIP terrain overrides!
+    if r.u16() == Some(0x5648) {
+        for d in &mut duels {
+            if let (Some(um), Some(cn)) = (r.u8(), r.u8()) {
+                if um != 0 {
+                    d.is_map_unlock = true;
+                }
+                let mut chips = Vec::with_capacity(cn as usize);
+                for _ in 0..cn {
+                    if let (Some(cx), Some(cy), Some(ct)) = (r.u8(), r.u8(), r.u8()) {
+                        chips.push((cx, cy, ct));
+                    }
+                }
+                d.map_chips = chips;
+            }
+        }
+    }
+
+    // Optional Forward Model v5 extension (magic 0x5649): exact HALVE (HP/morale), victory-switch expiry, & MAP_CHIP switch spawns!
+    if r.u16() == Some(0x5649) {
+        for rein in &mut turn_reinforcements {
+            if let Some(ef) = r.u8() {
+                rein.effect_flags = ef;
+            }
+        }
+        for az in &mut ambushes {
+            if let Some(ef) = r.u8() {
+                az.effect_flags = ef;
+            }
+        }
+        for tr in &mut treasures {
+            if let (Some(sc), Some(cc)) = (r.u8(), r.u8()) {
+                tr.spawn_count = sc;
+                let mut coords = Vec::with_capacity(cc as usize);
+                for _ in 0..cc {
+                    if let (Some(sx), Some(sy)) = (r.u8(), r.u8()) {
+                        coords.push((sx, sy));
+                    }
+                }
+                tr.spawn_coords = coords;
+            }
+        }
+    }
+
+    // Optional Forward Model v6 extension (magic 0x564A): exact Status.Reserve spawn slots & duel multi-rout REMOVE slots!
+    if r.u16() == Some(0x564a) {
+        let read_slots = |rd: &mut Reader<'_>| -> Vec<u8> {
+            let Some(n) = rd.u8() else { return Vec::new() };
+            let mut out = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                if let Some(s) = rd.u8() {
+                    out.push(s);
+                }
+            }
+            out
+        };
+        for rein in &mut turn_reinforcements {
+            rein.spawn_slots = read_slots(&mut r);
+        }
+        for az in &mut ambushes {
+            az.spawn_slots = read_slots(&mut r);
+        }
+        for tr in &mut treasures {
+            tr.spawn_slots = read_slots(&mut r);
+        }
+        for d in &mut duels {
+            d.routs_slots = read_slots(&mut r);
+        }
+    }
+
+    // Optional Forward Model v7 extension (magic 0x564B): exact DATA kind=4 team victory EXP bonuses (exit vs combat)!
+    let mut exit_bonus_exp = 0u16;
+    let mut combat_bonus_exp = 0u16;
+    if r.u16() == Some(0x564b) {
+        exit_bonus_exp = r.u16().unwrap_or(0);
+        combat_bonus_exp = r.u16().unwrap_or(0);
+    }
+
     let st = StaticData {
         width,
         height,
@@ -289,6 +385,61 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
     };
     sim.rebuild_unit_map(&st);
 
+    // Filter out impassable terrain (e.g. solid castle walls) inside rectangular `unitInArea`
+    // escape boxes! `distance_map_to_with_overrides` seeds every goal at dist=0 and expands
+    // outward even from impassable tiles (`step_from == 0xff`), so leaving wall tiles inside
+    // `escape_coords` lures exiting VIPs straight into solid walls beside the real gate.
+    if escape_coords.len() > 1 {
+        let mut exit_mts: Vec<usize> = Vec::new();
+        let is_active_ally = |s: usize| -> bool {
+            let u = &sim.units[s];
+            u.status == status::FIELD && (u.officer as usize) < sim.officers.len()
+        };
+        if exit_actor_mask != 0 {
+            for s in 0..PLAYER_SLOTS {
+                if (exit_actor_mask & (1u16 << s)) != 0 && is_active_ally(s) {
+                    let mt = sim.move_type_of(&sim.units[s]);
+                    if !exit_mts.contains(&mt) {
+                        exit_mts.push(mt);
+                    }
+                }
+            }
+        } else if any_ally_exit {
+            for s in 0..PLAYER_SLOTS {
+                if is_active_ally(s) {
+                    let mt = sim.move_type_of(&sim.units[s]);
+                    if !exit_mts.contains(&mt) {
+                        exit_mts.push(mt);
+                    }
+                }
+            }
+        } else if (leader_slot as usize) < PLAYER_SLOTS && is_active_ally(leader_slot as usize) {
+            exit_mts.push(sim.move_type_of(&sim.units[leader_slot as usize]));
+        }
+        if exit_mts.is_empty() {
+            exit_mts.push(0);
+        }
+        let filtered: Vec<(u8, u8)> = escape_coords
+            .iter()
+            .copied()
+            .filter(|&(ex, ey)| {
+                let (ux, uy) = (ex as usize, ey as usize);
+                if ux >= st.width || uy >= st.height {
+                    return false;
+                }
+                let terr = sim.terrain_at(&st, ux, uy);
+                if exit_mts.iter().any(|&mt| move_cost(mt, terr) < 100) {
+                    return true;
+                }
+                treasures.iter().any(|tr| tr.map_chips.iter().any(|&(mx, my, _)| mx == ex && my == ey))
+                    || duels.iter().any(|d| d.map_chips.iter().any(|&(mx, my, _)| mx == ex && my == ey))
+            })
+            .collect();
+        if !filtered.is_empty() {
+            escape_coords = filtered;
+        }
+    }
+
     Some(PlannerInput {
         map_id,
         turn,
@@ -301,6 +452,8 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         exit_actor_mask,
         has_multiple_victory,
         allow_farm_now,
+        exit_bonus_exp,
+        combat_bonus_exp,
         survive_victory_turn,
         npc_exits,
         vip_officer_ids,

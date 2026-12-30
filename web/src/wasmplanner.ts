@@ -128,7 +128,7 @@ export function encodePlannerInput(
   w.u16(bs.turn & 0xffff);
   const rawLimit = bs.turnLimit > 0 ? bs.turnLimit : 99;
   const effLimit = options.stageIntel?.scriptDeadline
-    ? Math.min(rawLimit, options.stageIntel.scriptDeadline)
+    ? Math.min(rawLimit, Math.max(1, options.stageIntel.scriptDeadline - 1))
     : rawLimit;
   w.u16(effLimit & 0xffff);
   w.u8(ai.width);
@@ -240,14 +240,14 @@ export function encodePlannerInput(
     w.u8(df);
   }
 
-  // Treasures / switches
+  // Treasures / switches (bit 0 = isSwitch, bit 1 = isVictorySwitch)
   w.u8(Math.min(255, ctx.treasures.length));
   for (let i = 0; i < Math.min(255, ctx.treasures.length); i++) {
     const tr = ctx.treasures[i];
     w.u8(tr.x);
     w.u8(tr.y);
     w.u16(tr.whoOfficer === null ? 0xffff : tr.whoOfficer & 0xffff);
-    w.u8(tr.isSwitch ? 1 : 0);
+    w.u8((tr.isSwitch ? 1 : 0) | (tr.isVictorySwitch ? 2 : 0));
   }
 
   // Ambushes
@@ -315,10 +315,13 @@ export function encodePlannerInput(
   w.u16(0x5647);
   w.u8(Math.min(255, ctx.surviveVictoryTurn ?? 0));
 
-  const findUnitSlotByOfficer = (offId: number, lo: number, hi: number): number => {
+  const findUnitSlotByOfficer = (offId: number, lo: number, hi: number, includeReserve = false): number => {
     if (offId === 0xffff) return NONE;
     for (let s = lo; s < hi; s++) {
-      if (ai.units[s].status === Status.Field && cs.officerIds?.[ai.units[s].officer] === offId) return s;
+      const st = ai.units[s].status;
+      if ((st === Status.Field || (includeReserve && st === Status.Reserve)) && cs.officerIds?.[ai.units[s].officer] === offId) {
+        return s;
+      }
     }
     return NONE;
   };
@@ -342,9 +345,9 @@ export function encodePlannerInput(
   const writeWakeups = (wakeups?: { officer: number; mode: number; tx: number; ty: number; targetOfficer: number }[]) => {
     const resolved: { slot: number; mode: number; tx: number; ty: number; targetSlot: number }[] = [];
     for (const wk of wakeups ?? []) {
-      const slot = findUnitSlotByOfficer(wk.officer, PLAYER_SLOTS, UNIT_SLOTS);
+      const slot = findUnitSlotByOfficer(wk.officer, PLAYER_SLOTS, UNIT_SLOTS, false);
       if (slot === NONE) continue;
-      const targetSlot = findUnitSlotByOfficer(wk.targetOfficer, 0, UNIT_SLOTS);
+      const targetSlot = findUnitSlotByOfficer(wk.targetOfficer, 0, UNIT_SLOTS, false);
       resolved.push({ slot, mode: wk.mode, tx: wk.tx, ty: wk.ty, targetSlot });
     }
     const n = Math.min(64, resolved.length);
@@ -366,6 +369,79 @@ export function encodePlannerInput(
   for (let i = 0; i < ambN; i++) {
     writeWakeups(ctx.ambushList[i].wakeups);
   }
+
+  // Forward Model v4 extension (magic 0x5648): per-duel unlocksMap flag & exact MAP_CHIP terrain overrides!
+  w.u16(0x5648);
+  const duelN = Math.min(255, ctx.activeDuels.length);
+  for (let i = 0; i < duelN; i++) {
+    const d = ctx.activeDuels[i];
+    w.u8(d.isMapUnlock ? 1 : 0);
+    const chips = d.mapChips?.slice(0, 32) ?? [];
+    w.u8(chips.length);
+    for (const ch of chips) {
+      w.u8(ch.x);
+      w.u8(ch.y);
+      w.u8(ch.terrain);
+    }
+  }
+
+  // Forward Model v5 extension (magic 0x5649): exact HALVE (HP/morale), victory-switch expiry, & MAP_CHIP switch spawns!
+  w.u16(0x5649);
+  for (let i = 0; i < reinN; i++) {
+    w.u8((ctx.turnReinforcements[i].effectFlags ?? 0) & 0xff);
+  }
+  for (let i = 0; i < ambN; i++) {
+    w.u8((ctx.ambushList[i].effectFlags ?? 0) & 0xff);
+  }
+  for (let i = 0; i < trN; i++) {
+    const tr = ctx.treasures[i];
+    w.u8(Math.min(255, tr.spawnCount ?? 0));
+    const coords = tr.spawnCoords?.slice(0, 32) ?? [];
+    w.u8(coords.length);
+    for (const [cx, cy] of coords) {
+      w.u8(cx);
+      w.u8(cy);
+    }
+  }
+
+  // Forward Model v6 extension (magic 0x564A): exact Status.Reserve spawn slots & duel multi-rout REMOVE slots!
+  w.u16(0x564a);
+  const writeSpawnSlots = (officers?: number[]) => {
+    const slots: number[] = [];
+    const used = new Set<number>();
+    for (const offId of officers ?? []) {
+      for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
+        if (used.has(s)) continue;
+        if (ai.units[s].status === Status.Reserve && cs.officerIds?.[ai.units[s].officer] === offId) {
+          slots.push(s);
+          used.add(s);
+          break;
+        }
+      }
+    }
+    const n = Math.min(64, slots.length);
+    w.u8(n);
+    for (let i = 0; i < n; i++) w.u8(slots[i]);
+  };
+  for (let i = 0; i < reinN; i++) {
+    writeSpawnSlots(ctx.turnReinforcements[i].spawnOfficers);
+  }
+  for (let i = 0; i < ambN; i++) {
+    writeSpawnSlots(ctx.ambushList[i].spawnOfficers);
+  }
+  for (let i = 0; i < trN; i++) {
+    writeSpawnSlots(ctx.treasures[i].spawnOfficers);
+  }
+  for (let i = 0; i < duelN; i++) {
+    const routs = ctx.activeDuels[i].routsSlots?.slice(0, 32) ?? [];
+    w.u8(routs.length);
+    for (const rs of routs) w.u8(rs);
+  }
+
+  // Forward Model v7 extension (magic 0x564B): exact DATA kind=4 team victory EXP bonuses (exit vs combat)!
+  w.u16(0x564b);
+  w.u16((ctx.exitBonusExp ?? 0) & 0xffff);
+  w.u16((ctx.combatBonusExp ?? 0) & 0xffff);
 
   return { bytes: w.finish(), officerNames };
 }
@@ -400,7 +476,19 @@ function formatActionText(bs: BattleState, a: Omit<DirectAction, 'text'>, names:
 }
 
 const PHASE_NAMES: DirectPhase[] = ['COMBAT', 'FINISH', 'FARM', 'ESCAPE'];
-const STYLE_LABELS = ['지형방어·각개격파', '교전·집중격파', '단독유인·안전방어', '마무리·보스집중', '안전육성·경험치', '탈출돌파', '재정비·회복후퇴', '지형거점·병목방어', '분산집결·주군호위'];
+const STYLE_LABELS = [
+  '지형방어·각개격파',
+  '교전·집중격파',
+  '단독유인·안전방어',
+  '마무리·보스집중',
+  '안전육성·경험치',
+  '탈출돌파',
+  '재정비·회복후퇴',
+  '지형거점·병목방어',
+  '분산집결·주군호위',
+  '특수승리·목표돌파',
+  '생존거점·방어유지',
+];
 const MACRO_TAGS = ['', ' · 거시:보스돌파', ' · 거시:탈출'];
 
 /** Runs the Rust/WASM Method 2 + Phase 3 planner synchronously. Returns null if WASM not yet loaded. */

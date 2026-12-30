@@ -11,7 +11,7 @@
 //     --seed=12345        Campaign RNG seed (default 12345)
 //     --max-battles=48    Stop after N battles (default 60 = full campaign)
 //     --route=default|lv99 Story branch policy (default lv99)
-//     --prep=none|smart   Formation & promotion/item prep (default none = 0 items)
+//     --prep=none|zeroitem|smart   Formation & promotion/item prep (default none = 0 items; zeroitem = 0 items + formation/promotion)
 //     --continue-on-fail  Record AI failures and force-advance to profile all remaining battles
 //     --verbose           Log turn-by-turn diagnostics on failures
 
@@ -62,7 +62,7 @@ try {
     stdin: {
       contents: `
         export { Playthrough } from './src/native/dev/playthrough.ts';
-        export { planDirectTurn, extractStateValueFeatures } from './src/directplanner.ts';
+        export { planDirectTurn } from './src/directplanner.ts';
         export { extractNnueFeaturesWasm } from './src/wasmplanner.ts';
         export { executeDirectUnit, DirectKind } from './src/direct.ts';
         export { analyzeStageIntel } from './src/stageintel.ts';
@@ -104,19 +104,25 @@ try {
     const b = sc.b;
     const ours = [];
     const enemies = [];
+    const reserves = [];
     const bySlot = new Map();
     let leader = m.NONE;
+    const deployByOfficer = new Map();
+    for (const d of game.script.units ?? []) {
+      if (d && d.officer !== 0xffff && !deployByOfficer.has(d.officer)) deployByOfficer.set(d.officer, d);
+    }
     for (let slot = 0; slot < m.UNIT_SLOTS; slot++) {
       const u = sc.units[slot];
-      if (u.status !== m.Status.Field || u.officer === 0xffff) continue;
+      if ((u.status !== m.Status.Field && u.status !== m.Status.Reserve) || u.officer === 0xffff) continue;
       const o = b.officerOf(u);
       const so = b.stateOfficer(u);
+      const rec = u.status === m.Status.Reserve ? deployByOfficer.get(u.officer) : undefined;
       const bu = {
         slot,
         officer: u.officer,
         name: so?.name ?? `#${u.officer}`,
-        x: u.x,
-        y: u.y,
+        x: rec ? rec.x : u.x,
+        y: rec ? rec.y : u.y,
         target: u.target,
         tx: u.tx,
         ty: u.ty,
@@ -134,6 +140,10 @@ try {
         flags: u.flags,
         items: Array.from(o.items),
       };
+      if (u.status === m.Status.Reserve) {
+        reserves.push(bu);
+        continue;
+      }
       bySlot.set(slot, bu);
       if (slot < m.PLAYER_SLOTS) {
         // Exact Classic DOS MASK parity: only player-faction units (faction 0), NEVER green NPC allies!
@@ -162,6 +172,7 @@ try {
       height: b.height,
       ours,
       enemies,
+      ...(reserves.length ? { reserves } : {}),
       bySlot,
       playerRecords: new Uint8Array(m.PLAYER_SLOTS * 14),
       leader,
@@ -272,27 +283,25 @@ try {
     };
   }
 
-  /** Legal human-player pre-battle prep using ONLY real game gold & owned items (promotions, 3-4 군악대, 수송대, 술, 초열서, beans). */
-  function runSmartPrep(state) {
+  /** Legal human-player pre-battle prep using ONLY real game gold, real MAIN.EXE shop prices (price*10), and legally visited town shops (DS:0x56a2 + town*8). */
+  const visitedShopStock = new Set();
+  const recordTownShop = (g) => {
+    const pr = g.state.progress;
+    const sec = g.assets.tables.chapterSection[pr.chapter] ?? 0;
+    const base = g.assets.tables.sectionTownBase[sec] ?? 0;
+    const town = pr.territory + base;
+    const raw = Array.from(g.assets.ds(0x56a2 + town * 8, 8)).filter((v) => v !== 0xff);
+    for (const id of raw) visitedShopStock.add(id);
+  };
+  let totalGoldSpent = 0;
+  let totalItemsBought = 0;
+  let finalGoldSnap = null;
+
+  function runSmartPrep(state, buyItems = true, allowShop = false) {
+    if (battleReports.length >= maxBattles) return;
     const roster = m.rosterOfficers(state);
-    // 1) Legal class promotions at Lv.15 (tier 1->2) and Lv.30 (tier 2->3) paying exact BAKDATA shop prices
-    const promoTable = {
-      0: { minLv: 15, next: 1, cost: 30 },  // 보병 -> 장창 (장창 30g)
-      1: { minLv: 30, next: 2, cost: 60 },  // 장창 -> 근위 (보병차 60g)
-      3: { minLv: 15, next: 4, cost: 35 },  // 궁병 -> 연노 (연노 35g)
-      4: { minLv: 30, next: 5, cost: 70 },  // 연노 -> 발석 (투석기 70g)
-      6: { minLv: 15, next: 7, cost: 40 },  // 기병 -> 중기병 (마개 40g)
-      7: { minLv: 30, next: 8, cost: 80 },  // 중기병 -> 친위대 (근위개 80g)
-      9: { minLv: 15, next: 10, cost: 20 }, // 산적 -> 흉적 (무술교본 20g)
-      10: { minLv: 30, next: 11, cost: 40 }, // 흉적 -> 의적 (의협교본 40g)
-    };
-    for (const o of roster) {
-      const pr = promoTable[o.dyn.cls];
-      if (pr && o.dyn.level >= pr.minLv && state.progress.money >= pr.cost) {
-        state.progress.money -= pr.cost;
-        o.dyn.cls = pr.next;
-      }
-    }
+    const buyPrice = (id) => (state.items[id]?.price ?? 0) * 10; // Exact MAIN.EXE 3cb4:2e34
+    const sellPrice = (id) => (((state.items[id]?.price ?? 0) * 3) >> 2) * 10; // Exact MAIN.EXE 3cb4:3441
     const consumeOwnedItem = (itemId) => {
       for (const o of roster) {
         const idx = o.dyn.items.indexOf(itemId);
@@ -303,10 +312,38 @@ try {
       }
       return false;
     };
+    // 1) Legal class promotions at Lv.15 (tier 1->2) and Lv.30 (tier 2->3) using owned promo items OR exact BAKDATA shop prices (price*10)
+    const promoTable = {
+      0: { minLv: 15, next: 1, itemId: 0x13 }, // 보병 -> 장창 (장창 300g)
+      1: { minLv: 30, next: 2, itemId: 0x14 }, // 장창 -> 근위 (보병차 600g)
+      3: { minLv: 15, next: 4, itemId: 0x15 }, // 궁병 -> 연노 (연노 350g)
+      4: { minLv: 30, next: 5, itemId: 0x16 }, // 연노 -> 발석 (투석기 700g)
+      6: { minLv: 15, next: 7, itemId: 0x17 }, // 기병 -> 중기병 (마개 400g)
+      7: { minLv: 30, next: 8, itemId: 0x18 }, // 중기병 -> 친위대 (근위개 800g)
+      9: { minLv: 15, next: 10, itemId: 0x19 }, // 산적 -> 흉적 (무술교본 200g)
+      10: { minLv: 30, next: 11, itemId: 0x1a }, // 흉적 -> 의적 (의협교본 400g)
+    };
+    for (const o of roster) {
+      const pr = promoTable[o.dyn.cls];
+      if (!pr || o.dyn.level < pr.minLv) continue;
+      if (consumeOwnedItem(pr.itemId)) {
+        o.dyn.cls = pr.next;
+      } else {
+        const cost = buyPrice(pr.itemId);
+        // In zeroitem mode, promotions remain legal once gold suffices; in smart mode, require real town shop stock (or promo town visited)
+        const canBuyPromo = !buyItems || (allowShop && visitedShopStock.has(pr.itemId));
+        if (canBuyPromo && cost > 0 && state.progress.money >= cost) {
+          state.progress.money -= cost;
+          totalGoldSpent += cost;
+          totalItemsBought++;
+          o.dyn.cls = pr.next;
+        }
+      }
+    }
     // 2) Convert up to 5 군악대 using legally owned 고취구 (0x02) — prefer highest-level <90 non-titan so #30..#32 unlock immediately!
     while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 5) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || a.strength - b.strength)[0];
       if (!candidate || !consumeOwnedItem(0x02)) break;
       candidate.dyn.cls = m.CLASS_BAND;
@@ -314,7 +351,7 @@ try {
     // 2b) Convert up to 4 수송대 using legally owned 청랑서 (0x01) (+12 EXP/turn & #33@24)!
     while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < 4) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || a.strength - b.strength)[0];
       if (!candidate || !consumeOwnedItem(0x01)) break;
       candidate.dyn.cls = m.CLASS_SUPPLY;
@@ -322,12 +359,12 @@ try {
     // 2c) Convert high-level/high-intel non-caster into 요술사 (cls 15) using legally owned 둔갑천서 (0x00) for AoE & #30@18/#33@20!
     while (roster.filter((o) => o.dyn.cls === 15).length < 5) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intelligence >= 65 && o.strength < 90 && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intelligence >= 65 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || b.intelligence - a.intelligence)[0];
       if (!candidate || !consumeOwnedItem(0x00)) break;
       candidate.dyn.cls = 15;
     }
-    // 2d) Convert 0-tactic classes (cls 14/16/17; NEVER cls 13 전차 which has #15/#18 at Lv.1!) into +8 tactic classes!
+    // 2d) Convert 0-tactic classes (cls 16/17; NEVER cls 13 전차 which has #15/#18 at Lv.1!) into +8 tactic classes!
     const manualConv = [
       [0x10, 3], // 궁술지침서 -> 궁병
       [0x12, 0], // 검술지침서 -> 보병
@@ -335,126 +372,143 @@ try {
     ];
     for (const [itemId, nextCls] of manualConv) {
       const cand = roster
-        .filter((o) => o.index !== 0 && (o.dyn.cls === 16 || o.dyn.cls === 17) && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && (o.dyn.cls === 16 || o.dyn.cls === 17) && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level)[0];
       if (cand && consumeOwnedItem(itemId)) {
         cand.dyn.cls = nextCls;
       }
     }
-    // 3) Legally buy 콩 (0x1e, 10g) / 보리 (0x1f, 20g) / 쌀 (0x20, 40g) + 술 (0x1b, 5g confusion cure) + 초열서 (0x28, 5g)!
-    const beanPrice = state.items[0x1e]?.price || 10;
-    const barleyPrice = state.items[0x1f]?.price || 20;
-    const ricePrice = state.items[0x20]?.price || 40;
-    const liquorPrice = state.items[0x1b]?.price || 5;
-    const fireBookPrice = state.items[0x28]?.price || 5;
-    const vipIds = new Set([0, 1, 2, 13]); // 유비, 관우, 장비, 조운 (frequent mandatory VIPs/frontliners)
-    for (const o of roster) {
-      if (!vipIds.has(o.index)) continue;
-      const wantHealId = o.dyn.level >= 32 ? 0x20 : o.dyn.level >= 16 ? 0x1f : 0x1e;
-      const wantPrice = wantHealId === 0x20 ? ricePrice : wantHealId === 0x1f ? barleyPrice : beanPrice;
-      const targetCount = o.index === 0 ? (state.progress.chapter === 0 ? 2 : 3) : state.progress.chapter === 0 ? 2 : state.progress.chapter === 1 ? 3 : 4;
-      const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
-      for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 40; k++) {
-        const free = o.dyn.items.indexOf(0xff);
-        if (free < 0) break;
-        o.dyn.items[free] = wantHealId;
-        state.progress.money -= wantPrice;
+    if (!buyItems) {
+      // Strictly 0-item mode: clear all consumable battle items (0x1b..0x33, books 0x22..0x2a) so 0 items are used in battle!
+      for (const o of roster) {
+        for (let i = 0; i < o.dyn.items.length; i++) {
+          const id = o.dyn.items[i];
+          if (id >= 0x1b && id <= 0x33) o.dyn.items[i] = 0xff;
+        }
       }
-      // Carry 1 술 (5g) on VIPs from chapter 2+ for emergency confusion/morale-rout recovery!
-      if (state.progress.chapter >= 2 && !o.dyn.items.includes(0x1b) && state.progress.money >= liquorPrice + 30) {
-        const free = o.dyn.items.indexOf(0xff);
-        if (free >= 0) {
-          o.dyn.items[free] = 0x1b;
-          state.progress.money -= liquorPrice;
+      return;
+    }
+    // 3) Legal MAIN.EXE 도구상 shopping: ONLY when a real town shop was visited since last battle, ONLY items in visitedShopStock, at exact price*10!
+    if (!allowShop || visitedShopStock.size === 0) return;
+
+    // Optional legal trade-in: sell excess 술 (0x1b, 30g) in Ch0-Ch1 where no enemy casts confusion, freeing gold & slots for 콩/초열서
+    if (state.progress.chapter <= 1) {
+      for (const o of roster) {
+        for (let k = 0; k < o.dyn.items.length; k++) {
+          if (o.dyn.items[k] === 0x1b) {
+            o.dyn.items[k] = 0xff;
+            state.progress.money = Math.min(10000, state.progress.money + sellPrice(0x1b));
+          }
         }
       }
     }
-    const sortedForBeans = [...roster].sort((a, b) => b.dyn.level - a.dyn.level);
-    for (let rank = 0; rank < sortedForBeans.length; rank++) {
-      const o = sortedForBeans[rank];
-      if (vipIds.has(o.index)) continue;
-      const wantHealId =
-        o.dyn.level >= 32 && state.progress.money >= 220
-          ? 0x20
-          : o.dyn.level >= 16 && state.progress.money >= 140
-            ? 0x1f
-            : 0x1e;
-      const wantPrice = wantHealId === 0x20 ? ricePrice : wantHealId === 0x1f ? barleyPrice : beanPrice;
-      const healCount = o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
-      const targetCount = state.progress.chapter <= 1 ? 2 : rank < 16 ? 3 : 2;
-      for (let k = healCount; k < targetCount && state.progress.money >= wantPrice + 50; k++) {
-        const free = o.dyn.items.indexOf(0xff);
-        if (free < 0) break;
-        o.dyn.items[free] = wantHealId;
-        state.progress.money -= wantPrice;
-      }
-      if (state.progress.chapter >= 2 && rank < 12 && !o.dyn.items.includes(0x1b) && state.progress.money >= liquorPrice + 120) {
-        const free = o.dyn.items.indexOf(0xff);
-        if (free >= 0) {
-          o.dyn.items[free] = 0x1b;
-          state.progress.money -= liquorPrice;
+
+    const canBuy = (id) => visitedShopStock.has(id) && buyPrice(id) > 0 && state.progress.money >= buyPrice(id);
+    const giveBuy = (o, id) => {
+      if (!canBuy(id)) return false;
+      const free = o.dyn.items.indexOf(0xff);
+      if (free < 0) return false;
+      o.dyn.items[free] = id;
+      state.progress.money -= buyPrice(id);
+      totalGoldSpent += buyPrice(id);
+      totalItemsBought++;
+      return true;
+    };
+    const countHeals = (o) => o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
+    const countBooks = (o) => o.dyn.items.filter((id) => id >= 0x22 && id <= 0x2a).length;
+
+    // Sort priority for 콩/보리: Core Trio (관우 -> 장비 -> 유비) then highest-level frontline climbers
+    const prioOrder = [...roster].sort((a, b) => {
+      const rankOf = (o) => (o.index === 1 ? 0 : o.index === 2 ? 1 : o.index === 0 ? 2 : o.index === 13 ? 3 : 10);
+      return rankOf(a) - rankOf(b) || b.dyn.level - a.dyn.level || a.index - b.index;
+    });
+
+    // Reserve gold for imminent Lv.15/Lv.30 promo only when someone is Lv.14+ and shop sells promo items
+    const needPromoReserve =
+      roster.some((o) => o.dyn.level >= 14 && promoTable[o.dyn.cls] && visitedShopStock.has(promoTable[o.dyn.cls].itemId)) ? 400 : 0;
+
+    // Round A: Ensure every frontliner/VIP has at least 1 콩 (or 보리/쌀 if high level & stocked), then 2 on 관우/장비/유비!
+    for (const targetMin of [1, 2, 3]) {
+      for (const o of prioOrder) {
+        if (targetMin >= 2 && o.index !== 0 && o.index !== 1 && o.index !== 2 && o.index !== 13 && state.progress.chapter <= 1 && state.progress.money < 250) {
+          continue;
+        }
+        if (targetMin >= 3 && o.index !== 1 && o.index !== 2 && o.index !== 0) continue;
+        // In Ch0 (500g total for #1 + #2), save 100g for 2x 초열서 after giving 관우 2 콩, 장비 1 콩, 유비 1 콩!
+        const ch0BookReserve = state.progress.chapter === 0 && (targetMin >= 3 || (targetMin >= 2 && o.index !== 1)) ? 100 : 0;
+        const healId =
+          o.dyn.level >= 32 && visitedShopStock.has(0x20)
+            ? 0x20
+            : o.dyn.level >= 16 && visitedShopStock.has(0x1f)
+              ? 0x1f
+              : 0x1e;
+        const cost = buyPrice(healId);
+        while (countHeals(o) < targetMin && state.progress.money >= cost + needPromoReserve + ch0BookReserve) {
+          if (!giveBuy(o, healId)) break;
         }
       }
     }
-    // Equip low-level officers with cheap 5g 초열서 (0x28, ~120-165 chip dmg) in Ch0-Ch1; leader <Lv.5 gets up to 2 range-2 화룡서 (0x29) for safe catch-up!
-    const dragonBookPrice = state.items[0x29]?.price || 10;
-    for (const o of sortedForBeans) {
-      if (o.dyn.cls === m.CLASS_BAND || o.dyn.cls === m.CLASS_SUPPLY) continue;
-      const isLeader = o.index === 0;
-      if (!isLeader && o.dyn.level >= 18) continue;
-      if (isLeader && o.dyn.level >= 35) continue;
-      const wantDragon =
-        isLeader &&
-        ((state.progress.chapter <= 1 && o.dyn.level < 5) || (state.progress.chapter >= 2 && o.dyn.level < 16)) &&
-        state.progress.money >= 100;
-      const maxDragon = state.progress.chapter <= 1 ? 2 : 4;
-      const wantBooks = state.progress.chapter <= 1 ? 6 : isLeader ? 4 : 3;
-      const reserveGold = state.progress.chapter <= 1 ? 15 : isLeader ? 40 : 50;
-      const books = o.dyn.items.filter((id) => id >= 0x22 && id <= 0x2a).length;
-      let dragons = o.dyn.items.filter((id) => id === 0x29).length;
-      for (let b = books; b < wantBooks; b++) {
-        const useDragon = wantDragon && dragons < maxDragon;
-        const bookId = useDragon ? 0x29 : 0x28;
-        const bookPrice = useDragon ? dragonBookPrice : fireBookPrice;
-        if (state.progress.money < bookPrice + reserveGold) break;
-        const free = o.dyn.items.indexOf(0xff);
-        if (free < 0) break;
-        o.dyn.items[free] = bookId;
-        state.progress.money -= bookPrice;
-        if (useDragon) dragons++;
+
+    // Round B: Spend remaining early-game gold (50g increments!) on 초열서 (0x28, 50g) for safe 0-counter EXP on low-level officers!
+    if (visitedShopStock.has(0x28)) {
+      const bookOrder = [...roster]
+        .filter((o) => o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && (o.index === 0 || o.dyn.level < 18))
+        .sort((a, b) => {
+          const r = (o) => (o.index === 0 ? 0 : o.index === 2 ? 1 : o.index === 1 ? 2 : 3);
+          return r(a) - r(b) || a.dyn.level - b.dyn.level || a.index - b.index;
+        });
+      for (const maxB of [1, 2, 3]) {
+        for (const o of bookOrder) {
+          if (countBooks(o) >= maxB) continue;
+          if (state.progress.money < buyPrice(0x28) + needPromoReserve) break;
+          giveBuy(o, 0x28);
+        }
       }
     }
+    visitedShopStock.clear();
   }
 
-  /** Dynamic Lv.99 cohort selector: concentrates EXP on the closest <Lv.99 officers to push them over Lv.99 and rotate out! */
+  /** Dynamic Lv.99 cohort selector: concentrates EXP on 유비/관우/장비 + closest <Lv.99 officers to push them over Lv.99 and rotate out! */
   function selectLv99Cohort(state) {
     const roster = m.rosterOfficers(state);
+    const coreTrio = new Set([0, 1, 2]);
     const eligible = roster
       .filter((o) => o.dyn.level < 99 && !(o.intelligence === 94 && o.dyn.level >= 98))
       .sort((a, b) => {
         const score = (o) =>
           o.dyn.level * 2.5 +
+          (coreTrio.has(o.index) ? 60 : 0) +
           (o.dyn.cls === m.CLASS_BAND || o.dyn.cls === m.CLASS_SUPPLY ? 34 : 0) +
-          (o.dyn.cls === 15 ? 22 : 0) +
+          (o.dyn.cls === 15 ? 22 : o.dyn.cls === 14 ? 14 : 0) +
           (o.dyn.level >= 35 ? (o.dyn.level - 34) * 2.5 : 0) +
           (o.dyn.level >= 55 ? (o.dyn.level - 54) * 5.0 : 0) +
           (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
         return score(b) - score(a) || b.strength + b.intelligence - (a.strength + a.intelligence) || a.index - b.index;
       });
     const cohort = new Set(eligible.slice(0, 6).map((o) => o.index));
-    const leader = roster.find((o) => o.index === 0);
-    if (leader && leader.dyn.level < 99) cohort.add(0);
+    for (const cid of [0, 1, 2]) {
+      const co = roster.find((o) => o.index === cid);
+      if (co && co.dyn.level < 99) cohort.add(cid);
+    }
     return cohort;
   }
 
-  // Optional smart Lv.99 pre-battle formation & promotion/bean prep
-  if (prepMode === 'smart') {
+  // Optional smart Lv.99 pre-battle formation & promotion prep (zeroitem = 0 items; smart = +beans/books)
+  const useSmartFormation = prepMode === 'smart' || prepMode === 'zeroitem';
+  const buyPrepItems = prepMode === 'smart';
+  if (useSmartFormation) {
     const g = p.game;
+    const origUiMenu = g.ui.menu.bind(g.ui);
+    g.ui.menu = async (items, opts) => {
+      recordTownShop(g);
+      return origUiMenu(items, opts);
+    };
     const host = g.vm.host;
     const origFormation = host.formation.bind(host);
     host.formation = async () => {
-      runSmartPrep(g.state);
-      // Concentrated 15-20+ Lv.99 deployment: 2-3 군악대 + 1-2 수송대 + closest-to-Lv.99 cohort officers,
+      recordTownShop(g);
+      runSmartPrep(g.state, buyPrepItems, true);
+      // Concentrated Lv.99 deployment: Core Trio (유비/관우/장비 when <Lv.99) + 2-3 군악대 + 1-2 수송대 + closest-to-Lv.99 climbers,
       // immediately rotating Lv.99 officers out!
       const units = g.script.units;
       const fixedOfficers = [];
@@ -482,12 +536,14 @@ try {
               b.intelligence * 0.22 -
               ((a.dyn.level + (a.dyn.exp ?? 0) / 100) * 1.6 + a.intelligence * 0.22) || a.index - b.index,
           )[0];
+        const coreTrio = new Set([0, 1, 2]);
         const byLv99 = (a, b) => {
           const aCap = a.dyn.level >= 99 || (a.intelligence === 94 && a.dyn.level >= 98) ? 1 : 0;
           const bCap = b.dyn.level >= 99 || (b.intelligence === 94 && b.dyn.level >= 98) ? 1 : 0;
           if (aCap !== bCap) return aCap - bCap;
           const scoreOf = (o) =>
             (o.dyn.level + (o.dyn.exp ?? 0) / 100) * 2.5 +
+            (coreTrio.has(o.index) ? 120 : 0) +
             (o.dyn.cls === 14 ? 3.8 : o.dyn.cls >= 3 && o.dyn.cls <= 5 ? (bestArcher && o.index === bestArcher.index ? 4.2 : 0.4) : 0) +
             (o.strength + o.leadership >= 155 ? 2.4 : 0) +
             (o.dyn.cls === 15 && o.dyn.level >= 18 ? 26 : 0) +
@@ -498,6 +554,7 @@ try {
           if (diff !== 0) return diff;
           return (b.strength + b.intelligence) - (a.strength + a.intelligence) || a.index - b.index;
         };
+        const trioUnmaxed = pool.filter((o) => coreTrio.has(o.index) && o.dyn.level < 99).sort((a, b) => a.index - b.index);
         const bandsUnmaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level < 99).sort(byLv99);
         const bandsMaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level >= 99).sort(byLv99);
         const bands = [...bandsUnmaxed, ...bandsMaxed].slice(0, maxBands);
@@ -516,6 +573,7 @@ try {
             n++;
           }
         };
+        take(trioUnmaxed, trioUnmaxed.length);
         take(bands, Math.max(0, maxBands - fixedBands));
         take(supplies, Math.max(0, maxSupplies - fixedSupplies));
         take(fighters, needPicks - picked.length);
@@ -541,17 +599,26 @@ try {
   const g = p.game;
   const gx = g;
   gx.afterSetup = (sc) => {
+    if (battleReports.length >= maxBattles) {
+      throw new Error('__STOP_MAX_BATTLES__');
+    }
     const rec = p.battles[p.battles.length - 1];
     if (!rec) return;
     rec.attempts++;
-    if (prepMode === 'smart') {
-      runSmartPrep(g.state);
+    if (useSmartFormation) {
+      recordTownShop(g);
+      runSmartPrep(g.state, buyPrepItems, true);
       for (let i = 0; i < m.PLAYER_SLOTS; i++) {
         const u = sc.units[i];
         if (u.status === m.Status.Field && u.officer !== 0xffff) {
           const o = sc.b.officerOf(u);
           o.hp = m.maxHp(o);
           u.mp = m.maxMp(o) & 0xff;
+          if (!buyPrepItems) {
+            for (let k = 0; k < o.items.length; k++) {
+              if (o.items[k] >= 0x1b && o.items[k] <= 0x33) o.items[k] = 0xff;
+            }
+          }
         }
       }
     }
@@ -590,7 +657,20 @@ try {
         });
       }
     }
-    if (verbose) console.log(`[START] battle #${p.battles.length}: ${rec.name} (map ${rec.map}, limit=${sc.b.info.turnLimit})`);
+    if (verbose || trace || traceBattles.has(battleReports.length + 1)) {
+      const invSummary = sc.units
+        .slice(0, m.PLAYER_SLOTS)
+        .filter((u) => u.status === m.Status.Field && u.officer !== 0xffff)
+        .map((u) => {
+          const o = sc.b.stateOfficer(u);
+          const its = o.dyn.items
+            .filter((id) => id !== 0xff)
+            .map((id) => g.state.items[id]?.name ?? `0x${id.toString(16)}`);
+          return `${o.name}(Lv${o.dyn.level}.${String(o.dyn.exp).padStart(2, '0')}):[${its.join(',')}]`;
+        })
+        .join(' ');
+      console.log(`[START] battle #${battleReports.length + 1}: ${rec.name} (map ${rec.map}, limit=${sc.b.info.turnLimit}, gold=${g.state.progress.money}g, spent=${totalGoldSpent}g) | ${invSummary}`);
+    }
 
     // Fast headless rendering
     const v = sc.v;
@@ -683,22 +763,24 @@ try {
         for (let i = 0; i < m.PLAYER_SLOTS; i++) {
           const pu = sc.units[i];
           if (pu.status === m.Status.Field && pu.officer !== 0xffff) {
-            m.tryCure(sc.b.rng, pu, sc.b.officerOf(pu).lead);
+            const po = sc.b.officerOf(pu);
+            m.tryCure(sc.b.rng, pu, po.lead);
+            // Enforce strict 0 battle item usage in --prep=zeroitem (strip any mid-battle village/treasure drops)
+            if (useSmartFormation && !buyPrepItems) {
+              for (let k = 0; k < po.items.length; k++) {
+                if (po.items[k] >= 0x1b && po.items[k] <= 0x33) po.items[k] = 0xff;
+              }
+            }
           }
         }
 
         const bs = sceneToBattleState(sc, g, seq);
         const intel = m.analyzeStageIntel(bs, g.vm.stage);
         if ((dumpSelfplayPath || dumpNnue) && bs.ours.length > 0 && bs.enemies.length > 0) {
-          const fv = dumpNnue
-            ? m.extractNnueFeaturesWasm(bs, sc.b.map.terrain, {
-                stageIntel: intel,
-                items: sc.b.s.items,
-              })
-            : m.extractStateValueFeatures(bs, sc.b.map.terrain, {
-                stageIntel: intel,
-                items: sc.b.s.items,
-              });
+          const fv = m.extractNnueFeaturesWasm(bs, sc.b.map.terrain, {
+            stageIntel: intel,
+            items: sc.b.s.items,
+          });
           if (fv) {
             selfplaySamples.push({
               turn: sc.b.info.turn + 1,
@@ -706,18 +788,21 @@ try {
             });
           }
         }
-        const squadAvgLv = bs.ours.length ? bs.ours.reduce((s, u) => s + u.level, 0) / bs.ours.length : 1;
+        const coreOrder = new Map([[1, 3], [2, 2], [0, 1]]);
         const priorityOfficers = bs.ours
           .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98))
           .sort((a, b) => {
             const aSupUnlock = (a.cls === m.CLASS_BAND || a.cls === m.CLASS_SUPPLY) && a.level < 24 ? 1 : 0;
             const bSupUnlock = (b.cls === m.CLASS_BAND || b.cls === m.CLASS_SUPPLY) && b.level < 24 ? 1 : 0;
             if (aSupUnlock !== bSupUnlock) return bSupUnlock - aSupUnlock;
-            return squadAvgLv < 9.5 ? a.level - b.level : b.level - a.level;
+            const aCore = coreOrder.get(a.officer) ?? 0;
+            const bCore = coreOrder.get(b.officer) ?? 0;
+            if (aCore !== bCore) return bCore - aCore;
+            return b.level - a.level;
           })
           .slice(0, 4)
           .map((u) => u.officer);
-        const cohortOfficers = prepMode === 'smart' ? selectLv99Cohort(g.state) : undefined;
+        const cohortOfficers = useSmartFormation ? selectLv99Cohort(g.state) : undefined;
         const dPlan = m.planDirectTurn(bs, sc.b.map.terrain, {
           stageIntel: intel,
           items: sc.b.s.items,
@@ -822,6 +907,11 @@ try {
       };
       battleReports.push(report);
       if (battleReports.length === maxBattles) {
+        finalGoldSnap = {
+          spent: totalGoldSpent,
+          bought: totalItemsBought,
+          remaining: g.state.progress.money,
+        };
         finalBattleRoster = m
           .rosterOfficers(g.state)
           .map((o) => ({
@@ -887,21 +977,28 @@ try {
   console.log(
     `=== REAL-GAME CAMPAIGN LV.99 SIM (route=${routeMode}, prep=${prepMode}, evals=${maxEvals}, depth=${maxDepth}, seed=${seed}, maxBattles=${maxBattles}) ===\n`,
   );
-  const res = await p.run();
+  let res = await p.run();
+  if (res === 'error' && battleReports.length >= maxBattles) {
+    res = 'stopped';
+  }
   const elapsedSec = ((Date.now() - tStart) / 1000).toFixed(1);
 
-  const roster =
-    finalBattleRoster ??
-    m
-      .rosterOfficers(p.game.state)
-      .map((o) => ({
-        id: o.index,
-        name: o.name,
-        cls: o.dyn.cls,
-        lv: o.dyn.level,
-        exp: o.dyn.exp,
-      }))
-      .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+  const postRoster = m.rosterOfficers(p.game.state);
+  const roster = (() => {
+    if (!finalBattleRoster) {
+      return postRoster
+        .map((o) => ({ id: o.index, name: o.name, cls: o.dyn.cls, lv: o.dyn.level, exp: o.dyn.exp }))
+        .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+    }
+    const seen = new Set(finalBattleRoster.map((o) => o.id));
+    const merged = [...finalBattleRoster];
+    for (const o of postRoster) {
+      if (!seen.has(o.index)) {
+        merged.push({ id: o.index, name: o.name, cls: o.dyn.cls, lv: o.dyn.level, exp: o.dyn.exp });
+      }
+    }
+    return merged.sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+  })();
 
   const lv99 = roster.filter((o) => o.lv >= 99);
   const wonCount = battleReports.filter((b) => b.wonByAi).length;
@@ -912,6 +1009,8 @@ try {
   console.log('\n============================================================');
   console.log(`Campaign Result: ${res} (${elapsedSec}s)`);
   console.log(`Battles: ${wonCount}/${battleReports.length} AI WON (${failCount} failed) | Total Retreats: ${totalRetreats} | Total EXP: +${totalExp}`);
+  const gSnap = finalGoldSnap ?? { spent: totalGoldSpent, bought: totalItemsBought, remaining: p.game.state.progress.money };
+  console.log(`Gold: spent=${gSnap.spent}g (${gSnap.bought} bought) | remaining=${gSnap.remaining}g`);
   console.log(`Lv.99 Officers: ${lv99.length} / ${roster.length}`);
   console.log('\nTop 25 Officers:');
   for (let i = 0; i < Math.min(25, roster.length); i++) {

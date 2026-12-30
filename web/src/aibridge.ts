@@ -88,14 +88,8 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   const chapterCache = new Map<number, Stage[] | null>();
   let workerPool: Worker[] = [];
   let workerReqId = 0;
-  let sessionToken = 0;
   let lastSeq = -1;
   let busy = false;
-
-  const targetPoolSize = (): number => {
-    const hc = typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number' ? navigator.hardwareConcurrency : 2;
-    return Math.min(3, Math.max(1, hc - 1));
-  };
 
   const syncAiState = () => {
     panel.dataset.aiOff = on ? '0' : '1';
@@ -291,12 +285,11 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
 
   const ensurePool = (): Worker[] => {
     if (typeof Worker === 'undefined') return [];
-    const want = targetPoolSize();
-    while (workerPool.length < want) {
+    if (workerPool.length === 0) {
       try {
         workerPool.push(new Worker(new URL('./planner.worker.ts', import.meta.url), { type: 'module' }));
       } catch {
-        break;
+        // Worker unavailable
       }
     }
     return workerPool;
@@ -349,59 +342,12 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   ): Promise<{ plan: DirectPlanResult | null; workersUsed: number }> => {
     const pool = ensurePool();
     if (pool.length === 0) return { plan: null, workersUsed: 0 };
-
-    // Small battles or single-core hosts: run directly on Worker 0 without multi-message round-trips
-    if (pool.length === 1 || s.ours.length + s.enemies.length <= 8) {
-      const resp = await callWorker(
-        pool[0],
-        { kind: 'plan', id: ++workerReqId, state: s, terrain: mapTerrain, itemTable: items, stageIntel },
-        15000,
-      );
-      return { plan: resp?.directResult ?? null, workersUsed: 1 };
-    }
-
-    // Multi-core path: Stage 1 on Worker 0 -> parallel Stage 2 MC finalists across pool -> Stage 3 finalize on Worker 0
-    const token = ++sessionToken;
-    const st1 = await callWorker(
+    const resp = await callWorker(
       pool[0],
-      { kind: 'stage1', id: ++workerReqId, token, state: s, terrain: mapTerrain, itemTable: items, stageIntel },
+      { kind: 'plan', id: ++workerReqId, state: s, terrain: mapTerrain, itemTable: items, stageIntel },
       15000,
     );
-    if (!st1 || st1.error) return { plan: null, workersUsed: 0 };
-    if (st1.stage1Done) return { plan: st1.directResult ?? null, workersUsed: 1 };
-
-    const tasks = st1.tasks ?? [];
-    if (tasks.length === 0) return { plan: null, workersUsed: 0 };
-
-    // Fan out finalists concurrently across workers (Worker 0 reuses its cached Stage 1 session!)
-    const verifyPromises = tasks.map((task, idx) => {
-      if (idx === 0) {
-        return callWorker(
-          pool[0],
-          { kind: 'verify-cached', id: ++workerReqId, token, task },
-          15000,
-        );
-      }
-      const w = pool[idx % pool.length];
-      return callWorker(
-        w,
-        { kind: 'verify', id: ++workerReqId, state: s, terrain: mapTerrain, itemTable: items, stageIntel, task },
-        15000,
-      );
-    });
-    const verifyResps = await Promise.all(verifyPromises);
-    const results = [];
-    for (const r of verifyResps) {
-      if (!r || r.error || !r.verifyResult) return { plan: null, workersUsed: 0 };
-      results.push(r.verifyResult);
-    }
-
-    const fin = await callWorker(
-      pool[0],
-      { kind: 'finalize', id: ++workerReqId, token, results },
-      15000,
-    );
-    return { plan: fin?.directResult ?? null, workersUsed: Math.min(pool.length, tasks.length) };
+    return { plan: resp?.directResult ?? null, workersUsed: 1 };
   };
 
   box.onchange = async () => {

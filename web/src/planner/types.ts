@@ -97,6 +97,8 @@ export interface ActiveDuel {
   givesDuelExp: boolean;
   isDefect?: boolean;
   isMapUnlock?: boolean;
+  mapChips?: { x: number; y: number; terrain: number }[];
+  routsSlots?: number[];
 }
 
 export interface TreasureTarget {
@@ -104,7 +106,11 @@ export interface TreasureTarget {
   y: number;
   whoOfficer: number | null;
   isSwitch?: boolean;
+  isVictorySwitch?: boolean;
   mapChips?: { x: number; y: number; terrain: number }[];
+  spawnCount?: number;
+  spawnCoords?: [number, number][];
+  spawnOfficers?: number[];
 }
 
 export interface BattleContext {
@@ -163,7 +169,9 @@ export interface BattleContext {
     y2: number;
     spawnCount?: number;
     spawnCoords?: [number, number][];
+    spawnOfficers?: number[];
     wakeups?: { officer: number; mode: number; tx: number; ty: number; targetOfficer: number }[];
+    effectFlags?: number;
   }[];
   ambushAreaSpawnCount: number;
   currentTurn1Based: number;
@@ -171,7 +179,9 @@ export interface BattleContext {
     turn: number;
     spawnCount: number;
     spawnCoords: [number, number][];
+    spawnOfficers?: number[];
     wakeups?: { officer: number; mode: number; tx: number; ty: number; targetOfficer: number }[];
+    effectFlags?: number;
   }[];
   surviveVictoryTurn: number;
   npcExits: { officer: number; x1: number; y1: number; x2: number; y2: number }[];

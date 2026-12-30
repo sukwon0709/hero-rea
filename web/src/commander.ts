@@ -27,6 +27,7 @@ const OFFICERS = 0x7a94;
 const OFFICER_SIZE = 0x2c;
 const BATTLE = 0xe196;
 const MASK = 0x3ad5;
+const ON_RESERVE = 1;
 const ON_FIELD = 2;
 const ITEMS_DGROUP = 0xd09a;
 const ITEM_RECORD_SIZE = 17;
@@ -73,6 +74,8 @@ export interface BattleState {
   /** Player units on the field that 자동전투 controls. */
   ours: BattleUnit[];
   enemies: BattleUnit[];
+  /** Unspawned Status.Reserve units pre-loaded in slots 0..UNIT_SLOTS (reinforcements / ambushes). */
+  reserves?: BattleUnit[];
   /** Every unit on the field, by slot. */
   bySlot: Map<number, BattleUnit>;
   /** The 15 player unit records as dumped (DS:0xe2a2, 14 bytes each). */
@@ -129,11 +132,14 @@ export function parseState(file: Uint8Array): BattleState | null {
   const mask = u16(MASK);
   const ours: BattleUnit[] = [];
   const enemies: BattleUnit[] = [];
+  const reserves: BattleUnit[] = [];
   const bySlot = new Map<number, BattleUnit>();
   for (let slot = 0; slot < UNIT_SLOTS; slot++) {
     const r = UNITS + slot * UNIT_SIZE;
-    if (ds[r + 9] !== ON_FIELD) continue;
+    const st = ds[r + 9];
+    if (st !== ON_FIELD && st !== ON_RESERVE) continue;
     const officer = u16(r);
+    if (officer === 0xffff) continue;
     const o = OFFICERS + officer * OFFICER_SIZE;
     if (o + OFFICER_SIZE > ds.length) continue;
     const cls = ds[o + 0x20];
@@ -163,6 +169,10 @@ export function parseState(file: Uint8Array): BattleState | null {
       flags: ds[r + 0xa],
       items,
     };
+    if (st === ON_RESERVE) {
+      reserves.push(u);
+      continue;
+    }
     bySlot.set(slot, u);
     if (slot >= PLAYER_SLOTS) enemies.push(u);
     else if (mask & (1 << slot)) ours.push(u);
@@ -219,6 +229,7 @@ export function parseState(file: Uint8Array): BattleState | null {
     height,
     ours,
     enemies,
+    ...(reserves.length ? { reserves } : {}),
     bySlot,
     playerRecords: ds.slice(UNITS, UNITS + PLAYER_SLOTS * UNIT_SIZE),
     leader: ds[0] < PLAYER_SLOTS ? ds[0] : NONE,

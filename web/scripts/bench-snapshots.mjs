@@ -70,19 +70,25 @@ function sceneToBattleState(m, sc, game, seq) {
   const b = sc.b;
   const ours = [];
   const enemies = [];
+  const reserves = [];
   const bySlot = new Map();
   let leader = m.NONE;
+  const deployByOfficer = new Map();
+  for (const d of game.script.units ?? []) {
+    if (d && d.officer !== 0xffff && !deployByOfficer.has(d.officer)) deployByOfficer.set(d.officer, d);
+  }
   for (let slot = 0; slot < m.UNIT_SLOTS; slot++) {
     const u = sc.units[slot];
-    if (u.status !== m.Status.Field || u.officer === 0xffff) continue;
+    if ((u.status !== m.Status.Field && u.status !== m.Status.Reserve) || u.officer === 0xffff) continue;
     const o = b.officerOf(u);
     const so = b.stateOfficer(u);
+    const rec = u.status === m.Status.Reserve ? deployByOfficer.get(u.officer) : undefined;
     const bu = {
       slot,
       officer: u.officer,
       name: so?.name ?? `#${u.officer}`,
-      x: u.x,
-      y: u.y,
+      x: rec ? rec.x : u.x,
+      y: rec ? rec.y : u.y,
       target: u.target,
       tx: u.tx,
       ty: u.ty,
@@ -100,6 +106,10 @@ function sceneToBattleState(m, sc, game, seq) {
       flags: u.flags,
       items: Array.from(o.items),
     };
+    if (u.status === m.Status.Reserve) {
+      reserves.push(bu);
+      continue;
+    }
     bySlot.set(slot, bu);
     if (slot < m.PLAYER_SLOTS) {
       if (so && m.factionOf(so) === 0) {
@@ -127,6 +137,7 @@ function sceneToBattleState(m, sc, game, seq) {
     height: b.height,
     ours,
     enemies,
+    ...(reserves.length ? { reserves } : {}),
     bySlot,
     playerRecords: new Uint8Array(m.PLAYER_SLOTS * 14),
     leader,

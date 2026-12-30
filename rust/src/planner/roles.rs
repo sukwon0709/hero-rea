@@ -222,25 +222,39 @@ pub fn build_squad_role_plan(
     }
 
     // 4) Shared focus-fire target (maximizes coordinated burst deletion across BREACHER + BURST_DPS)
+    // In SafeFarm Phase A (non_sb_foes > 0), focus-fire mooks at 100% combat strength while protecting sandbag & boss!
+    let non_sb_foes = enemy_slots
+        .iter()
+        .filter(|&&es| es != ctx.sandbag_slot && !(!inp.rout_victory_only && es == ctx.boss_slot))
+        .count();
+    let farm_sweep = is_farm && non_sb_foes > 0;
     let mut focus_target = NONE;
-    if !enemy_slots.is_empty() && !is_farm {
+    if !enemy_slots.is_empty() && (!is_farm || farm_sweep) {
         let mut best_sc = -1e9f32;
         let vip_gd = lu.and_then(|u| goal_dist_for_vip.map(|gd| gd[u.y as usize * w + u.x as usize])).unwrap_or(0xffff);
         for &es in enemy_slots {
+            if farm_sweep && (es == ctx.sandbag_slot || (!inp.rout_victory_only && es == ctx.boss_slot)) {
+                continue;
+            }
             let eu = &sim.units[es as usize];
             if eu.status != status::FIELD {
                 continue;
             }
             if inp.duels.iter().any(|d| {
-                d.is_defect && d.enemy_slot == es && sim.units[d.ally_slot as usize].status == status::FIELD
+                (d.is_defect || d.is_map_unlock)
+                    && d.enemy_slot == es
+                    && sim.units[d.ally_slot as usize].status == status::FIELD
             }) {
                 continue;
             }
             let eo = sim.officer_of(es);
             let em = max_hp(eo).max(1) as f32;
             let missing_r = (1.0f32 - (eo.hp as f32) / em).max(0.0f32);
+            let e_def = defence_power(eo, eu.morale, &st.items);
+            let e_terr = sim.terrain_at(st, eu.x as usize, eu.y as usize);
             let mut allies_in_reach = 0i32;
             let mut min_ally_d = 99usize;
+            let mut sum_reach_dmg = 0i32;
             for &os in our_slots {
                 if ctx.is_vip(os) {
                     continue;
@@ -260,9 +274,18 @@ pub fn build_squad_role_plan(
                 let r = (move_points(oo, &st.items) as usize) + if CLASS_RANGE[oo.cls as usize] >= 2 { 2 } else { 1 };
                 if d <= r {
                     allies_in_reach += 1;
+                    if CLASS_RANGE[oo.cls as usize] != NONE {
+                        let atk = attack_power(oo, ou.morale, &st.items);
+                        let est = physical_damage(atk, e_def, oo.cls, eo.cls, e_terr, eo.hp, false) as i32;
+                        sum_reach_dmg += est;
+                    }
                 }
             }
+            let killable_this_turn = allies_in_reach >= 1 && sum_reach_dmg >= (eo.hp as i32);
             let mut fs = (allies_in_reach as f32) * 260.0 + missing_r * 1_450.0 - (min_ally_d as f32) * 110.0;
+            if killable_this_turn && (eu.flags & unit_flag::CONFUSED) == 0 {
+                fs += if eu.mode != ai_mode::HOLD && eu.mode != ai_mode::WAIT { 2_250.0 } else { 1_450.0 };
+            }
             if eo.hp <= 600 {
                 fs += 260.0;
             }
@@ -308,7 +331,7 @@ pub fn build_squad_role_plan(
     let mut breach_edge_max_atk = 1u8;
     let want_pull_edge = !is_escape
         && !is_regroup
-        && !is_farm
+        && (!is_farm || farm_sweep)
         && !is_boss_strike
         && !ctx.hold_boss_cleanup
         && enemy_slots.len() >= 3
@@ -353,19 +376,29 @@ pub fn build_squad_role_plan(
         }
     }
 
-    // 6) Recovery-tile boss / gate tiles for clean breacher rotation (prevents weak/wounded allies clogging 1-tile castle gates)
+    // 6) Recovery-tile OR narrow-choke boss gate tiles for clean breacher rotation
+    //    (prevents Support/wounded allies from clogging 1-tile bridges or castle gates like #16 Xuzhou!)
     let mut boss_gate_cells = vec![false; n];
     if !is_escape
         && !is_farm
         && ctx.boss_slot != NONE
         && sim.units[ctx.boss_slot as usize].status == status::FIELD
-        && ctx.boss_on_rec
         && (enemy_slots.len() <= 4 || is_boss_strike)
     {
         let bu = &sim.units[ctx.boss_slot as usize];
+        let mut passable_adj = 0u8;
         for dir in 0..4usize {
             if let Some((nx, ny)) = neighbour(st, bu.x as usize, bu.y as usize, dir) {
-                boss_gate_cells[ny * w + nx] = true;
+                if move_cost(0, sim.terrain_at(st, nx, ny)) < 100 {
+                    passable_adj += 1;
+                }
+            }
+        }
+        if ctx.boss_on_rec || passable_adj <= 2 {
+            for dir in 0..4usize {
+                if let Some((nx, ny)) = neighbour(st, bu.x as usize, bu.y as usize, dir) {
+                    boss_gate_cells[ny * w + nx] = true;
+                }
             }
         }
     }
