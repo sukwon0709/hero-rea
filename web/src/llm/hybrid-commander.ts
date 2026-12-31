@@ -65,10 +65,12 @@ import type { StageIntel } from '../stageintel';
 import { parityStepWasm } from '../wasmplanner';
 import {
   buildDefaultDirective,
+  computeDuelClock,
   computeTerrainBfsDist,
   evaluateDirectiveTransition,
   findOpenRecoveryTiles,
   parseStrategicDirective,
+  passableAdjTiles,
   solveDirectiveTurn,
   type StrategicDirective,
   type TwoPlyMetrics,
@@ -1059,24 +1061,45 @@ function buildUnitActionMenus(
       if (bestPreEx) addWait(bestPreEx[0], bestPreEx[1], '탈출구 직전 대기', [], 54);
     }
 
-    // 4e) Step toward duel target (adjacent trigger + 2-tile staging)
+    // 4e) Step toward duel target (safest adjacent trigger + exact terrain-MP staging around forests/hills/rivers!)
     for (const d of activeDuels) {
       if (d.aSlot !== slot || d.eSlot === NONE) continue;
       const eu = ai.units[d.eSlot];
+      const duelAdjCoords = passableAdjTiles(ai, eu.x, eu.y, o.cls);
+      const duelMpMap = computeExitMpCost(ai, moveType, duelAdjCoords);
       let bestAdj: [number, number] | null = null;
+      let bestAdjKey = 1e12;
       let bestStg: [number, number] | null = null;
-      let bestStgD = 1e9;
+      let bestStgKey = 1e12;
+      let bestSafeStg: [number, number] | null = null;
+      let bestSafeStgKey = 1e12;
       for (const [tx, ty] of reachable) {
-        const dist = manhattan(tx, ty, eu.x, eu.y);
-        if (dist === 1 && !bestAdj) bestAdj = [tx, ty];
-        if (dist >= 2 && dist < bestStgD) {
-          bestStgD = dist;
+        const th = threatAt(tx, ty);
+        const ambPen = inUntriggeredAmbush(tx, ty) ? 350 : 0;
+        if (manhattan(tx, ty, eu.x, eu.y) === 1) {
+          const adjKey = th.totalThreat * 10 + ambPen - terrainDefence(terrainAt(ai, tx, ty));
+          if (adjKey < bestAdjKey) {
+            bestAdjKey = adjKey;
+            bestAdj = [tx, ty];
+          }
+          continue;
+        }
+        const rawD = duelMpMap[ty * ai.width + tx];
+        const dMp = rawD >= 1e8 ? 9999 : rawD;
+        const stgKey = dMp * 1000 + th.totalThreat * 0.35 + ambPen;
+        if (stgKey < bestStgKey) {
+          bestStgKey = stgKey;
           bestStg = [tx, ty];
+        }
+        if (th.totalThreat < o.hp * 0.55 && stgKey < bestSafeStgKey) {
+          bestSafeStgKey = stgKey;
+          bestSafeStg = [tx, ty];
         }
       }
       const eName = names.get(d.eSlot) ?? `e${d.eSlot}`;
       if (bestAdj) addWait(bestAdj[0], bestAdj[1], `일기토 발동(${eName})`, [], 75);
-      if (bestStg) addWait(bestStg[0], bestStg[1], `일기토 대기 접근(${eName})`, [], 48);
+      if (bestStg) addWait(bestStg[0], bestStg[1], `일기토 최단 접근(${eName})`, [], 56);
+      if (bestSafeStg) addWait(bestSafeStg[0], bestSafeStg[1], `일기토 안전 접근(${eName})`, [], 54);
     }
 
     // 4f) Step toward treasure
@@ -2452,6 +2475,16 @@ Return strict JSON:
       exitClockNote = `*** CRITICAL CLOCK: ONLY ${remTurns} TURNS LEFT — FINISH THE BATTLE NOW! ***`;
     }
 
+    const duelClockNow = activeDirective ? computeDuelClock(ai, activeDirective, remTurns) : null;
+    const duelClockUrgentNow = Boolean(duelClockNow && (duelClockNow.shouldEnterCloseout || duelClockNow.urgent));
+    if (duelClockNow && duelClockNow.curMp < 0x3fffffff) {
+      const dNote = `Duelist s${duelClockNow.actorSlot} terrain-MP to s${duelClockNow.targetSlot} = ${duelClockNow.curMp} MP (mov=${duelClockNow.mov}/t -> ~${duelClockNow.pureTurns} pure / ${duelClockNow.safeTurns} safe turns needed, remTurns=${remTurns}).`;
+      exitClockNote = exitClockNote ? `${exitClockNote} ${dNote}` : dNote;
+      if (duelClockUrgentNow) {
+        exitClockNote += ' *** CRITICAL DUEL CLOCK: DUELIST MUST ADVANCE TOWARD DUEL TARGET EVERY TURN NOW OR YOU WILL TIMEOUT! ***';
+      }
+    }
+
     // Option B Turn Classification & Phase-2 Engine AUTO-FARM Fast-Path:
     const activeNonHoldFoes = bs.enemies.filter((e) => {
       const eu = ai.units[e.slot];
@@ -2475,6 +2508,7 @@ Return strict JSON:
       rustVer.totalAllyDeaths > 0 ||
       rustVer.vipWorstHpPct < 55 ||
       exitDeadlineUrgent ||
+      duelClockUrgentNow ||
       remTurns <= 3 ||
       upcomingRein ||
       nearUntriggeredAmbush;
@@ -2486,7 +2520,15 @@ Return strict JSON:
       !rustVer.npcBossStealRisk;
 
     // Tier 0 (Option B): 1ms 5-Seed-Verified Phase-2 Recovery-Tile Sandbag AUTO-FARM Fast-Path!
-    if (adaptive && isSimpleFarmTurn && remTurns >= 5 && !hasUncollectedTreasure && !exitDeadlineUrgent) {
+    if (
+      adaptive &&
+      isSimpleFarmTurn &&
+      remTurns >= 5 &&
+      !hasUncollectedTreasure &&
+      !exitDeadlineUrgent &&
+      !duelClockUrgentNow &&
+      activeDirective?.phase !== 'CLOSEOUT'
+    ) {
       const sb =
         activeNonHoldFoes.length === 1
           ? activeNonHoldFoes[0]
@@ -2540,14 +2582,20 @@ Return strict JSON:
           };
 
           let picked: DirectAction | null = null;
-          // 1) Injured ally -> heal for free on ANOTHER recovery tile if available!
+          // 1) Injured ally -> heal for free on ANOTHER recovery tile if available (and still within duel closeout clock!)
           if (o.hp < uMax * 0.72) {
-            const recHeal = list.find(
-              (m) =>
-                safeEntry(m) &&
-                m.action.kind === DirectKind.Wait &&
-                (m.tags.includes('REC+200HP') || onRecoveryTerrain(ai, m.action.destX, m.action.destY)),
-            );
+            const recHeal = list.find((m) => {
+              if (!safeEntry(m) || m.action.kind !== DirectKind.Wait) return false;
+              if (!m.tags.includes('REC+200HP') && !onRecoveryTerrain(ai, m.action.destX, m.action.destY)) return false;
+              if (duelClockNow && slot === duelClockNow.actorSlot && duelClockNow.curMp < 0x3fffffff) {
+                const d = duelClockNow.distMap[m.action.destY * ai.width + m.action.destX];
+                if (d >= 0x3fffffff) return false;
+                const pure = d === 0 ? 1 : Math.ceil(d / duelClockNow.mov);
+                const safe = d === 0 ? 1 : pure + Math.min(2, Math.floor(d / Math.max(6, duelClockNow.mov * 2)));
+                if (safe + 1 > remTurns - 1) return false;
+              }
+              return true;
+            });
             if (recHeal) picked = recHeal.action;
           }
 

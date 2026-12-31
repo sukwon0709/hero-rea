@@ -181,15 +181,20 @@ export function computeTerrainBfsDist(
     const cx = cur % w;
     const cy = Math.trunc(cur / w);
 
+    const rawCurCost = moveCost(moveType, terrainAt(ai, cx, cy));
+    // Cost of stepping FROM neighbor (nx,ny) INTO (cx,cy) is moveCost(moveType, terrain(cx,cy)).
+    // If a goal tile itself is impassable (e.g. enemy on mountain/wall), allow stepping out of it at cost 1.
+    const stepCost = Math.max(1, rawCurCost < 99 ? rawCurCost : 1);
+
     for (const [dx, dy] of DIRS) {
       const nx = cx + dx;
       const ny = cy + dy;
       if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
       const nIdx = ny * w + nx;
       if (blockedTiles?.has(nIdx)) continue;
-      const cost = moveCost(moveType, terrainAt(ai, nx, ny));
-      if (cost >= 99) continue;
-      const nd = bestD + Math.max(1, cost);
+      const nCost = moveCost(moveType, terrainAt(ai, nx, ny));
+      if (nCost >= 99) continue;
+      const nd = bestD + stepCost;
       if (nd < dist[nIdx]) {
         dist[nIdx] = nd;
         queue.push(nIdx);
@@ -197,6 +202,102 @@ export function computeTerrainBfsDist(
     }
   }
   return dist;
+}
+
+export interface DuelClockInfo {
+  actorSlot: number;
+  targetSlot: number;
+  adjCoords: [number, number][];
+  distMap: Int32Array;
+  curMp: number;
+  mov: number;
+  pureTurns: number;
+  safeTurns: number;
+  shouldEnterCloseout: boolean;
+  urgent: boolean;
+}
+
+/**
+ * Returns passable 4-neighbor tiles adjacent to `(tx, ty)` for unit class `cls`.
+ * Prefers neighbors not occupied by enemy units so pathfinding aims for actual trigger/attack tiles.
+ */
+export function passableAdjTiles(ai: AiState, tx: number, ty: number, cls: number): [number, number][] {
+  const moveType = CLASS_MOVE_TYPE[cls] ?? 0;
+  const freeAdj: [number, number][] = [];
+  const anyAdj: [number, number][] = [];
+  for (const [dx, dy] of DIRS) {
+    const nx = tx + dx;
+    const ny = ty + dy;
+    if (nx < 0 || ny < 0 || nx >= ai.width || ny >= ai.height) continue;
+    if (moveCost(moveType, terrainAt(ai, nx, ny)) >= 99) continue;
+    anyAdj.push([nx, ny]);
+    const occ = ai.unitAt[ny * ai.width + nx];
+    if (occ === NONE || occ < PLAYER_SLOTS) freeAdj.push([nx, ny]);
+  }
+  if (freeAdj.length > 0) return freeAdj;
+  if (anyAdj.length > 0) return anyAdj;
+  return [[tx, ty]];
+}
+
+/**
+ * Exact terrain-MP closeout clock for `winMethod === 'duel'`.
+ * Computes remaining MP and safe turn budget (including terrain-remainder cushion) from `duelActorSlot`
+ * to passable tiles adjacent to `duelTargetSlot`, preventing timeouts when the duelist wanders away to heal.
+ */
+export function computeDuelClock(
+  ai: AiState,
+  directive: StrategicDirective,
+  remTurns: number,
+): DuelClockInfo | null {
+  if (
+    directive.winMethod !== 'duel' ||
+    directive.duelActorSlot === null ||
+    directive.duelTargetSlot === null
+  ) {
+    return null;
+  }
+  const daU = ai.units[directive.duelActorSlot];
+  const dtU = ai.units[directive.duelTargetSlot];
+  if (!daU || daU.status !== Status.Field || !dtU || dtU.status !== Status.Field) {
+    return null;
+  }
+  const daO = ai.officers[daU.officer];
+  const mov = Math.max(2, movePoints(daO, ai.items));
+  const adjCoords = passableAdjTiles(ai, dtU.x, dtU.y, daO.cls);
+  const distMap = computeTerrainBfsDist(ai, adjCoords, daO.cls);
+  const curMp = distMap[daU.y * ai.width + daU.x];
+  if (curMp >= 0x3fffffff) {
+    return {
+      actorSlot: directive.duelActorSlot,
+      targetSlot: directive.duelTargetSlot,
+      adjCoords,
+      distMap,
+      curMp,
+      mov,
+      pureTurns: 99,
+      safeTurns: 99,
+      shouldEnterCloseout: false,
+      urgent: false,
+    };
+  }
+  const pureTurns = curMp === 0 ? 1 : Math.ceil(curMp / mov);
+  const safeTurns = curMp === 0 ? 1 : pureTurns + Math.min(2, Math.floor(curMp / Math.max(6, mov * 2)));
+  const shouldEnterCloseout = remTurns <= safeTurns + 1;
+  const urgent =
+    remTurns <= safeTurns + 1 ||
+    (directive.phase === 'CLOSEOUT' && curMp > 0 && remTurns <= safeTurns + 2);
+  return {
+    actorSlot: directive.duelActorSlot,
+    targetSlot: directive.duelTargetSlot,
+    adjCoords,
+    distMap,
+    curMp,
+    mov,
+    pureTurns,
+    safeTurns,
+    shouldEnterCloseout,
+    urgent,
+  };
 }
 
 /** Collect all map recovery tiles (Village/Fort/Barracks) not excluded. */
@@ -467,7 +568,8 @@ export function evaluateDirectiveTransition(
   }));
 
   // 1) Mandatory Closeout Window (0ms auto-transition!)
-  // Also auto-trigger CLOSEOUT duel if a lethal non-HOLD duel boss (e.g. charging Lv6 boss!) wakes up right next to our army!
+  // Also auto-trigger CLOSEOUT duel if a lethal non-HOLD duel boss (e.g. charging Lv6 boss!) wakes up right next to our army,
+  // OR when exact terrain-MP distance from duelist/army to duel/boss target requires starting the march NOW!
   let awakeLethalDuelBoss = false;
   if (
     dir.phase !== 'CLOSEOUT' &&
@@ -488,9 +590,48 @@ export function evaluateDirectiveTransition(
     }
   }
 
+  const duelClock = dir.phase !== 'CLOSEOUT' ? computeDuelClock(ai, dir, remTurns) : null;
+  const duelDeadlineUrgent = Boolean(duelClock?.shouldEnterCloseout);
+
+  let bossDeadlineUrgent = false;
+  let bossApproachTurns = 0;
+  if (
+    dir.phase !== 'CLOSEOUT' &&
+    dir.winMethod === 'boss' &&
+    bossSlot !== NONE &&
+    aliveEnemies.has(bossSlot) &&
+    bs.ours.length > 0
+  ) {
+    const bu = ai.units[bossSlot];
+    const turnsList: number[] = [];
+    for (const ally of bs.ours) {
+      const au = ai.units[ally.slot];
+      const ao = ai.officers[au.officer];
+      const bAdj = passableAdjTiles(ai, bu.x, bu.y, ao.cls);
+      const bDist = computeTerrainBfsDist(ai, bAdj, ao.cls);
+      const bMp = bDist[au.y * ai.width + au.x];
+      if (bMp < 0x3fffffff) {
+        const mov = Math.max(2, movePoints(ao, ai.items));
+        const pure = bMp === 0 ? 0 : Math.ceil(bMp / mov);
+        turnsList.push(pure + Math.min(2, Math.floor(bMp / Math.max(6, mov * 2))));
+      }
+    }
+    if (turnsList.length > 0) {
+      turnsList.sort((a, b) => a - b);
+      bossApproachTurns = turnsList.length >= 2 ? turnsList[1] : turnsList[0];
+      const inFarmOrEndgame =
+        dir.phase === 'FARM_CLOCK' || dir.phase === 'HERD_SANDBAG' || bs.enemies.length <= 2;
+      if ((inFarmOrEndgame && remTurns <= bossApproachTurns + 3) || remTurns <= Math.max(2, bossApproachTurns + 2)) {
+        bossDeadlineUrgent = true;
+      }
+    }
+  }
+
   const enterCloseout =
     dir.phase !== 'CLOSEOUT' &&
     (exitDeadlineUrgent ||
+      duelDeadlineUrgent ||
+      bossDeadlineUrgent ||
       awakeLethalDuelBoss ||
       nextTurnNum >= dir.closeoutTurn ||
       remTurns <= (dir.winMethod === 'exit' ? 2 : 1) ||
@@ -502,21 +643,31 @@ export function evaluateDirectiveTransition(
         ? [bossSlot]
         : [];
     const closeFocus = bs.enemies.map((e) => e.slot).filter((s) => !keepForCloseout.includes(s));
+    const closeSummary = awakeLethalDuelBoss
+      ? `Emergency Closeout: lethal duel boss s${dir.duelTargetSlot} charging!`
+      : duelDeadlineUrgent && duelClock
+        ? `Auto-Closeout (duel clock: ${duelClock.curMp}MP/~${duelClock.safeTurns}t needed, T${nextTurnNum}/${bs.turnLimit})`
+        : bossDeadlineUrgent
+          ? `Auto-Closeout (boss clock: ~${bossApproachTurns}t approach, T${nextTurnNum}/${bs.turnLimit})`
+          : `Auto-Closeout (${dir.winMethod}, T${nextTurnNum}/${bs.turnLimit})`;
+    const closeNote = awakeLethalDuelBoss
+      ? `lethal duel boss s${dir.duelTargetSlot} charging -> emergency CLOSEOUT duel`
+      : duelDeadlineUrgent && duelClock
+        ? `duel clock (${duelClock.curMp}MP/~${duelClock.safeTurns}t needed, ${remTurns}t left) -> auto CLOSEOUT`
+        : bossDeadlineUrgent
+          ? `boss clock (~${bossApproachTurns}t approach, ${remTurns}t left) -> auto CLOSEOUT`
+          : `auto-switched to CLOSEOUT (${dir.winMethod}) at T${nextTurnNum}/${bs.turnLimit}`;
     return {
       directive: {
         ...dir,
         phase: 'CLOSEOUT',
-        summary: awakeLethalDuelBoss
-          ? `Emergency Closeout: lethal duel boss s${dir.duelTargetSlot} charging!`
-          : `Auto-Closeout (${dir.winMethod}, T${nextTurnNum}/${bs.turnLimit})`,
+        summary: closeSummary,
         focusTargets: closeFocus,
         keepAliveSlots: keepForCloseout,
         forbidEarlyEnd: dir.winMethod === 'exit' && !intel?.routVictoryOnly,
       },
       remainingQueue: [],
-      autoAdvancedNote: awakeLethalDuelBoss
-        ? `lethal duel boss s${dir.duelTargetSlot} charging -> emergency CLOSEOUT duel`
-        : `auto-switched to CLOSEOUT (${dir.winMethod}) at T${nextTurnNum}/${bs.turnLimit}`,
+      autoAdvancedNote: closeNote,
     };
   }
 
@@ -754,7 +905,9 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   } = ctx;
 
   const remTurns = Math.max(1, bs.turnLimit - bs.turn);
-  const isCloseout = directive.phase === 'CLOSEOUT' || remTurns <= 2 || exitDeadlineUrgent;
+  const duelClock = computeDuelClock(ai, directive, remTurns);
+  const duelDeadlineUrgent = Boolean(duelClock?.urgent);
+  const isCloseout = directive.phase === 'CLOSEOUT' || remTurns <= 2 || exitDeadlineUrgent || duelDeadlineUrgent;
   const protectedSet = new Set<number>(directive.keepAliveSlots);
   if (directive.sandbagSlot !== null && !isCloseout) protectedSet.add(directive.sandbagSlot);
   if (bossSlot !== NONE && !intel?.routVictoryOnly && (directive.winMethod === 'exit' || directive.forbidEarlyEnd)) {
@@ -980,9 +1133,9 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       directive.winMethod === 'exit' &&
       (remTurns <= 1 || exitDeadlineUrgent || bs.enemies.length === 0 || (bs.enemies.length === 1 && bs.enemies[0].slot === bossSlot && remTurns <= 2));
     const allowDuelNow =
-      mode === 'closeout' &&
+      (mode === 'closeout' || isCloseout || duelDeadlineUrgent) &&
       directive.winMethod === 'duel' &&
-      (remTurns <= 2 || bs.turn + 1 >= directive.closeoutTurn);
+      (remTurns <= 2 || bs.turn + 1 >= directive.closeoutTurn || duelDeadlineUrgent || directive.phase === 'CLOSEOUT');
 
     // 0) Urgent Exit Deadline: VIP sprints along exact terrain-MP to exit in ALL modes ONLY when the step is safe (or wins immediately!)
     // so wounded non-VIP allies can heal/evade simultaneously without suiciding VIP into an unblocked ambush/guard!
@@ -1010,6 +1163,45 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       }
     }
 
+    // 0A) Closeout / Urgent Duel Deadline: duelist triggers ending duel immediately when allowed,
+    // or sprints along exact terrain-MP toward passable tiles adjacent to duelTargetSlot in ALL modes!
+    if (
+      (isCloseout || duelDeadlineUrgent) &&
+      directive.winMethod === 'duel' &&
+      duelClock &&
+      slot === directive.duelActorSlot
+    ) {
+      if (allowDuelNow) {
+        const duelHit = list.find(
+          (m) =>
+            isEntryAllowed(slot, m, usedDest, simFoeHp, { allowDuelNow: true }) &&
+            (m.tags.includes('TRIGGERS-ENDING-DUEL!') ||
+              m.tags.includes('ENDS-BATTLE-INSTANTLY-DUEL!') ||
+              m.tags.includes('DUEL!')),
+        );
+        if (duelHit) return duelHit.action;
+      }
+      if (duelClock.curMp > 0 && duelClock.curMp < 0x3fffffff) {
+        const maxSafeThr = duelDeadlineUrgent ? o.hp * 0.85 : o.hp * 0.6;
+        const duelMoves = list.filter(
+          (m) =>
+            isEntryAllowed(slot, m, usedDest, simFoeHp, { allowDuelNow }) &&
+            m.action.kind === DirectKind.Wait &&
+            duelClock.distMap[m.action.destY * ai.width + m.action.destX] < duelClock.curMp &&
+            parseThreatFromDesc(m.desc) < maxSafeThr,
+        );
+        if (duelMoves.length > 0) {
+          duelMoves.sort((a, b) => {
+            const da = duelClock.distMap[a.action.destY * ai.width + a.action.destX];
+            const db = duelClock.distMap[b.action.destY * ai.width + b.action.destX];
+            if (da !== db) return da - db;
+            return parseThreatFromDesc(a.desc) - parseThreatFromDesc(b.desc);
+          });
+          return duelMoves[0].action;
+        }
+      }
+    }
+
     // 0B) Non-Ending Instant-Kill Duel Hunter (100% general: 0-damage instant removal + huge EXP against non-protected blockers!)
     if (mode !== 'evade') {
       const nonEndDuel = list.find(
@@ -1030,8 +1222,19 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       (slot === vipSlot && hpPct < 58) ||
       hpPct < (mode === 'defensive' ? 68 : mode === 'farm' ? 62 : mode === 'closeout' ? 50 : 48);
     const skipHealInCloseout =
-      mode === 'closeout' &&
-      (remTurns <= 1 || (slot === vipSlot && (allowExitNow || exitDeadlineUrgent)) || (slot === directive.duelActorSlot && allowDuelNow));
+      (mode === 'closeout' || isCloseout) &&
+      (remTurns <= 1 ||
+        (slot === vipSlot && (allowExitNow || exitDeadlineUrgent)) ||
+        (slot === directive.duelActorSlot && (allowDuelNow || duelDeadlineUrgent)));
+    const tileFitsDuelClock = (tx: number, ty: number): boolean => {
+      if (!duelClock || slot !== directive.duelActorSlot || duelClock.curMp >= 0x3fffffff) return true;
+      const d = duelClock.distMap[ty * ai.width + tx];
+      if (d >= 0x3fffffff) return false;
+      const pure = d === 0 ? 1 : Math.ceil(d / duelClock.mov);
+      const safe = d === 0 ? 1 : pure + Math.min(2, Math.floor(d / Math.max(6, duelClock.mov * 2)));
+      // After spending this turn reaching (tx,ty), remTurns - 1 remain; ensure enough turns to still reach duel target!
+      return safe + 1 <= remTurns - 1;
+    };
     if (needsHeal && !skipHealInCloseout) {
       // A) If already ON a safe recovery tile and low HP, stay & heal for free!
       const stayRec = list.find(
@@ -1039,7 +1242,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           isEntryAllowed(slot, m, usedDest, simFoeHp) &&
           m.action.kind === DirectKind.Wait &&
           onRecoveryTerrain(ai, m.action.destX, m.action.destY) &&
-          parseThreatFromDesc(m.desc) < o.hp * 0.55,
+          parseThreatFromDesc(m.desc) < o.hp * 0.55 &&
+          tileFitsDuelClock(m.action.destX, m.action.destY),
       );
       if (stayRec && hpPct < 82) return stayRec.action;
 
@@ -1050,7 +1254,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             isEntryAllowed(slot, m, usedDest, simFoeHp) &&
             m.action.kind === DirectKind.Wait &&
             onRecoveryTerrain(ai, m.action.destX, m.action.destY) &&
-            parseThreatFromDesc(m.desc) < o.hp * 0.6,
+            parseThreatFromDesc(m.desc) < o.hp * 0.6 &&
+            tileFitsDuelClock(m.action.destX, m.action.destY),
         )
         .sort((a, b) => parseThreatFromDesc(a.desc) - parseThreatFromDesc(b.desc))[0];
       if (recStep) return recStep.action;
@@ -1072,14 +1277,29 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       }
 
       // D) Zero-LLM Free Recovery Shuttle: move along exact terrain-BFS to nearest open recovery tile with minimal threat!
-      if (openRecTiles.length > 0) {
-        const safeMoves = list.filter((m) => isEntryAllowed(slot, m, usedDest, simFoeHp) && m.action.kind === DirectKind.Wait);
+      const eligibleRecTiles =
+        duelClock && slot === directive.duelActorSlot
+          ? openRecTiles.filter(([rx, ry]) => tileFitsDuelClock(rx, ry))
+          : openRecTiles;
+      if (eligibleRecTiles.length > 0) {
+        const safeMoves = list.filter(
+          (m) =>
+            isEntryAllowed(slot, m, usedDest, simFoeHp) &&
+            m.action.kind === DirectKind.Wait &&
+            tileFitsDuelClock(m.action.destX, m.action.destY),
+        );
         if (safeMoves.length > 0) {
+          const recGoals = eligibleRecTiles.length === openRecTiles.length ? openRecTiles : eligibleRecTiles;
+          const customRecDist = recGoals === openRecTiles ? null : computeTerrainBfsDist(ai, recGoals, o.cls);
           safeMoves.sort((a, b) => {
             const ta = parseThreatFromDesc(a.desc) + sbWakeThreatAt(slot, a.action.destX, a.action.destY);
             const tb = parseThreatFromDesc(b.desc) + sbWakeThreatAt(slot, b.action.destX, b.action.destY);
-            const da = bfsDist(distCacheRec, openRecTiles, o.cls, a.action.destX, a.action.destY);
-            const db = bfsDist(distCacheRec, openRecTiles, o.cls, b.action.destX, b.action.destY);
+            const da = customRecDist
+              ? Math.min(999, customRecDist[a.action.destY * ai.width + a.action.destX])
+              : bfsDist(distCacheRec, openRecTiles, o.cls, a.action.destX, a.action.destY);
+            const db = customRecDist
+              ? Math.min(999, customRecDist[b.action.destY * ai.width + b.action.destX])
+              : bfsDist(distCacheRec, openRecTiles, o.cls, b.action.destX, b.action.destY);
             return da * 20 + ta * 2 - (db * 20 + tb * 2);
           });
           return safeMoves[0].action;
@@ -1127,13 +1347,16 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           );
           if (duelMove) return duelMove.action;
         }
-        // Not adjacent yet -> march via terrain-BFS toward duelTargetSlot!
-        if (directive.duelTargetSlot !== null && ai.units[directive.duelTargetSlot]?.status === Status.Field) {
-          const dt = ai.units[directive.duelTargetSlot];
-          const dDist = computeTerrainBfsDist(ai, [[dt.x, dt.y]], o.cls);
+        // Not adjacent yet -> march via exact terrain-MP toward passable tiles adjacent to duelTargetSlot!
+        if (duelClock && duelClock.curMp < 0x3fffffff) {
           const waits = list.filter((m) => isEntryAllowed(slot, m, usedDest, simFoeHp, { allowDuelNow }) && m.action.kind === DirectKind.Wait);
           if (waits.length > 0) {
-            waits.sort((a, b) => dDist[a.action.destY * ai.width + a.action.destX] - dDist[b.action.destY * ai.width + b.action.destX]);
+            waits.sort((a, b) => {
+              const da = duelClock.distMap[a.action.destY * ai.width + a.action.destX];
+              const db = duelClock.distMap[b.action.destY * ai.width + b.action.destX];
+              if (da !== db) return da - db;
+              return parseThreatFromDesc(a.desc) - parseThreatFromDesc(b.desc);
+            });
             return waits[0].action;
           }
         }
@@ -1331,6 +1554,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       const hitters: { slot: number; entry: SolverMenuEntry; dmg: number; prio: number }[] = [];
       for (const slot of activeSlots) {
         if (usedSlots.has(slot)) continue;
+        if (exitDeadlineUrgent && directive.winMethod === 'exit' && slot === vipSlot) continue;
+        if (duelDeadlineUrgent && directive.winMethod === 'duel' && slot === directive.duelActorSlot) continue;
         const list = menus.get(slot) ?? [];
         const cands = list
           .filter((m) => isEntryAllowed(slot, m, usedDest, simFoeHp) && isOffenseAction(m) && m.action.target === foe.slot)
@@ -1585,7 +1810,24 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           m.action.kind === ra.kind &&
           m.action.target === ra.target,
       );
-      if (matched && isEntryAllowed(ra.slot, matched, usedDest, simFoeHp, { allowExitNow: isCloseout && directive.winMethod === 'exit', allowDuelNow: isCloseout && directive.winMethod === 'duel' })) {
+      const rustStallsDuel =
+        duelDeadlineUrgent &&
+        directive.winMethod === 'duel' &&
+        duelClock !== null &&
+        duelClock.curMp > 0 &&
+        ra.slot === directive.duelActorSlot &&
+        matched !== undefined &&
+        !matched.tags.includes('TRIGGERS-ENDING-DUEL!') &&
+        !matched.tags.includes('ENDS-BATTLE-INSTANTLY-DUEL!') &&
+        duelClock.distMap[ra.destY * ai.width + ra.destX] >= duelClock.curMp;
+      if (
+        matched &&
+        !rustStallsDuel &&
+        isEntryAllowed(ra.slot, matched, usedDest, simFoeHp, {
+          allowExitNow: (isCloseout || exitDeadlineUrgent) && directive.winMethod === 'exit',
+          allowDuelNow: (isCloseout || duelDeadlineUrgent) && directive.winMethod === 'duel',
+        })
+      ) {
         usedDest.add(ra.destY * ai.width + ra.destX);
         if (isOffenseAction(matched)) {
           const curHp = simFoeHp.get(ra.target) ?? 0;
@@ -1735,6 +1977,24 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         }
       }
     }
+    // Duel deadline check: when duel closeout clock is urgent, duelist MUST trigger the ending duel or strictly reduce terrain-MP distance!
+    if (
+      duelDeadlineUrgent &&
+      directive.winMethod === 'duel' &&
+      duelClock &&
+      duelClock.curMp > 0 &&
+      duelClock.curMp < 0x3fffffff &&
+      !ver.triggeredEndingDuel
+    ) {
+      const dAct = cand.actions.find((a) => a.slot === directive.duelActorSlot);
+      if (dAct) {
+        const nextMp = duelClock.distMap[dAct.destY * ai.width + dAct.destX];
+        if (nextMp >= duelClock.curMp) {
+          rejectSummaries.push(`${cand.name}:duelStall`);
+          continue;
+        }
+      }
+    }
 
     // Score passing 0-death candidate against Directive Objective!
     let sc = ver.expAvg * 18 + ver.killsAvg * 35;
@@ -1771,7 +2031,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       if (hpPct < 75 && onRecoveryTerrain(ai, act.destX, act.destY)) {
         sc += 95;
       }
-      // Reward terrain-BFS progress toward focusTargets / exit
+      // Reward terrain-BFS progress toward focusTargets / exit / duel / boss
       if (!isCloseout && directive.phase === 'CLEAR_THREATS' && focusCoords.length > 0) {
         const dBefore = bfsDist(distCacheFocus, focusCoords, o.cls, u.x, u.y);
         const dAfter = bfsDist(distCacheFocus, focusCoords, o.cls, act.destX, act.destY);
@@ -1781,6 +2041,36 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         const dBefore = computeExitMp(ai, u.x, u.y, o.cls, exitCoords);
         const dAfter = computeExitMp(ai, act.destX, act.destY, o.cls, exitCoords);
         sc += Math.max(-10, Math.min(15, dBefore - dAfter)) * 90;
+      }
+      if (
+        (isCloseout || duelDeadlineUrgent) &&
+        directive.winMethod === 'duel' &&
+        duelClock &&
+        duelClock.curMp < 0x3fffffff &&
+        act.slot === directive.duelActorSlot
+      ) {
+        const dBefore = Math.min(999, duelClock.curMp);
+        const rawAfter = duelClock.distMap[act.destY * ai.width + act.destX];
+        const dAfter = rawAfter >= 0x3fffffff ? 999 : rawAfter;
+        sc += Math.max(-10, Math.min(15, dBefore - dAfter)) * 140;
+      } else if (
+        !isCloseout &&
+        directive.phase === 'FARM_CLOCK' &&
+        directive.winMethod === 'duel' &&
+        duelClock &&
+        duelClock.curMp < 0x3fffffff &&
+        act.slot === directive.duelActorSlot &&
+        remTurns <= duelClock.safeTurns + 3
+      ) {
+        const dBefore = Math.min(999, duelClock.curMp);
+        const rawAfter = duelClock.distMap[act.destY * ai.width + act.destX];
+        const dAfter = rawAfter >= 0x3fffffff ? 999 : rawAfter;
+        if (dAfter > dBefore) sc -= Math.min(12, dAfter - dBefore) * 45;
+      }
+      if (isCloseout && (directive.winMethod === 'boss' || directive.winMethod === 'rout') && focusCoords.length > 0) {
+        const dBefore = bfsDist(distCacheFocus, focusCoords, o.cls, u.x, u.y);
+        const dAfter = bfsDist(distCacheFocus, focusCoords, o.cls, act.destX, act.destY);
+        sc += Math.max(-10, Math.min(15, dBefore - dAfter)) * 65;
       }
     }
 
@@ -1805,7 +2095,11 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       if (directive.winMethod === 'exit' && ver.triggeredExit && (remTurns <= 1 || exitDeadlineUrgent || ver.expAvg >= 0)) {
         sc += remTurns <= 1 || exitDeadlineUrgent ? 6000 : 800;
       }
-      if (directive.winMethod === 'duel' && ver.triggeredEndingDuel && (remTurns <= 2 || bs.turn + 1 >= directive.closeoutTurn)) {
+      if (
+        directive.winMethod === 'duel' &&
+        ver.triggeredEndingDuel &&
+        (remTurns <= 2 || bs.turn + 1 >= directive.closeoutTurn || duelDeadlineUrgent || directive.phase === 'CLOSEOUT')
+      ) {
         sc += 6000;
       }
       if ((directive.winMethod === 'boss' || directive.winMethod === 'rout') && ver.bossKilledInSim) {
