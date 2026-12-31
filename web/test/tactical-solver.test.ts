@@ -14,6 +14,7 @@ import {
   type UnitState,
 } from '../src/engine/battle/types';
 import {
+  computeDuelClock,
   computeTerrainBfsDist,
   evaluateDirectiveTransition,
   parseStrategicDirective,
@@ -694,5 +695,238 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
     expect(s1Act?.destX).toBe(5);
     expect(s1Act?.destY).toBe(5);
   });
+
+  it('auto-enters CLOSEOUT dynamically via terrain-MP duel clock when duelist is far from duel target', () => {
+    const { bs, ai } = makeFixture();
+    // Place duelist s1 at (0,0) across the x=4 peak wall from s15@(6,1); path must detour via y=4 (~11+ MP, mov=6 -> safeTurns=2..3)
+    ai.units[1].x = 0;
+    ai.units[1].y = 0;
+    bs.ours[1].x = 0;
+    bs.ours[1].y = 0;
+    rebuildUnitMap(ai);
+    // Set turn=26/30 (remTurns=4), while fixed closeoutTurn is 29!
+    (bs as unknown as { turn: number; turnLimit: number }).turn = 26;
+    (bs as unknown as { turn: number; turnLimit: number }).turnLimit = 30;
+
+    const dir: StrategicDirective = {
+      phase: 'FARM_CLOCK',
+      summary: 'Farm sandbag s16 until closeout',
+      focusTargets: [],
+      keepAliveSlots: [15, 16],
+      sandbagSlot: 16,
+      sandbagRecTile: [1, 1],
+      killPrioritySlots: [0, 2, 1],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'duel',
+      closeoutTurn: 29,
+      duelActorSlot: 1,
+      duelTargetSlot: 15,
+      advanceAnchor: null,
+    };
+
+    const clock = computeDuelClock(ai, dir, 4);
+    expect(clock).not.toBeNull();
+    expect(clock!.curMp).toBeGreaterThanOrEqual(10);
+    expect(clock!.safeTurns).toBeGreaterThanOrEqual(3);
+    expect(clock!.shouldEnterCloseout).toBe(true);
+
+    const trans = evaluateDirectiveTransition(dir, [], bs, ai, null, 15, 0, 0, false);
+    expect(trans.directive.phase).toBe('CLOSEOUT');
+    expect(trans.autoAdvancedNote).toContain('duel clock');
+  });
+
+  it('rejects duelStall candidates and marches duelist toward duel target even when stalling yields +6 EXP', () => {
+    const { bs, ai } = makeFixture();
+    // Place duelist s1 at (0,0) far from s15@(6,1), turn=26/30 (remTurns=4 -> urgent duel clock!)
+    ai.units[1].x = 0;
+    ai.units[1].y = 0;
+    bs.ours[1].x = 0;
+    bs.ours[1].y = 0;
+    // Injure s1 slightly (55% HP) to verify CLOSEOUT duel clock does NOT detour s1 to fort (1,1) to heal!
+    ai.officers[1].hp = Math.round(maxHp(ai.officers[1]) * 0.55);
+    bs.ours[1].troops = ai.officers[1].hp;
+    rebuildUnitMap(ai);
+    (bs as unknown as { turn: number; turnLimit: number }).turn = 26;
+    (bs as unknown as { turn: number; turnLimit: number }).turnLimit = 30;
+
+    const dir: StrategicDirective = {
+      phase: 'CLOSEOUT',
+      summary: 'Auto-Closeout (duel, T27/30)',
+      focusTargets: [15, 16, 17],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 2, 1],
+      forbidEarlyEnd: false,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'duel',
+      closeoutTurn: 27,
+      duelActorSlot: 1,
+      duelTargetSlot: 15,
+      advanceAnchor: null,
+    };
+
+    const clock = computeDuelClock(ai, dir, 4)!;
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [0, [{ id: 's0_w', action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,2) thr=0', tags: [], scoreHint: 10 }]],
+      [
+        1,
+        [
+          // Stalling options (stay at (0,0) or heal at fort (1,1) which barely helps)
+          { id: 's1_stay', action: { slot: 1, destX: 0, destY: 0, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' }, desc: 'MOVE (0,0) thr=0', tags: [], scoreHint: 10 },
+          { id: 's1_rec', action: { slot: 1, destX: 1, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '회복 (1,1)' }, desc: 'MOVE (1,1) thr=0 [REC+200HP]', tags: ['REC+200HP'], scoreHint: 65 },
+          // Optimal terrain-MP sprint around mountain peak wall toward (4,4) -> (5,1)!
+          { id: 's1_march', action: { slot: 1, destX: 3, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '일기토 최단 접근' }, desc: 'MOVE (3,4) thr=0', tags: [], scoreHint: 56 },
+        ],
+      ],
+      [
+        2,
+        [
+          { id: 's2_poke', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Attack, id: 0, target: 17, text: '보병대 공격' }, desc: 'ATK s17 from (2,3) -> dmg=100, cnt=0, exp=+6, thr=0', tags: [], scoreHint: 40 },
+          { id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 },
+        ],
+      ],
+    ]);
+
+    // Rust baseline stalls s1 at (0,0) while s2 pokes for +6 EXP!
+    const rustActions: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 0, destY: 0, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Attack, id: 0, target: 17, text: '보병대 공격' },
+    ];
+
+    const res = solveDirectiveTurn({
+      bs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: null,
+      rustActions,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: (acts) => {
+        const s2Atk = acts.some((a) => a.slot === 2 && a.kind === DirectKind.Attack);
+        return mockVerifyOk({
+          expAvg: s2Atk ? 6 : 0,
+          killsAvg: 0,
+          killedEnemySlots: [],
+        });
+      },
+    });
+
+    expect(res.solved).toBe(true);
+    const s1Act = res.actions.find((a) => a.slot === 1)!;
+    // s1 MUST advance strictly closer along exact terrain-MP to s15 (taking (3,4)!)
+    expect(s1Act.destX).toBe(3);
+    expect(s1Act.destY).toBe(4);
+    expect(clock.distMap[s1Act.destY * ai.width + s1Act.destX]).toBeLessThan(clock.curMp);
+  });
+
+  it('triggers ending duel immediately on final turn over non-ending +20 EXP poke', () => {
+    const { bs, ai } = makeFixture();
+    // Place duelist s1 at (5,2) one step away from s15@(6,1), turn=29/30 (remTurns=1!)
+    ai.units[1].x = 5;
+    ai.units[1].y = 2;
+    bs.ours[1].x = 5;
+    bs.ours[1].y = 2;
+    rebuildUnitMap(ai);
+    (bs as unknown as { turn: number; turnLimit: number }).turn = 29;
+    (bs as unknown as { turn: number; turnLimit: number }).turnLimit = 30;
+
+    const dir: StrategicDirective = {
+      phase: 'CLOSEOUT',
+      summary: 'Final turn ending duel closeout',
+      focusTargets: [15],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 2, 1],
+      forbidEarlyEnd: false,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'duel',
+      closeoutTurn: 27,
+      duelActorSlot: 1,
+      duelTargetSlot: 15,
+      advanceAnchor: null,
+    };
+
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [0, [{ id: 's0_w', action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,2) thr=0', tags: [], scoreHint: 10 }]],
+      [
+        1,
+        [
+          {
+            id: 's1_duel',
+            action: { slot: 1, destX: 5, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '일기토 발동(화웅)' },
+            desc: 'MOVE (5,1) thr=0 [TRIGGERS-ENDING-DUEL!]',
+            tags: ['TRIGGERS-ENDING-DUEL!'],
+            scoreHint: 75,
+          },
+          {
+            id: 's1_poke',
+            action: { slot: 1, destX: 5, destY: 2, kind: DirectKind.Attack, id: 0, target: 16, text: '이숙 공격' },
+            desc: 'ATK s16 from (5,2) -> dmg=120, cnt=0, exp=+20, thr=0',
+            tags: [],
+            scoreHint: 60,
+          },
+        ],
+      ],
+      [2, [{ id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 }]],
+    ]);
+
+    const res = solveDirectiveTurn({
+      bs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: null,
+      rustActions: [
+        { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 1, destX: 5, destY: 2, kind: DirectKind.Attack, id: 0, target: 16, text: '이숙 공격' },
+        { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      ],
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: (acts) => {
+        const triggered = acts.some((a) => a.slot === 1 && a.destX === 5 && a.destY === 1);
+        return mockVerifyOk({
+          triggeredEndingDuel: triggered,
+          expAvg: triggered ? 0 : 20,
+          killsAvg: 0,
+          killedEnemySlots: [],
+        });
+      },
+    });
+
+    expect(res.solved).toBe(true);
+    const s1Act = res.actions.find((a) => a.slot === 1)!;
+    expect(s1Act.destX).toBe(5);
+    expect(s1Act.destY).toBe(1);
+    expect(res.ver?.triggeredEndingDuel).toBe(true);
+  });
 });
+
 
