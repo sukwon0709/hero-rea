@@ -23,6 +23,14 @@ interface WasmExports {
     outCap: number,
   ): number;
   extract_nnue_features_abi(inPtr: number, inLen: number, outPtr: number, outCap: number): number;
+  eval_candidates_rollout_abi(
+    inPtr: number,
+    inLen: number,
+    candPtr: number,
+    candLen: number,
+    outPtr: number,
+    outCap: number,
+  ): number;
 }
 
 let cachedExports: WasmExports | null = null;
@@ -637,6 +645,98 @@ export function parityStepWasm(
   } finally {
     exp.dealloc(inPtr, bytes.length);
     exp.dealloc(actPtr, actBuf.length);
+    exp.dealloc(outPtr, outCap);
+  }
+}
+
+export interface CandidateRolloutMetrics {
+  vipDeadPct: number;
+  wonPct: number;
+  wonByExitPct: number;
+  duelPct: number;
+  vipMinHpPct: number;
+  allyHpPct: number;
+  finalEscapeDist: number;
+  allyDeathsAvg: number;
+  expGainAvg: number;
+  killsAvg: number;
+  enemyHpRatioAvg: number;
+  wonTurnAvg: number;
+}
+
+/**
+ * Evaluates a batch of Turn-0 candidate DirectAction lists `min(horizon, remTurns)` full turns ahead (default 5 turns)
+ * in a single compiled Rust/WASM call (~3-8ms total for 6 candidates!).
+ * modeHint: 0=Combat(Combat/Defense), 1=ExitCloseout, 2=Farm, 3=Boss/DuelCloseout.
+ */
+export function evalCandidatesRolloutWasm(
+  bs: BattleState,
+  mapTerrain: Uint8Array | null,
+  candidates: readonly (readonly DirectAction[])[],
+  options: DirectPlanOptions = {},
+  horizon = 5,
+  seedCount = 2,
+  modeHint: 0 | 1 | 2 | 3 = 0,
+): CandidateRolloutMetrics[] | null {
+  if (candidates.length === 0) return [];
+  const exp = getWasmPlannerSync();
+  if (!exp || typeof exp.eval_candidates_rollout_abi !== 'function') return null;
+  const { bytes } = encodePlannerInput(bs, mapTerrain, options);
+
+  const w = new BinWriter(512);
+  w.u8(Math.max(1, Math.min(10, horizon)));
+  w.u8(Math.max(1, Math.min(5, seedCount)));
+  w.u8(modeHint);
+  w.u8(Math.min(255, candidates.length));
+  const candCount = Math.min(255, candidates.length);
+  for (let ci = 0; ci < candCount; ci++) {
+    const acts = candidates[ci];
+    const nActs = Math.min(255, acts.length);
+    w.u8(nActs);
+    for (let i = 0; i < nActs; i++) {
+      const a = acts[i];
+      w.u8(a.slot);
+      w.u8(a.destX);
+      w.u8(a.destY);
+      w.u8(a.kind);
+      w.u8(a.id);
+      w.u8(a.target);
+    }
+  }
+  const candBytes = w.finish();
+  const outCap = candCount * 28;
+  const inPtr = exp.alloc(bytes.length);
+  const candPtr = exp.alloc(candBytes.length);
+  const outPtr = exp.alloc(outCap);
+  try {
+    new Uint8Array(exp.memory.buffer, inPtr, bytes.length).set(bytes);
+    new Uint8Array(exp.memory.buffer, candPtr, candBytes.length).set(candBytes);
+    const outLen = exp.eval_candidates_rollout_abi(inPtr, bytes.length, candPtr, candBytes.length, outPtr, outCap);
+    if (outLen !== outCap) return null;
+    const out = new Uint8Array(exp.memory.buffer, outPtr, outLen);
+    const dv = new DataView(exp.memory.buffer, outPtr, outLen);
+    const results: CandidateRolloutMetrics[] = [];
+    for (let ci = 0; ci < candCount; ci++) {
+      const o = ci * 28;
+      results.push({
+        vipDeadPct: out[o],
+        wonPct: out[o + 1],
+        wonByExitPct: out[o + 2],
+        duelPct: out[o + 3],
+        vipMinHpPct: out[o + 4],
+        allyHpPct: out[o + 5],
+        finalEscapeDist: dv.getUint16(o + 6, true),
+        allyDeathsAvg: dv.getFloat32(o + 8, true),
+        expGainAvg: dv.getFloat32(o + 12, true),
+        killsAvg: dv.getFloat32(o + 16, true),
+        enemyHpRatioAvg: dv.getFloat32(o + 20, true),
+        wonTurnAvg: dv.getFloat32(o + 24, true),
+      });
+    }
+    return results;
+  } finally {
+    exp.dealloc(inPtr, bytes.length);
+    exp.dealloc(candPtr, candBytes.length);
     exp.dealloc(outPtr, outCap);
   }
 }

@@ -62,7 +62,7 @@ import {
 import { buildWorkingState } from '../planner/context';
 import { DEFAULT_ITEM_LOOKUP, type DirectPlanOptions, type DirectPlanResult } from '../planner/types';
 import type { StageIntel } from '../stageintel';
-import { parityStepWasm } from '../wasmplanner';
+import { evalCandidatesRolloutWasm, parityStepWasm } from '../wasmplanner';
 import {
   buildDefaultDirective,
   computeDuelClock,
@@ -334,7 +334,7 @@ async function callGeminiJson(
   systemPrompt: string,
   messages: { role: 'user' | 'model'; text: string }[],
   thinkingLevel?: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH',
-): Promise<{ json: Record<string, unknown> | null; raw: string; ms: number; error?: string }> {
+): Promise<{ json: Record<string, unknown> | null; raw: string; ms: number; error?: string; hardRateLimited?: boolean }> {
   const t0 = Date.now();
   const genCfg: Record<string, unknown> = {
     responseMimeType: 'application/json',
@@ -362,11 +362,12 @@ async function callGeminiJson(
       };
       if (!resp.ok) {
         const msg = data.error?.message ?? `HTTP ${resp.status}`;
-        if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
+        const hardCap = resp.status === 429 && /spending cap|quota|billing|exhausted/i.test(msg);
+        if ((resp.status === 429 || resp.status >= 500) && !hardCap && attempt < 2) {
           await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
           continue;
         }
-        return { json: null, raw: '', ms: Date.now() - t0, error: msg };
+        return { json: null, raw: '', ms: Date.now() - t0, error: msg, hardRateLimited: hardCap };
       }
       const parts = data.candidates?.[0]?.content?.parts ?? [];
       const text = parts
@@ -677,7 +678,16 @@ function buildUnitActionMenus(
     }
 
     const threatCache = new Map<number, ReturnType<typeof estimateIncomingThreatAt>>();
-    const threatAt = (x: number, y: number) => {
+    const threatAt = (x: number, y: number, excludeSlot: number = NONE) => {
+      if (excludeSlot !== NONE) {
+        return estimateIncomingThreatAt(
+          ai,
+          slot,
+          x,
+          y,
+          aliveEnemies.filter((es) => es !== excludeSlot),
+        );
+      }
       const k = y * ai.width + x;
       let t = threatCache.get(k);
       if (!t) {
@@ -951,15 +961,15 @@ function buildUnitActionMenus(
 
     // 4) Curated Strategic Wait/Move tiles
     const addWait = (tx: number, ty: number, label: string, extraTags: string[] = [], sc = 0) => {
-      const th = threatAt(tx, ty);
+      const duelAdj = activeDuels.find(
+        (d) => d.aSlot === slot && d.eSlot !== NONE && manhattan(tx, ty, ai.units[d.eSlot].x, ai.units[d.eSlot].y) === 1,
+      );
+      const th = threatAt(tx, ty, duelAdj && duelAdj.defeatsEnemy ? duelAdj.eSlot : NONE);
       const tTerr = terrainAt(ai, tx, ty);
       const tags = [...extraTags];
       if (onRecoveryTerrain(ai, tx, ty)) tags.push('REC+200HP');
       if (exitSet.has(ty * ai.width + tx)) tags.push('TRIGGERS-EXIT!');
       if (inUntriggeredAmbush(tx, ty)) tags.push('AMBUSH!');
-      const duelAdj = activeDuels.find(
-        (d) => d.aSlot === slot && d.eSlot !== NONE && manhattan(tx, ty, ai.units[d.eSlot].x, ai.units[d.eSlot].y) === 1,
-      );
       if (duelAdj) tags.push(duelAdj.endsBattle ? 'TRIGGERS-ENDING-DUEL!' : 'TRIGGERS-DUEL!');
       pushEntry(
         { slot, destX: tx, destY: ty, kind: DirectKind.Wait, id: 0, target: NONE, text: tx === u.x && ty === u.y ? '현위치 대기' : `이동 (${tx},${ty})` },
@@ -1967,11 +1977,11 @@ export function createLlmHybridCommander(opts: LlmHybridOptions = {}) {
   const apiKey = opts.apiKey ?? envKey ?? '';
   const plannerModel = opts.plannerModel ?? 'gemini-4-neon';
   const turnModel = opts.turnModel ?? 'gemini-4-neon';
-  const fastModel = opts.fastModel ?? 'gemini-4-helium';
+  const fastModel = opts.fastModel ?? plannerModel;
   const adaptive = Boolean(opts.adaptive);
   const plannerThinkingLevel = opts.plannerThinkingLevel ?? (adaptive ? 'LOW' : 'HIGH');
   const turnThinkingLevel = opts.turnThinkingLevel ?? 'HIGH';
-  const maxRetries = opts.maxRetries ?? 2;
+  const maxRetries = opts.maxRetries ?? (adaptive ? 1 : 2);
   const verbose = Boolean(opts.verbose);
   const cache = opts.cache;
   const onEvent = opts.onEvent;
@@ -1996,6 +2006,7 @@ export function createLlmHybridCommander(opts: LlmHybridOptions = {}) {
   let fallbacks = 0;
   let cacheHits = 0;
   let totalLlmMs = 0;
+  let rateLimitedUntil = 0;
   const tierCounts: Record<string, number> = {};
 
   function buildBattleBriefing(
@@ -2227,7 +2238,7 @@ export function createLlmHybridCommander(opts: LlmHybridOptions = {}) {
       return;
     }
 
-    if (!apiKey) {
+    if (!apiKey || Date.now() < rateLimitedUntil) {
       installPlanDirectives(null);
       return;
     }
@@ -2247,7 +2258,7 @@ ${lookahead4}
 TASK: Create a complete 30-40 turn BATTLE MASTER PLAN AND executable PHASE DIRECTIVES for our 50ms Exact Deterministic Tactical Solver using the 4-turn enemy forecast above!
 Analyze:
 1. Exact victory route that yields the MAXIMUM total EXP (check exitBonus vs combatBonus and duels!).
-2. PHASE 1 MUST CLEAR ALL MOBILE / WAIT NON-BOSS ENEMIES FIRST with 0 deaths! Use the 4-turn enemy forecast to split Wave 1 vs Wave 2 into ordered CLEAR_THREATS directives. Only after all other mobile/WAIT foes are dead, identify ONE remaining enemy as the Phase 2 sandbag and herd it below 40% HP onto a recovery tile (heals +150..+250 HP/turn)!
+2. PHASE 1 MUST CLEAR ALL MOBILE / WAIT NON-BOSS ENEMIES FIRST with 0 deaths! Use the 4-turn enemy forecast to split Wave 1 vs Wave 2 into ordered CLEAR_THREATS directives. Only put a passive HOLD/WAIT boss (or an exit-bonus boss) in keep_alive_slots — NEVER lock an actively CHARGING boss in keep_alive_slots during a heavy enemy rush! Only after all other mobile/WAIT foes are dead, identify ONE remaining enemy as the Phase 2 sandbag and herd it below 40% HP onto a recovery tile (heals +150..+250 HP/turn)!
 3. Chokepoint terrain, ambush zones to avoid or safely bait, and allied NPC boss-steal risks.
 4. How to funnel kills (+32/+48) to our lower-level [LV99-PRIO] officers (maximizing Lv.99 count across the 48-battle campaign!) while keeping VIP safe and 0 retreats.
 
@@ -2305,6 +2316,9 @@ Return strict JSON:
         console.log(`  [LLM-PLANNER ${plannerModel}(${plannerThinkingLevel}) ${res.ms}ms] ${masterPlanText.slice(0, 320)}`);
       }
     } else {
+      if (res.hardRateLimited) {
+        rateLimitedUntil = Date.now() + 30_000;
+      }
       installPlanDirectives(null);
       onEvent?.({
         type: 'api_error',
@@ -2378,7 +2392,7 @@ Return strict JSON:
       };
     }
 
-    if (!apiKey) {
+    if (!apiKey && !adaptive) {
       fallbacks++;
       return { actions: rustPlan.actions, source: 'FALLBACK', reasoning: 'No GEMINI_API_KEY', ms: Date.now() - t0 };
     }
@@ -2446,7 +2460,17 @@ Return strict JSON:
         vipExitMpMap = computeExitMpCost(ai, CLASS_MOVE_TYPE[vo.cls], exitCoords);
         vipCurExitMp = vipExitMpMap[vu.y * ai.width + vu.x];
         pureTurnsToExit = vipCurExitMp < 1e8 ? Math.ceil(vipCurExitMp / vmp) : 99;
-        minTurnsToExit = pureTurnsToExit < 99 ? pureTurnsToExit + 1 + Math.min(2, Math.floor(vipCurExitMp / 18)) : 99;
+        const contestedExitFoes =
+          vipCurExitMp < 1e8
+            ? bs.enemies.filter((e) => {
+                const ed = vipExitMpMap![e.y * ai.width + e.x];
+                return ed <= vipCurExitMp + 3 && manhattan(e.x, e.y, vu.x, vu.y) <= 10;
+              }).length
+            : 0;
+        minTurnsToExit =
+          pureTurnsToExit < 99
+            ? pureTurnsToExit + 1 + Math.min(2, Math.floor(vipCurExitMp / 18)) + Math.min(3, contestedExitFoes)
+            : 99;
         if (pureTurnsToExit > remTurns) {
           exitUnreachable = true;
           exitDeadlineUrgent = false;
@@ -2761,6 +2785,7 @@ Return strict JSON:
     // Wakes up the LLM ONLY on genuine strategic events: phase exhaustion, surprise reinforcement/ambush,
     // ally lost, oscillation stall, or tactical solver stuck with no 0-death directive-compliant plan!
     let directiveWakeupReason = '';
+    let solverFallback: { actions: DirectAction[]; ver: VerifySummary; candidateName: string } | null = null;
     const curPosHash = bs.ours.map((u) => `${u.slot}:${u.x},${u.y}`).join('|') + '#' + bs.enemies.map((e) => `${e.slot}:${e.x},${e.y}`).join('|');
     if (adaptive && activeDirective) {
       const surpriseSpawn = bs.enemies.length > lastEnemyCount;
@@ -2980,6 +3005,8 @@ Return strict JSON:
             return d >= 1e8 ? 999 : d;
           },
           eval2PlyFn,
+          evalRolloutBatchFn: (cands, modeHint) =>
+            evalCandidatesRolloutWasm(bs, mapTerrain, cands, planOpts, 5, 2, modeHint),
           verifyFn: (acts) =>
             verifyTurnWithWasm(
               bs,
@@ -3049,6 +3076,13 @@ Return strict JSON:
           };
         } else {
           directiveWakeupReason = solveRes.stuckReason ?? 'local 50ms tactical solver found no 0-death directive move';
+          if (solveRes.bestSurvivalFallback) {
+            solverFallback = {
+              actions: solveRes.bestSurvivalFallback.actions,
+              ver: solveRes.bestSurvivalFallback.ver,
+              candidateName: solveRes.bestSurvivalFallback.candidateName,
+            };
+          }
         }
       }
 
@@ -3197,30 +3231,30 @@ Return strict JSON:
     let bestVer: VerifySummary | null = null;
     let bestDirective: StrategicDirective | null = null;
     let bestPhaseDirectives: StrategicDirective[] = [];
-    let usedTier = adaptive ? (isSimpleFarmTurn ? 'HELIUM-MIN' : 'HELIUM-MED') : `${turnModel}:${turnThinkingLevel}`;
+    let usedTier = adaptive ? 'WAKEUP-NEON-LOW' : `${turnModel}:${turnThinkingLevel}`;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const skipApiLoop = !apiKey || Date.now() < rateLimitedUntil;
+    for (let attempt = 0; !skipApiLoop && attempt <= maxRetries; attempt++) {
       let curModel = turnModel;
       let curThinking: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' = turnThinkingLevel;
       let curTier = `${turnModel}:${turnThinkingLevel}`;
       if (adaptive) {
-        // Strictly capped low-latency tiers (eliminates 60-90s HIGH thinking freezes!)
-        if (attempt === 1) {
+        // Use strong plannerModel (gemini-4-neon LOW) directly on rare crisis/phase wakeups —
+        // avoids wasting 12s on a weak helium call only to fail and retry with neon!
+        if (attempt === 0) {
+          if (isSimpleFarmTurn && !directiveWakeupReason && fastModel !== plannerModel) {
+            curModel = fastModel;
+            curThinking = 'MINIMAL';
+            curTier = 'FAST-MIN';
+          } else {
+            curModel = plannerModel;
+            curThinking = plannerThinkingLevel === 'HIGH' ? 'LOW' : plannerThinkingLevel;
+            curTier = `WAKEUP-NEON-${curThinking}`;
+          }
+        } else {
           curModel = plannerModel;
           curThinking = 'LOW';
           curTier = 'RETRY→NEON-LOW';
-        } else if (attempt >= 2) {
-          curModel = plannerModel;
-          curThinking = 'MEDIUM';
-          curTier = 'RETRY→NEON-MED';
-        } else if (isSimpleFarmTurn && !directiveWakeupReason) {
-          curModel = fastModel;
-          curThinking = 'MINIMAL';
-          curTier = 'HELIUM-MIN';
-        } else {
-          curModel = fastModel;
-          curThinking = 'MEDIUM';
-          curTier = 'HELIUM-MED';
         }
       }
       usedTier = curTier;
@@ -3241,6 +3275,9 @@ Return strict JSON:
       tierCounts[curTier] = (tierCounts[curTier] ?? 0) + 1;
       if (attempt > 0) llmRetries++;
       if (!res.json) {
+        if (res.hardRateLimited) {
+          rateLimitedUntil = Date.now() + 30_000;
+        }
         onEvent?.({
           type: 'api_error',
           battleName,
@@ -3388,7 +3425,7 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
       }
     }
 
-    // Hard final safety gate: if no valid VIP-safe & ally-safe plan was approved, fall back to Rust!
+    // Hard final safety gate: if no valid VIP-safe & ally-safe plan was approved, fall back to best 5-turn survival plan / Rust!
     if (
       !bestActions ||
       !bestVer ||
@@ -3399,8 +3436,16 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
       fallbacks++;
       bestDirective = null;
       bestPhaseDirectives = [];
-      let fbActions = rustPlan.actions;
-      let fbVer = rustVer;
+      const useSolverFb =
+        solverFallback !== null &&
+        solverFallback.ver.vipDeaths === 0 &&
+        (rustVer.vipDeaths > 0 ||
+          (rustVer.vipWorstHpPct < 35 && solverFallback.ver.vipWorstHpPct >= Math.max(45, rustVer.vipWorstHpPct + 15)) ||
+          solverFallback.ver.totalAllyDeaths < rustVer.totalAllyDeaths ||
+          (solverFallback.ver.totalAllyDeaths === rustVer.totalAllyDeaths &&
+            solverFallback.ver.vipWorstHpPct > rustVer.vipWorstHpPct + 10));
+      let fbActions = useSolverFb ? solverFallback!.actions : rustPlan.actions;
+      let fbVer = useSolverFb ? solverFallback!.ver : rustVer;
       // On exit-bonus maps, never allow fallback to accidentally kill boss or trigger an ending duel!
       if (exitBonus > combatBonus && !intel?.routVictoryOnly && (rustVer.triggeredEndingDuel || rustVer.bossKilledInSim)) {
         const endingDuelSlots = new Set<number>();

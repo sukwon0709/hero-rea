@@ -49,10 +49,12 @@ const dumpSnapshotsPath = args['dump-snapshots'] ? String(args['dump-snapshots']
 const verbose = args.verbose !== undefined;
 const trace = args.trace !== undefined;
 const useLlm = args.llm !== undefined;
+const llmFromBattle = Number(args['llm-from'] ?? 1);
 const llmPlannerModel = args['llm-planner'] ? String(args['llm-planner']) : 'gemini-4-neon';
-const llmTurnModel = args['llm-turn'] ? String(args['llm-turn']) : 'gemini-4-neon';
-const llmFastModel = args['llm-fast-model'] ? String(args['llm-fast-model']) : 'gemini-4-helium';
+const llmTurnModel = args['llm-turn'] ? String(args['llm-turn']) : llmPlannerModel;
+const llmFastModel = args['llm-fast-model'] ? String(args['llm-fast-model']) : llmPlannerModel;
 const llmAdaptive = args['llm-adaptive'] !== undefined;
+const llmSolverOnly = args['llm-solver-only'] !== undefined;
 const llmThinking = args['llm-thinking'] ? String(args['llm-thinking']) : 'HIGH';
 const llmCachePath = args['llm-cache'] ? String(args['llm-cache']) : '';
 const timeBudgetSec = Number(args['time-budget-sec'] ?? 0);
@@ -631,6 +633,7 @@ try {
   let hitTimeBudget = false;
   const llmCmd = useLlm
     ? m.createLlmHybridCommander({
+        apiKey: llmSolverOnly ? '' : undefined,
         plannerModel: llmPlannerModel,
         turnModel: llmTurnModel,
         fastModel: llmFastModel,
@@ -938,7 +941,7 @@ try {
         let ph = dPlan.phase;
         let turnSummary = dPlan.summary;
         let shouldCheckpoint = false;
-        if (llmCmd) {
+        if (llmCmd && curBattleIdx >= llmFromBattle) {
           try {
             const llmRes = await llmCmd.planTurn(
               bs,
