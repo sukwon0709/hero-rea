@@ -380,7 +380,7 @@ body.play .ailive {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 240px;
+  max-width: 360px;
 }
 body.play .ailive:empty { display: none; }
 body.play .ailive.is-busy {
@@ -488,6 +488,111 @@ body.play .help-list {
   color: var(--muted);
 }
 body.play .help-list b { color: var(--fg); font-weight: 600; }
+
+/* LLM Settings Drawer & Badge */
+body.play .aillm-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+}
+body.play .aillm-badge[data-state="warn"] {
+  background: #d97706;
+  color: #fff;
+}
+body.play .ui-input {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--fg);
+  font: 12.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+body.play .ui-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+body.play .llm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+body.play .llm-row,
+body.play .llm-custom-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  min-width: 0;
+}
+body.play .llm-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+}
+body.play .llm-key-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+body.play .llm-key-wrap .ui-input {
+  flex: 1 1 auto;
+}
+body.play .llm-row .ui-select,
+body.play .llm-custom-field .ui-select {
+  height: 30px;
+  font-size: 12.5px;
+  width: 100%;
+}
+body.play .llm-custom-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 130px;
+  gap: 10px;
+}
+body.play .aillm-status {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+body.play .aillm-status:empty { display: none; }
+body.play .aillm-status[data-tone="ok"] {
+  border-color: #16a34a;
+  color: #15803d;
+}
+body.play .aillm-status[data-tone="err"] {
+  border-color: #dc2626;
+  color: #dc2626;
+}
+@media (prefers-color-scheme: dark) {
+  body.play .aillm-status[data-tone="ok"] { color: #4ade80; }
+  body.play .aillm-status[data-tone="err"] { color: #f87171; }
+}
+body.play .llm-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+body.play .llm-note b { color: var(--fg); }
+@media (max-width: 720px) {
+  body.play .llm-grid,
+  body.play .llm-custom-row {
+    grid-template-columns: 1fr;
+  }
+}
 
 /* ── Mobile Touch Controls & Immersive Fullscreen Mode ───────────────────── */
 body.play.is-immersive .play-header,

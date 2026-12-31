@@ -1,6 +1,7 @@
 // Classic mode: the page side of the custom AI (커스텀 AI).
 // Answers AISTATE.BIN with Format v3 direct-action packets (AIORDER.BIN) planned via
-// reinforcement-aware macro playout + 3-4 turn real-engine beam search + learned V(s).
+// Rust WASM 50-turn beam/macro search, or optionally via Option A v2.5 Hierarchical
+// LLM Strategic Commander + 50ms 2-Ply Deterministic Tactical Solver (BYOK Gemini API).
 
 import { AI_BLOB } from './autobattle';
 import {
@@ -20,6 +21,9 @@ import { loadBattleMaps, type BattleMap } from './engine/battle/map';
 import type { Stage } from './formats/scenario';
 import { parseBakData } from './formats/tables';
 import type { GameFiles } from './gamefiles';
+import { createLlmHybridCommander, testGeminiApiKey, type LlmLiveEvent } from './llm/hybrid-commander';
+import { buildWorkingState } from './planner/context';
+import { DEFAULT_ITEM_LOOKUP, type DirectPlanOptions } from './planner/types';
 import type { PlannerWorkerRequest, PlannerWorkerResponse } from './planner.worker';
 import { analyzeStageIntel, describeStageIntel, parseChapterStages, type StageIntel } from './stageintel';
 
@@ -28,8 +32,94 @@ export interface BridgeCI {
   fsWriteFile(file: string, contents: Uint8Array): Promise<void>;
 }
 
+export type LlmPresetId = 'neon' | 'flash25' | 'pro25' | 'custom';
+export type LlmThinking = 'LOW' | 'MEDIUM' | 'HIGH';
+
+export interface LlmBridgeConfig {
+  enabled: boolean;
+  apiKey: string;
+  preset: LlmPresetId;
+  plannerModel: string;
+  turnModel: string;
+  fastModel: string;
+  thinkingLevel: LlmThinking;
+}
+
+export const LLM_PRESETS: Record<
+  Exclude<LlmPresetId, 'custom'>,
+  { plannerModel: string; fastModel: string; thinkingLevel: LlmThinking; label: string }
+> = {
+  neon: {
+    plannerModel: 'gemini-4-neon',
+    fastModel: 'gemini-4-helium',
+    thinkingLevel: 'LOW',
+    label: 'Option A 최적 (gemini-4-neon LOW + gemini-4-helium)',
+  },
+  flash25: {
+    plannerModel: 'gemini-2.5-flash',
+    fastModel: 'gemini-2.5-flash',
+    thinkingLevel: 'LOW',
+    label: '표준 공개키 추천 (gemini-2.5-flash)',
+  },
+  pro25: {
+    plannerModel: 'gemini-2.5-pro',
+    fastModel: 'gemini-2.5-flash',
+    thinkingLevel: 'LOW',
+    label: '고성능 공개키 (gemini-2.5-pro + gemini-2.5-flash)',
+  },
+};
+
+export function resolveLlmBridgeConfig(raw: {
+  enabled?: boolean;
+  apiKey?: string | null;
+  preset?: string | null;
+  customPlanner?: string | null;
+  customFast?: string | null;
+  customThinking?: string | null;
+}): LlmBridgeConfig {
+  const presetRaw = raw.preset ?? 'neon';
+  const preset: LlmPresetId =
+    presetRaw === 'neon' || presetRaw === 'flash25' || presetRaw === 'pro25' || presetRaw === 'custom'
+      ? presetRaw
+      : 'neon';
+  const apiKey = (raw.apiKey ?? '').trim();
+  const thinkingRaw = (raw.customThinking ?? 'LOW').toUpperCase();
+  const thinkingLevel: LlmThinking =
+    thinkingRaw === 'MEDIUM' || thinkingRaw === 'HIGH' ? thinkingRaw : 'LOW';
+
+  if (preset === 'custom') {
+    const plannerModel = (raw.customPlanner ?? '').trim() || 'gemini-4-neon';
+    const fastModel = (raw.customFast ?? '').trim() || plannerModel;
+    return {
+      enabled: Boolean(raw.enabled),
+      apiKey,
+      preset,
+      plannerModel,
+      turnModel: plannerModel,
+      fastModel,
+      thinkingLevel,
+    };
+  }
+  const p = LLM_PRESETS[preset];
+  return {
+    enabled: Boolean(raw.enabled),
+    apiKey,
+    preset,
+    plannerModel: p.plannerModel,
+    turnModel: p.plannerModel,
+    fastModel: p.fastModel,
+    thinkingLevel: p.thinkingLevel,
+  };
+}
+
 const STORE_KEY = 'hero-custom-ai';
 const SPEED_KEY = 'hero-custom-ai-speed';
+const LLM_ON_KEY = 'hero-custom-ai-llm-on';
+const LLM_API_KEY = 'hero-custom-ai-llm-key';
+const LLM_PRESET_KEY = 'hero-custom-ai-llm-preset';
+const LLM_PLANNER_KEY = 'hero-custom-ai-llm-planner';
+const LLM_FAST_KEY = 'hero-custom-ai-llm-fast';
+const LLM_THINKING_KEY = 'hero-custom-ai-llm-thinking';
 const SPEED_FILE = 'AISPEED';
 const POLL_MS = 15;
 const LOG_LINES = 40;
@@ -60,6 +150,16 @@ const loadSpeed = () => {
 };
 const saveSpeed = (mul: number) => save(SPEED_KEY, String(mul));
 
+const loadLlmConfig = (): LlmBridgeConfig =>
+  resolveLlmBridgeConfig({
+    enabled: load(LLM_ON_KEY) === '1',
+    apiKey: load(LLM_API_KEY),
+    preset: load(LLM_PRESET_KEY),
+    customPlanner: load(LLM_PLANNER_KEY),
+    customFast: load(LLM_FAST_KEY),
+    customThinking: load(LLM_THINKING_KEY),
+  });
+
 /** Extra files for the emulator's drive C: the AI routine, the order file, speed setting, and an empty state file. */
 export function bridgeFiles(): { path: string; contents: Uint8Array }[] {
   return [
@@ -71,10 +171,22 @@ export function bridgeFiles(): { path: string; contents: Uint8Array }[] {
   ];
 }
 
-/** Wires the 커스텀 AI toggle, speed selector, and command log, answering AISTATE.BIN while on. */
+/** Wires the 커스텀 AI toggle, speed selector, LLM Commander settings, and command log, answering AISTATE.BIN while on. */
 export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => BridgeCI | null) {
   const box = panel.querySelector<HTMLInputElement>('.aimain') ?? panel.querySelector<HTMLInputElement>('input[type=checkbox]')!;
   const speedSelect = panel.querySelector<HTMLSelectElement>('.aispeed');
+  const llmCheck = panel.querySelector<HTMLInputElement>('.aillm');
+  const llmBadge = panel.querySelector<HTMLElement>('.aillm-badge');
+  const llmKeyInput = panel.querySelector<HTMLInputElement>('.aillm-key');
+  const llmRevealBtn = panel.querySelector<HTMLButtonElement>('.aillm-reveal');
+  const llmPresetSelect = panel.querySelector<HTMLSelectElement>('.aillm-preset');
+  const llmCustomRow = panel.querySelector<HTMLElement>('.llm-custom-row');
+  const llmPlannerInput = panel.querySelector<HTMLInputElement>('.aillm-planner');
+  const llmFastInput = panel.querySelector<HTMLInputElement>('.aillm-fast');
+  const llmThinkingSelect = panel.querySelector<HTMLSelectElement>('.aillm-thinking');
+  const llmTestBtn = panel.querySelector<HTMLButtonElement>('.aillm-test');
+  const llmClearBtn = panel.querySelector<HTMLButtonElement>('.aillm-clear');
+  const llmStatusEl = panel.querySelector<HTMLElement>('.aillm-status');
   const log = panel.querySelector<HTMLElement>('.ailog')!;
   const logCountEl = panel.querySelector<HTMLElement>('.ailog-count');
   const logCopyBtn = panel.querySelector<HTMLButtonElement>('.ailog-copy');
@@ -83,6 +195,10 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
 
   let on = loadOn();
   let speedMul = loadSpeed();
+  let llmCfg = loadLlmConfig();
+  let llmCommander: ReturnType<typeof createLlmHybridCommander> | null = null;
+  let lastLlmBattleKey = '';
+  let lastLlmTurn = -1;
   let maps: BattleMap[] | null = null;
   let fallbackItems: { value: number; type: number; name?: string }[] | null | undefined;
   const chapterCache = new Map<number, Stage[] | null>();
@@ -156,8 +272,204 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     syncLogCount();
   };
 
+  const setLlmStatus = (text: string, tone: 'neutral' | 'ok' | 'err' = 'neutral') => {
+    if (!llmStatusEl) return;
+    llmStatusEl.textContent = text;
+    if (tone === 'neutral') delete llmStatusEl.dataset.tone;
+    else llmStatusEl.dataset.tone = tone;
+  };
+
+  const resetLlmCommander = () => {
+    llmCommander = null;
+    lastLlmBattleKey = '';
+    lastLlmTurn = -1;
+  };
+
+  const syncLlmUi = () => {
+    if (llmCheck) llmCheck.checked = llmCfg.enabled;
+    if (llmPresetSelect) llmPresetSelect.value = llmCfg.preset;
+    if (llmCustomRow) llmCustomRow.hidden = llmCfg.preset !== 'custom';
+    if (llmPlannerInput && document.activeElement !== llmPlannerInput) {
+      llmPlannerInput.value = load(LLM_PLANNER_KEY) ?? llmCfg.plannerModel;
+    }
+    if (llmFastInput && document.activeElement !== llmFastInput) {
+      llmFastInput.value = load(LLM_FAST_KEY) ?? llmCfg.fastModel;
+    }
+    if (llmThinkingSelect) llmThinkingSelect.value = llmCfg.thinkingLevel;
+    if (llmBadge) {
+      if (!llmCfg.enabled) {
+        llmBadge.hidden = true;
+        llmBadge.textContent = '';
+        delete llmBadge.dataset.state;
+      } else if (!llmCfg.apiKey) {
+        llmBadge.hidden = false;
+        llmBadge.textContent = '키 필요';
+        llmBadge.dataset.state = 'warn';
+      } else {
+        llmBadge.hidden = false;
+        llmBadge.textContent = 'ON';
+        delete llmBadge.dataset.state;
+      }
+    }
+  };
+
+  const refreshLlmCfgFromUi = () => {
+    const enabled = llmCheck ? llmCheck.checked : llmCfg.enabled;
+    const apiKey = llmKeyInput ? llmKeyInput.value.trim() : llmCfg.apiKey;
+    const preset = llmPresetSelect ? llmPresetSelect.value : llmCfg.preset;
+    const customPlanner = llmPlannerInput ? llmPlannerInput.value.trim() : load(LLM_PLANNER_KEY);
+    const customFast = llmFastInput ? llmFastInput.value.trim() : load(LLM_FAST_KEY);
+    const customThinking = llmThinkingSelect ? llmThinkingSelect.value : load(LLM_THINKING_KEY);
+
+    save(LLM_ON_KEY, enabled ? '1' : '0');
+    save(LLM_API_KEY, apiKey || null);
+    save(LLM_PRESET_KEY, preset);
+    if (preset === 'custom') {
+      save(LLM_PLANNER_KEY, customPlanner || null);
+      save(LLM_FAST_KEY, customFast || null);
+      save(LLM_THINKING_KEY, customThinking || 'LOW');
+    }
+
+    llmCfg = resolveLlmBridgeConfig({
+      enabled,
+      apiKey,
+      preset,
+      customPlanner,
+      customFast,
+      customThinking,
+    });
+    resetLlmCommander();
+    syncLlmUi();
+  };
+
+  const handleLlmEvent = (evt: LlmLiveEvent) => {
+    if (evt.type === 'planning_start') {
+      if (liveEl) {
+        liveEl.textContent = `1턴 마스터 플랜 수립 중 (${evt.model ?? llmCfg.plannerModel})…`;
+        liveEl.classList.add('is-busy');
+      }
+      setLlmStatus(`[${evt.battleName}] 1턴 마스터 플랜 수립 중 (${evt.model ?? llmCfg.plannerModel})…`);
+    } else if (evt.type === 'master_plan') {
+      const sec = evt.ms ? `${(evt.ms / 1000).toFixed(1)}s` : '';
+      const winMethod = typeof evt.masterPlan?.win_method === 'string' ? evt.masterPlan.win_method : '';
+      const sandbag = typeof evt.masterPlan?.sandbag_plan === 'string' ? evt.masterPlan.sandbag_plan.slice(0, 140) : '';
+      setLlmStatus(
+        `[${evt.battleName}] 마스터 플랜 완료 (${evt.model}, ${sec}${winMethod ? `, 목표=${winMethod}` : ''})${sandbag ? `\n${sandbag}` : ''}`,
+        'ok',
+      );
+    } else if (evt.type === 'thinking_start') {
+      if (liveEl) {
+        liveEl.textContent = `${evt.turn ?? ''}턴 LLM 재판단 중 (${evt.tier ?? evt.model ?? ''})…`;
+        liveEl.classList.add('is-busy');
+      }
+    } else if (evt.type === 'api_error') {
+      const msg = `[LLM API 오류 · ${evt.model ?? ''}] ${evt.error ?? '알 수 없는 오류'}`;
+      setLlmStatus(msg, 'err');
+      write(`  ⚠️ ${msg} (50ms 솔버/Rust WASM으로 안전 대체)`);
+    }
+  };
+
+  const getOrCreateLlmCommander = (battleKey: string, turn: number) => {
+    const battleChanged = battleKey !== lastLlmBattleKey || turn < lastLlmTurn || (turn === 0 && lastLlmTurn > 0);
+    if (!llmCommander || battleChanged) {
+      llmCommander = createLlmHybridCommander({
+        apiKey: llmCfg.apiKey,
+        plannerModel: llmCfg.plannerModel,
+        turnModel: llmCfg.turnModel,
+        fastModel: llmCfg.fastModel,
+        adaptive: true,
+        plannerThinkingLevel: llmCfg.thinkingLevel,
+        turnThinkingLevel: llmCfg.thinkingLevel,
+        maxRetries: 2,
+        onEvent: handleLlmEvent,
+      });
+      lastLlmBattleKey = battleKey;
+    }
+    lastLlmTurn = turn;
+    return llmCommander;
+  };
+
+  if (llmKeyInput) {
+    llmKeyInput.value = llmCfg.apiKey;
+    llmKeyInput.oninput = () => refreshLlmCfgFromUi();
+  }
+  if (llmRevealBtn && llmKeyInput) {
+    llmRevealBtn.onclick = () => {
+      const showing = llmKeyInput.type === 'text';
+      llmKeyInput.type = showing ? 'password' : 'text';
+      llmRevealBtn.setAttribute('aria-pressed', String(!showing));
+      llmRevealBtn.textContent = showing ? '표시' : '숨김';
+    };
+  }
+  if (llmPresetSelect) {
+    llmPresetSelect.onchange = () => {
+      refreshLlmCfgFromUi();
+      setLlmStatus(`모델 변경됨: 전략=${llmCfg.plannerModel} (${llmCfg.thinkingLevel}) · 전술보조=${llmCfg.fastModel}`);
+    };
+  }
+  if (llmPlannerInput) llmPlannerInput.oninput = () => refreshLlmCfgFromUi();
+  if (llmFastInput) llmFastInput.oninput = () => refreshLlmCfgFromUi();
+  if (llmThinkingSelect) llmThinkingSelect.onchange = () => refreshLlmCfgFromUi();
+
+  if (llmCheck) {
+    llmCheck.onchange = () => {
+      refreshLlmCfgFromUi();
+      if (llmCfg.enabled && !llmCfg.apiKey) {
+        setDrawer('llm');
+        llmKeyInput?.focus();
+        setLlmStatus('Gemini API 키를 입력하고 [연결 테스트]를 누르면 다음 전투 턴부터 LLM 지휘관이 동작합니다.');
+      } else if (llmCfg.enabled) {
+        write(`LLM 지휘관 켜짐 (${llmCfg.plannerModel} ${llmCfg.thinkingLevel} + 50ms 2-Ply 솔버)`);
+      } else {
+        write('LLM 지휘관 꺼짐 (순수 Rust WASM AI로 동작)');
+      }
+    };
+  }
+
+  if (llmTestBtn) {
+    llmTestBtn.onclick = async () => {
+      refreshLlmCfgFromUi();
+      if (!llmCfg.apiKey) {
+        setLlmStatus('먼저 Gemini API 키를 입력해 주세요.', 'err');
+        llmKeyInput?.focus();
+        return;
+      }
+      llmTestBtn.disabled = true;
+      setLlmStatus(`연결 확인 중 (${llmCfg.plannerModel})…`);
+      try {
+        const res1 = await testGeminiApiKey(llmCfg.apiKey, llmCfg.plannerModel);
+        if (!res1.ok) {
+          setLlmStatus(res1.message, 'err');
+          return;
+        }
+        if (llmCfg.fastModel !== llmCfg.plannerModel) {
+          const res2 = await testGeminiApiKey(llmCfg.apiKey, llmCfg.fastModel);
+          if (!res2.ok) {
+            setLlmStatus(`전략 모델 OK (${llmCfg.plannerModel}), 하지만 전술 보조 모델 실패: ${res2.message}`, 'err');
+            return;
+          }
+          setLlmStatus(`연결 성공 ✓ 전략=${llmCfg.plannerModel} (${llmCfg.thinkingLevel}) · 전술보조=${llmCfg.fastModel}`, 'ok');
+        } else {
+          setLlmStatus(`연결 성공 ✓ ${res1.displayName ?? llmCfg.plannerModel}`, 'ok');
+        }
+      } finally {
+        llmTestBtn.disabled = false;
+      }
+    };
+  }
+
+  if (llmClearBtn) {
+    llmClearBtn.onclick = () => {
+      if (llmKeyInput) llmKeyInput.value = '';
+      save(LLM_API_KEY, null);
+      refreshLlmCfgFromUi();
+      setLlmStatus('저장된 API 키를 브라우저에서 삭제했습니다.');
+    };
+  }
+
   box.checked = on;
   syncAiState();
+  syncLlmUi();
   if (speedSelect) {
     speedSelect.value = String(speedMul);
     speedSelect.onchange = async () => {
@@ -380,22 +692,58 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const mapTerrain = s.liveTerrain ?? terrain(s.map);
       const stageIntel = getStageIntel(s);
       const items = s.itemTable ?? getFallbackItems();
+      const lookup = items ? (id: number) => items[id] : undefined;
       const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const useLlm = llmCfg.enabled && llmCfg.apiKey.length > 0;
       if (liveEl) {
-        liveEl.textContent = `${s.turn + 1}턴 수읽기 중…`;
+        liveEl.textContent = useLlm ? `${s.turn + 1}턴 LLM+50ms 수읽기 중…` : `${s.turn + 1}턴 수읽기 중…`;
         liveEl.classList.add('is-busy');
       }
 
+      const planOpts: DirectPlanOptions = {
+        items: lookup,
+        stageIntel,
+        allowFarm: true,
+        verifySafety: true,
+      };
       const { plan: workerPlan, workersUsed } = await planWithWorkerPool(s, mapTerrain, items, stageIntel);
       let directPlan = workerPlan;
       if (!directPlan) {
-        const lookup = items ? (id: number) => items[id] : undefined;
-        directPlan = planDirectTurn(s, mapTerrain, {
-          items: lookup,
-          stageIntel,
-          allowFarm: true,
-          verifySafety: true,
-        });
+        directPlan = planDirectTurn(s, mapTerrain, planOpts);
+      }
+
+      let chosenActions = directPlan.actions;
+      let llmTag = '';
+      let llmReasonLine = '';
+      if (useLlm) {
+        try {
+          await initWasmPlanner();
+          const ctx = s.scriptContext;
+          const battleKey = ctx ? `${ctx.chapter}:${ctx.stage}:${ctx.block}:${s.map}` : `map:${s.map}`;
+          const battleLabel = ctx ? `ch${ctx.chapter} st${ctx.stage} map${s.map}` : `map${s.map}`;
+          const cmd = getOrCreateLlmCommander(battleKey, s.turn);
+          const work = buildWorkingState(
+            s,
+            mapTerrain ?? new Uint8Array(s.width * s.height),
+            lookup ?? DEFAULT_ITEM_LOOKUP,
+            1,
+          );
+          const llmRes = await cmd.planTurn(s, work.ai, work.cs, mapTerrain, stageIntel, directPlan, planOpts, battleLabel);
+          if (llmRes.actions.length > 0) {
+            chosenActions = llmRes.actions;
+            const tierLbl = llmRes.tier ?? llmRes.source;
+            llmTag = `LLM·${tierLbl}`;
+            if (llmRes.reasoning) {
+              llmReasonLine = `  [전략] ${llmRes.reasoning.slice(0, 220)}`;
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setLlmStatus(`[LLM 예외] ${msg} — Rust WASM으로 자동 대체됨`, 'err');
+          llmReasonLine = `  ⚠️ LLM 예외(${msg}) — Rust WASM AI로 안전 대체`;
+        }
+      } else if (llmCfg.enabled && !llmCfg.apiKey && s.turn === 0) {
+        llmReasonLine = '  [안내] LLM 지휘관이 켜져 있으나 Gemini API 키가 없어 Rust WASM AI로 진행합니다 (LLM 설정 탭에서 입력)';
       }
 
       if (liveEl) liveEl.classList.remove('is-busy');
@@ -405,7 +753,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       }
 
       const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-      await ci.fsWriteFile(ORDER_FILE, directOrderFile(s.seq, directPlan.actions));
+      await ci.fsWriteFile(ORDER_FILE, directOrderFile(s.seq, chosenActions));
       lastSeq = s.seq;
 
       const mpWarnings = s.ours
@@ -414,15 +762,22 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const intelLines = describeStageIntel(stageIntel, s).map((l) => `  [전장] ${l}`);
       const turnInfo = s.turnLimit > 0 ? `${s.turn + 1}/${s.turnLimit}턴` : `${s.turn + 1}턴`;
       const workerTag = workersUsed >= 2 ? ` · ${workersUsed}워커병렬` : '';
-      const summaryLine = `${directPlan.summary}${workerTag} · ${elapsedMs}ms`;
-      if (liveEl) liveEl.textContent = `${s.turn + 1}턴 완료 · ${elapsedMs}ms`;
+      const summaryLine = llmTag
+        ? `[${llmTag}] ${chosenActions.length}부대 · ${elapsedMs}ms`
+        : `${directPlan.summary}${workerTag} · ${elapsedMs}ms`;
+      if (liveEl) {
+        liveEl.textContent = llmTag
+          ? `${s.turn + 1}턴 완료 · ${llmTag} (${elapsedMs}ms)`
+          : `${s.turn + 1}턴 완료 · ${elapsedMs}ms`;
+      }
       const nameBySlot = new Map(s.ours.map((u) => [u.slot, u.name || `부대#${u.slot}`]));
       write(
         turnInfo,
         `  ${summaryLine}`,
+        ...(llmReasonLine ? [llmReasonLine] : []),
         ...intelLines,
         ...mpWarnings,
-        ...directPlan.actions.map((a) => `  ${nameBySlot.get(a.slot) ?? `부대#${a.slot}`}: ${a.text} (${a.destX},${a.destY})`),
+        ...chosenActions.map((a) => `  ${nameBySlot.get(a.slot) ?? `부대#${a.slot}`}: ${a.text} (${a.destX},${a.destY})`),
       );
     } finally {
       busy = false;

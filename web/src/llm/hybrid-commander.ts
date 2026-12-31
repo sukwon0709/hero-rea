@@ -80,7 +80,7 @@ export interface LlmCacheStore {
 }
 
 export interface LlmLiveEvent {
-  type: 'planning_start' | 'master_plan' | 'thinking_start' | 'verify_reject' | 'turn_done';
+  type: 'planning_start' | 'master_plan' | 'thinking_start' | 'verify_reject' | 'turn_done' | 'api_error';
   battleName: string;
   turn?: number;
   turnLimit?: number;
@@ -95,6 +95,7 @@ export interface LlmLiveEvent {
   outcome?: string;
   rejectReasons?: string[];
   source?: string;
+  error?: string;
 }
 
 export interface LlmHybridOptions {
@@ -380,6 +381,48 @@ async function callGeminiJson(
     }
   }
   return { json: null, raw: '', ms: Date.now() - t0, error: 'retries exhausted' };
+}
+
+/** Zero-token connectivity & model-access probe for browser Classic Mode UI. */
+export async function testGeminiApiKey(
+  apiKey: string,
+  model: string,
+): Promise<{ ok: boolean; status: number; displayName?: string; message: string }> {
+  const key = apiKey.trim();
+  const mdl = model.trim();
+  if (!key) return { ok: false, status: 0, message: 'API 키를 입력해 주세요.' };
+  if (!mdl) return { ok: false, status: 0, message: '모델명을 입력해 주세요.' };
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mdl)}?key=${encodeURIComponent(key)}`;
+  try {
+    const resp = await fetch(url, { method: 'GET' });
+    const data = (await resp.json().catch(() => ({}))) as {
+      displayName?: string;
+      name?: string;
+      error?: { message?: string };
+    };
+    if (resp.ok) {
+      return {
+        ok: true,
+        status: resp.status,
+        displayName: data.displayName ?? data.name ?? mdl,
+        message: `연결 성공 (${data.displayName ?? mdl})`,
+      };
+    }
+    const detail = data.error?.message ?? `HTTP ${resp.status}`;
+    const hint =
+      resp.status === 404
+        ? ' — 해당 API 키에서 접근할 수 없는 모델입니다. "표준 공개키 추천 (gemini-2.5-flash)" 프리셋을 사용해 보세요.'
+        : resp.status === 400 || resp.status === 403
+          ? ' — API 키가 올바른지 확인해 주세요.'
+          : '';
+    return { ok: false, status: resp.status, message: `오류 (${resp.status}): ${detail}${hint}` };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      message: `네트워크 오류: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
 
 function unitNameMap(bs: BattleState): Map<number, string> {
@@ -2240,6 +2283,14 @@ Return strict JSON:
       }
     } else {
       installPlanDirectives(null);
+      onEvent?.({
+        type: 'api_error',
+        battleName,
+        model: plannerModel,
+        tier: `PLAN-${planTier}`,
+        ms: res.ms,
+        error: res.error ?? 'JSON 응답 파싱 실패',
+      });
       if (verbose) {
         console.log(`  [LLM-PLANNER ERR ${res.ms}ms] ${res.error ?? 'parse fail'}`);
       }
@@ -3142,6 +3193,15 @@ Return strict JSON:
       tierCounts[curTier] = (tierCounts[curTier] ?? 0) + 1;
       if (attempt > 0) llmRetries++;
       if (!res.json) {
+        onEvent?.({
+          type: 'api_error',
+          battleName,
+          turn: bs.turn + 1,
+          model: curModel,
+          tier: curTier,
+          ms: res.ms,
+          error: res.error ?? 'JSON 응답 파싱 실패',
+        });
         if (verbose) console.log(`    [LLM T${bs.turn + 1} att=${attempt} ${curTier} PARSE ERR ${res.ms}ms] ${res.error ?? res.raw.slice(0, 120)}`);
         break;
       }

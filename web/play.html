@@ -55,18 +55,74 @@
               <option value="10">10x (초고속)</option>
             </select>
           </label>
+          <label class="ai-chip" title="Option A v2.5 계층형 LLM 전략가 + 50ms 2-Ply 전술 솔버를 사용합니다 (개인 Gemini API 키 필요)">
+            <input type="checkbox" class="aillm" />
+            <span>LLM 지휘관</span>
+          </label>
         </div>
       </div>
 
       <span class="ailive" aria-live="polite"></span>
 
       <div class="ai-tabs">
+        <button type="button" class="ui-tab" data-drawer="llm" aria-expanded="false" title="Gemini API 키 및 LLM 모델 설정">
+          <span>LLM 설정</span>
+          <span class="aillm-badge" hidden></span>
+        </button>
         <button type="button" class="ui-tab" data-drawer="log" aria-expanded="false">
           <span>명령 기록</span>
           <span class="ailog-count" hidden>0</span>
         </button>
         <button type="button" class="ui-tab ui-tab-icon" data-drawer="help" aria-expanded="false" title="자동전투 사용법" aria-label="자동전투 사용법">?</button>
       </div>
+    </div>
+
+    <div class="ai-drawer ai-llm-drawer" data-panel="llm" hidden>
+      <div class="drawer-head">
+        <span class="drawer-title">LLM 지휘관 설정 (Option A v2.5 · 계층형 전략가 + 50ms 2-Ply 전술 솔버)</span>
+        <div class="drawer-actions">
+          <button type="button" class="ui-btn ui-btn-sm aillm-test">연결 테스트</button>
+          <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost aillm-clear">키 삭제</button>
+        </div>
+      </div>
+      <div class="llm-grid">
+        <label class="llm-row">
+          <span class="llm-label">Gemini API 키</span>
+          <div class="llm-key-wrap">
+            <input type="password" class="aillm-key ui-input" placeholder="AIza... (본인 브라우저 localStorage에만 저장)" autocomplete="off" spellcheck="false" />
+            <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost aillm-reveal" aria-pressed="false">표시</button>
+          </div>
+        </label>
+        <label class="llm-row">
+          <span class="llm-label">모델 프리셋</span>
+          <select class="aillm-preset ui-select" aria-label="LLM 모델 프리셋">
+            <option value="neon">Option A 최적 — gemini-4-neon (LOW) + gemini-4-helium</option>
+            <option value="flash25">표준 공개키 추천 — gemini-2.5-flash (빠름 · 무료/유료 키 호환)</option>
+            <option value="pro25">고성능 공개키 — gemini-2.5-pro + gemini-2.5-flash</option>
+            <option value="custom">직접 입력 (커스텀 모델)</option>
+          </select>
+        </label>
+      </div>
+      <div class="llm-custom-row" hidden>
+        <label class="llm-custom-field">
+          <span class="llm-label">전략 모델 (Planner)</span>
+          <input type="text" class="aillm-planner ui-input" placeholder="gemini-4-neon" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="llm-custom-field">
+          <span class="llm-label">전술 보조 (Fast)</span>
+          <input type="text" class="aillm-fast ui-input" placeholder="gemini-4-helium" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="llm-custom-field llm-thinking-field">
+          <span class="llm-label">사고 수준</span>
+          <select class="aillm-thinking ui-select" aria-label="사고 수준">
+            <option value="LOW" selected>LOW (권장)</option>
+            <option value="MEDIUM">MEDIUM</option>
+            <option value="HIGH">HIGH</option>
+          </select>
+        </label>
+      </div>
+      <div class="aillm-status" aria-live="polite"></div>
+      <p class="llm-note">API 키는 이 브라우저의 <b>localStorage</b>에만 저장되며 외부 서버를 거치지 않고 브라우저에서 Google Gemini API로 직접 요청합니다. 1턴에 마스터 플랜을 세운 뒤 대부분 턴은 50ms 로컬 2-Ply 솔버 + Rust WASM 5-시드 검증으로 즉시 처리하며, 키가 없거나 API 오류 시 자동으로 순수 Rust WASM AI로 안전 대체됩니다.</p>
     </div>
 
     <div class="ai-drawer" data-panel="log" hidden>
@@ -83,6 +139,7 @@
     <div class="ai-drawer ai-help-drawer" data-panel="help" hidden>
       <ul class="help-list">
         <li><b>자동전투 시작</b>: 전투 중 게임 메뉴 맨 아래 <b>자동전투</b>를 고르면 커스텀 AI가 아군을 지휘합니다. (커스텀 AI를 끄면 게임 원래 AI로 동작)</li>
+        <li><b>LLM 지휘관 (Option A v2.5)</b>: <b>LLM 설정</b>에 본인 Gemini API 키를 입력하고 <b>LLM 지휘관</b>을 켜면, 전투 1턴에 LLM이 전체 마스터 플랜(경험치 몰아주기·샌드백·일기토·탈출 타이밍)을 세우고 이후 대부분 턴은 50ms 2-Ply 솔버 + Rust WASM 검증으로 고속 지휘합니다. (전투 사이 상점·전직·편성은 직접 조작)</li>
         <li><b>수동 조작 복귀</b>: 컴퓨터가 움직이는 동안 아무 키나 누르면 다음 턴부터 직접 조작할 수 있습니다. 전투 종료 시 자동 해제됩니다.</li>
         <li><b>AI 전투 속도</b>: 2x~10x 배속은 AI 자동전투 중에만 적용됩니다 (2x: 5속, 3x: 전투 화면 생략, 5x/10x: 적 이동 생략 + 수직귀선 가속). 수동 조작·스토리·배경음은 원래 설정과 정상 1배속을 자동 유지합니다.</li>
         <li><b>안드로이드 / 모바일 조작</b>: 화면을 <b>두 손가락 탭</b>하면 바로 우클릭(취소/메뉴 닫기)됩니다. 하단 바의 <b>직접터치 / 트랙패드</b>로 정밀 커서 조작을 전환하고, <b>우클 탭</b>으로 적·지형 정보를 확인할 수 있습니다. 가로 화면에서는 <b>전체화면</b> 버튼으로 상단바를 접어 화면을 넓히세요.</li>
