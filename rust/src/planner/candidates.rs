@@ -613,12 +613,34 @@ pub fn generate_unit_candidates(
     let is_exit_hold_farm = uctx.specialist_mode == 9;
     let live_turn_1 = inp.turn.saturating_add(1).saturating_add(uctx.sim_turn_offset);
     let live_rem_turns = (ctx.rem_turns - (uctx.sim_turn_offset as i32)).max(1);
+    let dir_closeout_early = inp.directive.is_closeout(live_turn_1);
+    let live_ours_early = ctx
+        .tracked_ours
+        .iter()
+        .filter(|&&os| sim.units[os as usize].status == status::FIELD)
+        .count();
+    let killable_foes_early = alive_enemies
+        .iter()
+        .filter(|&&es| {
+            let prot_boss = !inp.rout_victory_only && es == ctx.boss_slot && (inp.exit_bonus_exp > inp.combat_bonus_exp || inp.directive.win_method == 1);
+            !prot_boss && !inp.directive.is_keep_alive(es)
+        })
+        .count();
+    let dir_defer_exit = inp.directive.active
+        && inp.directive.forbid_early_end()
+        && !dir_closeout_early
+        && !is_escape
+        && live_rem_turns > (ctx.escape_turns_needed + 4).max(6)
+        && killable_foes_early >= 2
+        && live_ours_early >= 3
+        && hp_ratio >= 0.45;
     let suppress_exit_tile = !is_exit_hold_farm
         && !is_escape
         && inp.preferred_victory != 1
-        && live_rem_turns > ctx.finish_buffer + 5
-        && (!boss_in_or_near_exit || is_farm)
-        && (is_farm || uctx.spare_sandbag || alive_enemies.len() > 3);
+        && (dir_defer_exit
+            || (live_rem_turns > ctx.finish_buffer + 5
+                && (!boss_in_or_near_exit || is_farm)
+                && (is_farm || uctx.spare_sandbag || alive_enemies.len() > 3)));
 
     let eff_sb = if is_farm || uctx.spare_sandbag {
         crate::planner::farm::effective_sandbag_slot(inp, sim, ctx)

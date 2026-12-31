@@ -503,6 +503,33 @@ fn score_playout_stats(
 
     if win_rate > 0.0 {
         sc += vip_surv_rate * 450_000.0 + vip_horizon_ratio * 250_000.0;
+        let passive_esc_delay = matches!(style, PolicyStyle::BaitSafe | PolicyStyle::RegroupHeal | PolicyStyle::ChokeHold);
+        let killable_init_foes = (PLAYER_SLOTS..UNIT_SLOTS)
+            .filter(|&es| {
+                if inp.sim.units[es].status != status::FIELD {
+                    return false;
+                }
+                let es_u8 = es as u8;
+                let prot_boss = !inp.rout_victory_only
+                    && es_u8 == ctx.boss_slot
+                    && (inp.exit_bonus_exp > inp.combat_bonus_exp || inp.directive.win_method == 1);
+                !prot_boss && !inp.directive.is_keep_alive(es_u8)
+            })
+            .count();
+        let dir_target_rem = if inp.directive.closeout_turn > inp.turn.saturating_add(1) {
+            inp.directive.closeout_turn.saturating_sub(inp.turn.saturating_add(1)) as f64
+        } else {
+            (full_horizon as f64) - 4.0
+        };
+        let premature_dir_escape = inp.directive.active
+            && inp.directive.phase == 0
+            && inp.directive.forbid_early_end()
+            && !inp.directive.is_closeout(inp.turn.saturating_add(1))
+            && style == PolicyStyle::Escape
+            && exit_win_rate >= 0.99
+            && killable_init_foes >= 2
+            && avg_foe_left >= 2.0
+            && avg_won_turn + 3.0 < dir_target_rem;
         // Prefer full combat / survive / special victory when it ALSO wins, EXCEPT when the exit
         // objective itself carries a strictly higher DATA kind=4 team EXP bonus (e.g. +50 all allies)!
         if inp.preferred_victory != 1
@@ -511,6 +538,7 @@ fn score_playout_stats(
         {
             sc += non_exit_rate * 260_000.0;
         } else if exit_has_higher_bonus
+            && !premature_dir_escape
             && inp.preferred_victory != 1
             && inp.allow_farm_now
             && win_rate >= 0.99
@@ -522,10 +550,18 @@ fn score_playout_stats(
         }
         // Time-consistency (anti-Zeno): penalize passive Escape delays heavily, while allowing proven
         // 100%-win active FightThenEscape schedules that earn materially higher EXP before cleanly exiting!
+        let dir_fight_then_exit_ok = inp.directive.active
+            && inp.directive.forbid_early_end()
+            && !inp.directive.is_closeout(inp.turn.saturating_add(1))
+            && !passive_esc_delay
+            && killable_init_foes >= 2
+            && win_rate >= 0.99
+            && v_dead == 0
+            && worst_vip_hp >= 0.40
+            && avg_deaths <= best_win_deaths + 0.20;
         if (is_escape_plan || won_by_exit_cleanly) && style != PolicyStyle::Escape {
-            let passive_esc_delay = matches!(style, PolicyStyle::BaitSafe | PolicyStyle::RegroupHeal | PolicyStyle::ChokeHold);
-            sc -= if proven_esc_farm && (ctx.total_team_hp_items > 0 || !passive_esc_delay) {
-                if exit_has_higher_bonus {
+            sc -= if (proven_esc_farm && (ctx.total_team_hp_items > 0 || !passive_esc_delay)) || dir_fight_then_exit_ok {
+                if exit_has_higher_bonus || dir_fight_then_exit_ok {
                     0.0
                 } else {
                     8_000.0
@@ -776,16 +812,53 @@ fn score_playout_stats(
     if inp.directive.active && win_rate >= 0.99 && v_dead == 0 {
         let dir = &inp.directive;
         let dir_closeout = dir.is_closeout(inp.turn.saturating_add(1));
-        if dir.win_method == 1 {
+        let killable_init_foes_dir = (PLAYER_SLOTS..UNIT_SLOTS)
+            .filter(|&es| {
+                if inp.sim.units[es].status != status::FIELD {
+                    return false;
+                }
+                let es_u8 = es as u8;
+                let prot_boss = !inp.rout_victory_only
+                    && es_u8 == ctx.boss_slot
+                    && (inp.exit_bonus_exp > inp.combat_bonus_exp || dir.win_method == 1);
+                !prot_boss && !dir.is_keep_alive(es_u8)
+            })
+            .count();
+        let target_rem_dir = if dir.closeout_turn > inp.turn.saturating_add(1) {
+            dir.closeout_turn.saturating_sub(inp.turn.saturating_add(1)) as f64
+        } else {
+            (full_horizon as f64) - 4.0
+        };
+        let premature_dir_escape = dir.phase == 0
+            && dir.forbid_early_end()
+            && !dir_closeout
+            && style == PolicyStyle::Escape
+            && exit_win_rate >= 0.99
+            && killable_init_foes_dir >= 2
+            && avg_foe_left >= 2.0
+            && avg_won_turn + 3.0 < target_rem_dir;
+        if dir.win_method == 1 && !premature_dir_escape {
             sc += exit_win_rate * 95_000.0;
         } else if dir.win_method == 2 {
             sc += ((st_res.duel_hits as f64) / k) * 65_000.0;
+        }
+        // During CLEAR_THREATS with forbid_early_end on an exit-capable battle, penalize premature
+        // pure-Escape castle sprints (capped < 1 ally death so safe 0-death Escape always beats risky fights!)
+        // without distorting proven_esc_farm / BaitSafe scoring balance on multi-wave exit maps.
+        if premature_dir_escape
+            && ctx.escape_reachable
+            && !inp.escape_coords.is_empty()
+            && worst_vip_hp >= 0.40
+            && avg_deaths <= best_win_deaths + 0.20
+        {
+            // Strictly <= 55,000 (< 1 ally death 65k/110k) so safe 0-death Escape ALWAYS beats any risky fighting plan!
+            sc -= (target_rem_dir - avg_won_turn).min(10.0) * 5_500.0;
         }
         if matches!(dir.phase, 1 | 2) && !dir_closeout && avg_deaths <= best_win_deaths + 0.5 {
             sc += avg_funnel_exp * 260.0 + avg_full_exp * 110.0;
             if dir.closeout_turn > inp.turn.saturating_add(1) {
                 let target_rem = dir.closeout_turn.saturating_sub(inp.turn.saturating_add(1)) as f64;
-                if avg_won_turn + 2.0 < target_rem && !is_escape_plan {
+                if avg_won_turn + 2.0 < target_rem && (!is_escape_plan || avg_foe_left >= 2.0) {
                     sc -= (target_rem - avg_won_turn).min(12.0) * 6_500.0;
                 }
             }
@@ -2118,35 +2191,62 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     // raw Escape or early BossStrike often already wins 2/2 in Pass 1A (`has_2of2_pre_wing == true`), causing
     // Pass 1C above to be skipped. Explicitly test coordinated Fight-First -> Exit/ExitHoldFarm schedules here
     // (strictly 2/2 win-gated, ZERO eviction!) so squads wipe waves together with 0 retreats before claiming exit!
-    if inp.exit_bonus_exp > inp.combat_bonus_exp
-        && is_esc_map_pre
+    let killable_init_foes_pre = (PLAYER_SLOTS..UNIT_SLOTS)
+        .filter(|&es| {
+            if inp.sim.units[es].status != status::FIELD {
+                return false;
+            }
+            let es_u8 = es as u8;
+            let prot_boss = !inp.rout_victory_only
+                && es_u8 == ctx.boss_slot
+                && (inp.exit_bonus_exp > inp.combat_bonus_exp || inp.directive.win_method == 1);
+            !prot_boss && !inp.directive.is_keep_alive(es_u8)
+        })
+        .count();
+    let has_exit_bonus_items = inp.exit_bonus_exp > inp.combat_bonus_exp && ctx.total_team_hp_items > 0;
+    let dir_wants_fight_before_exit = inp.directive.active
+        && inp.directive.phase == 0
+        && inp.directive.forbid_early_end()
+        && !inp.directive.is_closeout(inp.turn.saturating_add(1))
+        && killable_init_foes_pre >= 2;
+    if is_esc_map_pre
         && inp.preferred_victory != 1
         && inp.allow_farm_now
         && full_horizon >= 8
-        && ctx.total_team_hp_items > 0
+        && (has_exit_bonus_items || dir_wants_fight_before_exit)
     {
         let mut eb_specs: Vec<(PolicyStyle, bool, i8, PlayoutSchedule)> = vec![
             (PolicyStyle::Phalanx, true, 10, PlayoutSchedule::single(PlayoutMode::FortressHold)),
-            (PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 6, PlayoutMode::EscapeFlank)),
-            (PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 6, PlayoutMode::ExitHoldFarm)),
-            (PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::EscapeFlank)),
-            (PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::ExitHoldFarm)),
             (PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 4, PlayoutMode::EscapeFlank)),
             (PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 8, PlayoutMode::EscapeFlank)),
             (PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 8, PlayoutMode::EscapeFlank)),
             (PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 8, PlayoutMode::ExitHoldFarm)),
             (PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 10, PlayoutMode::ExitHoldFarm)),
         ];
+        if has_exit_bonus_items {
+            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 6, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 6, PlayoutMode::ExitHoldFarm)));
+            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::ExitHoldFarm)));
+        }
+        if dir_wants_fight_before_exit {
+            eb_specs.push((PolicyStyle::Assault, false, 0, PlayoutSchedule::two_phase(PlayoutMode::SiegeBreach, 4, PlayoutMode::EscapeFlank)));
+            eb_specs.push((PolicyStyle::Assault, false, 0, PlayoutSchedule::two_phase(PlayoutMode::SiegeBreach, 8, PlayoutMode::EscapeFlank)));
+        }
         if full_horizon >= 16 {
-            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 16, PlayoutMode::EscapeFlank)));
-            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 16, PlayoutMode::ExitHoldFarm)));
+            if has_exit_bonus_items {
+                eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 16, PlayoutMode::EscapeFlank)));
+                eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 16, PlayoutMode::ExitHoldFarm)));
+            }
             eb_specs.push((PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 14, PlayoutMode::EscapeFlank)));
             eb_specs.push((PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 16, PlayoutMode::ExitHoldFarm)));
             eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 14, PlayoutMode::EscapeFlank)));
         }
         if full_horizon >= 22 {
-            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 22, PlayoutMode::EscapeFlank)));
-            eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 22, PlayoutMode::ExitHoldFarm)));
+            if has_exit_bonus_items {
+                eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 22, PlayoutMode::EscapeFlank)));
+                eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 22, PlayoutMode::ExitHoldFarm)));
+            }
             eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 20, PlayoutMode::EscapeFlank)));
             eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 20, PlayoutMode::ExitHoldFarm)));
         }
@@ -2163,7 +2263,9 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         if !ctx.all_rec_coords.is_empty() && !ctx.has_band_unit && !ctx.has_area_heal && full_horizon >= 10 {
             eb_specs.push((PolicyStyle::Phalanx, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Phalanx, 6, PlayoutMode::RecShuttleFarm)));
             if full_horizon >= 14 && ctx.tracked_ours.len() >= 3 {
-                eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::RecShuttleFarm)));
+                if has_exit_bonus_items {
+                    eb_specs.push((PolicyStyle::BaitSafe, true, 0, PlayoutSchedule::two_phase(PlayoutMode::Defense, 10, PlayoutMode::RecShuttleFarm)));
+                }
                 eb_specs.push((PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 8, PlayoutMode::RecShuttleFarm)));
                 eb_specs.push((PolicyStyle::Phalanx, true, 10, PlayoutSchedule::two_phase(PlayoutMode::FortressHold, 12, PlayoutMode::RecShuttleFarm)));
             }

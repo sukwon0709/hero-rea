@@ -1957,7 +1957,7 @@ CORE STRATEGIC OBJECTIVES (in strict priority order):
    - PHASE 1 (CLEAR ALL MOBILE & WAITING THREATS FIRST): Enemies with mode CHARGE, MOVE, or WAIT (WAIT enemies wake up and charge whenever allies enter their range!) are dangerous in groups. ALWAYS focus-fire and ELIMINATE non-boss mobile/WAIT threats one by one cleanly BEFORE attempting any recovery-tile sandbag farming! Never dance around trying to farm 1 enemy while 2-3 other mobile/WAIT enemies are still alive and marching on you!
    - PHASE 2 (FULL-CLOCK RECOVERY-TILE FARMING — ONLY AFTER THREATS ARE CLEARED!): Once ONLY 1 manageable sandbag enemy (plus an optional HOLD boss) remains, herd it onto a recovery tile (V=village, F=fort, B=barracks; heals +150..+250 HP/turn, avg +200!). NEVER step onto the sandbag's recovery tile (evicting it wastes 3+ turns!) and NEVER kill the sandbag until remTurns <= 4! Heal our units on OTHER recovery tiles for free instead of burning 콩/보리 beans when safe — save beans for heavy combat waves and the next battle!
    - PHASE 3 (CLEAN CLOSEOUT):
-     * EXIT BONUS vs BOSS KILL: If exitBonusExp > combatBonusExp (e.g. +50/ally vs +0), DO NOT kill the enemy boss and DO NOT trigger an ending duel! Protect the boss (including from strong allied NPCs!), clear & farm until ~2-4 turns + VIP travel time remain, then exit cleanly with ALL allies alive!
+     * EXIT/CASTLE EXP MAXIMIZATION LAW (CRITICAL!): On ANY battle with an exit/castle tile (even when exitBonusExp > combatBonusExp or reinforcements arrive!), NEVER rush VIP straight into the castle/exit early while enemies can still be safely killed! ALWAYS start in phase="CLEAR_THREATS" with forbid_early_end=true and a late closeout_turn (leaving ONLY enough turns for VIP to reach the exit safely) so our army kills as many enemies as safely possible for maximum EXP BEFORE VIP exits! On exit-bonus maps (exitBonusExp > combatBonusExp), DO NOT kill the enemy boss (or the final enemy on rout-all exit maps) and DO NOT trigger an ending duel — clear/farm until ~2-4 turns + VIP travel time remain, then exit cleanly with ALL allies alive! Only exit early if VIP survival or severe squad depletion genuinely demands it.
      * DUELS (일기토): Non-ending duels (and ending duels on non-exit-bonus maps!) grant HUGE EXP (often instant level-up) and 0-damage kill — save the duel target for the duelist at the end of farming!
 4. EXACT MAIN.EXE COMBAT, RETREAT & EXP FORMULAS:
    - Physical Damage (100% deterministic, ZERO RNG): Class triangle Foot > Archer > Cavalry > Foot shifts defender DEF by -25% (advantage) or +25% (disadvantage). dmg = max(1, floor((ATK - floor(effDEF / 2)) * (100 - terrainDef%) / 100)). Counterattack = floor(dmg / 2) (0 if defender dies, is confused, or is ranged/band/supply). CRITICAL: ATK & DEF scale with MORALE, NOT HP — even a 1-HP high-morale foe still hits at full ATK!
@@ -2258,7 +2258,7 @@ ${lookahead4}
 
 TASK: Create a complete 30-40 turn BATTLE MASTER PLAN AND executable PHASE DIRECTIVES for our 50ms Exact Deterministic Tactical Solver using the 4-turn enemy forecast above!
 Analyze:
-1. Exact victory route that yields the MAXIMUM total EXP (check exitBonus vs combatBonus and duels!).
+1. Exact victory route that yields the MAXIMUM total EXP (check exitBonus vs combatBonus and duels!). On ANY battle with an exit/castle tile, NEVER rush VIP straight to the exit on early turns — ALWAYS plan Phase 1 "CLEAR_THREATS" (forbid_early_end: true) with a late closeout_turn to kill as many enemies as safely possible for EXP BEFORE VIP enters the castle/exit!
 2. PHASE 1 MUST CLEAR ALL MOBILE / WAIT NON-BOSS ENEMIES FIRST with 0 deaths! Use the 4-turn enemy forecast to split Wave 1 vs Wave 2 into ordered CLEAR_THREATS directives. Only put a passive HOLD/WAIT boss (or an exit-bonus boss) in keep_alive_slots — NEVER lock an actively CHARGING boss in keep_alive_slots during a heavy enemy rush! Only after all other mobile/WAIT foes are dead, identify ONE remaining enemy as the Phase 2 sandbag and herd it below 40% HP onto a recovery tile (heals +150..+250 HP/turn)!
 3. Chokepoint terrain, ambush zones to avoid or safely bait, and allied NPC boss-steal risks.
 4. How to funnel kills (+32/+48) to our lower-level [LV99-PRIO] officers (maximizing Lv.99 count across the 48-battle campaign!) while keeping VIP safe and 0 retreats.
@@ -2453,7 +2453,7 @@ Return strict JSON:
     let minTurnsToExit = 99;
     let exitDeadlineUrgent = false;
     let exitUnreachable = false;
-    if (exitCoords.length > 0 && exitBonus > combatBonus) {
+    if (exitCoords.length > 0 && (exitBonus > combatBonus || activeDirective?.winMethod === 'exit')) {
       const vu = ai.units[vipSlot];
       if (vu && vu.status === Status.Field) {
         const vo = ai.officers[vu.officer];
@@ -2476,17 +2476,30 @@ Return strict JSON:
           exitUnreachable = true;
           exitDeadlineUrgent = false;
           exitClockNote = `EXIT MATHEMATICALLY UNREACHABLE (VIP needs >=${pureTurnsToExit} turns, only ${remTurns} left) -> PIVOT IMMEDIATELY TO BOSS KILL / COMBAT VICTORY!`;
-          if (activeDirective && activeDirective.winMethod === 'exit' && !intel?.routVictoryOnly && bossSlot !== NONE) {
-            activeDirective = {
-              ...activeDirective,
-              phase: 'CLOSEOUT',
-              winMethod: 'boss',
-              focusTargets: [bossSlot, ...bs.enemies.map((e) => e.slot).filter((s) => s !== bossSlot)],
-              keepAliveSlots: [],
-              forbidEarlyEnd: false,
-              summary: `Auto-Pivot: Exit unreachable (${pureTurnsToExit}t > ${remTurns}t left) -> kill boss s${bossSlot} to WIN!`,
-            };
-            directiveQueue = [];
+          if (activeDirective && activeDirective.winMethod === 'exit') {
+            if (!intel?.routVictoryOnly && bossSlot !== NONE) {
+              activeDirective = {
+                ...activeDirective,
+                phase: 'CLOSEOUT',
+                winMethod: 'boss',
+                focusTargets: [bossSlot, ...bs.enemies.map((e) => e.slot).filter((s) => s !== bossSlot)],
+                keepAliveSlots: [],
+                forbidEarlyEnd: false,
+                summary: `Auto-Pivot: Exit unreachable (${pureTurnsToExit}t > ${remTurns}t left) -> kill boss s${bossSlot} to WIN!`,
+              };
+              directiveQueue = [];
+            } else if (intel?.routVictoryOnly) {
+              activeDirective = {
+                ...activeDirective,
+                phase: 'CLOSEOUT',
+                winMethod: 'rout',
+                focusTargets: bs.enemies.map((e) => e.slot),
+                keepAliveSlots: [],
+                forbidEarlyEnd: false,
+                summary: `Auto-Pivot: Exit unreachable (${pureTurnsToExit}t > ${remTurns}t left) -> rout remaining ${bs.enemies.length} foe(s) to WIN!`,
+              };
+              directiveQueue = [];
+            }
           }
         } else {
           exitClockNote = `VIP terrain-adjusted MP to exit = ${vipCurExitMp < 1e8 ? vipCurExitMp : '?'} MP (mov=${vmp}/t -> ~${pureTurnsToExit} pure / ${minTurnsToExit} safe turns needed, remTurns=${remTurns}).`;
@@ -3387,11 +3400,14 @@ Return strict JSON:
       }
 
       // Keep track of best valid zero-extra-death fallback among retries (never keep premature end or unintended ambush!)
+      const prematureExit =
+        ver.triggeredExit && remTurns >= 8 && bs.enemies.length >= 2 && !parsed.allowEarlyEnd && !exitDeadlineUrgent;
       const prematureEnd =
-        !intel?.routVictoryOnly &&
-        (ver.bossKilledInSim || ver.triggeredEndingDuel) &&
-        !parsed.allowEarlyEnd &&
-        (exitBonus > combatBonus || remTurns >= 5);
+        prematureExit ||
+        (!intel?.routVictoryOnly &&
+          (ver.bossKilledInSim || ver.triggeredEndingDuel) &&
+          !parsed.allowEarlyEnd &&
+          (exitBonus > combatBonus || remTurns >= 5));
       const unintendedAmbush = ver.triggeredAmbush && !parsed.allowAmbush;
       if (
         ver.valid &&
@@ -3460,7 +3476,7 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
       let fbActions = useSolverFb ? solverFallback!.actions : rustPlan.actions;
       let fbVer = useSolverFb ? solverFallback!.ver : rustVer;
       // On exit-bonus maps, never allow fallback to accidentally kill boss or trigger an ending duel!
-      if (exitBonus > combatBonus && !intel?.routVictoryOnly && (rustVer.triggeredEndingDuel || rustVer.bossKilledInSim)) {
+      if (exitBonus > combatBonus && !intel?.routVictoryOnly && (fbVer.triggeredEndingDuel || fbVer.bossKilledInSim)) {
         const endingDuelSlots = new Set<number>();
         for (const d of intel?.duels ?? []) {
           const aSlot = d.actorOfficer === 0x400 ? vipSlot : (bs.ours.find((u) => u.officer === d.actorOfficer)?.slot ?? NONE);
@@ -3470,7 +3486,7 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
         }
         const safeFb = autoOrderActions(
           ai,
-          rustPlan.actions.map((a) => {
+          fbActions.map((a) => {
             const hitsBoss = a.target === bossSlot && (a.kind === DirectKind.Attack || a.kind === DirectKind.Tactic || a.kind === DirectKind.Item);
             if (!hitsBoss && !endingDuelSlots.has(a.slot)) return a;
             const u = ai.units[a.slot];
@@ -3509,9 +3525,86 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
           vipSlot,
           planOpts,
         );
-        if (checkFb.valid && checkFb.vipDeaths === 0 && !checkFb.triggeredEndingDuel && !checkFb.bossKilledInSim) {
-          fbActions = safeFb;
-          fbVer = checkFb;
+        if (
+          checkFb.valid &&
+          checkFb.vipDeaths === 0 &&
+          checkFb.totalAllyDeaths <= fbVer.totalAllyDeaths &&
+          !checkFb.triggeredEndingDuel &&
+          !checkFb.bossKilledInSim
+        ) {
+          const r5Safe = evalCandidatesRolloutWasm(bs, mapTerrain, [safeFb], planOpts, 5, 2, 0)?.[0];
+          if (r5Safe && r5Safe.vipDeadPct === 0 && r5Safe.vipMinHpPct >= 35 && r5Safe.allyDeathsAvg <= 0.5) {
+            fbActions = safeFb;
+            fbVer = checkFb;
+          }
+        }
+      }
+      // Guard fallback against premature early castle exit while squad is healthy, >=3 killable foes remain,
+      // AND a 5-turn WASM rollout proves the non-exit alternative keeps VIP & squad completely safe!
+      const fbDirCloseout = Boolean(
+        !activeDirective ||
+          activeDirective.phase === 'CLOSEOUT' ||
+          bs.turn + 1 >= activeDirective.closeoutTurn,
+      );
+      const fbProtected = new Set<number>(activeDirective?.keepAliveSlots ?? []);
+      if (bossSlot !== NONE && !intel?.routVictoryOnly && (exitBonus > combatBonus || activeDirective?.winMethod === 'exit')) {
+        fbProtected.add(bossSlot);
+      }
+      const fbKillableFoes = bs.enemies.filter((e) => !fbProtected.has(e.slot)).length;
+      if (
+        fbVer.triggeredExit &&
+        exitCoords.length > 0 &&
+        !fbDirCloseout &&
+        !exitDeadlineUrgent &&
+        remTurns >= 6 &&
+        fbKillableFoes >= 3 &&
+        bs.ours.length >= 3
+      ) {
+        const occupied = new Set(fbActions.filter((a) => a.slot !== vipSlot).map((a) => a.destY * ai.width + a.destX));
+        const vipMenus = (menus.get(vipSlot) ?? []).filter(
+          (m) =>
+            !m.tags.includes('TRIGGERS-EXIT!') &&
+            !m.tags.includes('AMBUSH!') &&
+            !m.tags.includes('LETHAL-RISK!') &&
+            !occupied.has(m.action.destY * ai.width + m.action.destX),
+        );
+        const altMove =
+          vipMenus.find((m) => m.action.kind === DirectKind.Attack || m.action.kind === DirectKind.Tactic) ??
+          vipMenus.find((m) => m.action.kind === DirectKind.Wait);
+        if (altMove) {
+          const deferredFb = autoOrderActions(
+            ai,
+            fbActions.map((a) => (a.slot === vipSlot ? altMove.action : a)),
+          );
+          const checkDef = verifyTurnWithWasm(
+            bs,
+            ai,
+            mapTerrain,
+            deferredFb,
+            intel,
+            exitCoords,
+            exitBonus,
+            combatBonus,
+            anyAllyExit,
+            triggeredAmbushes,
+            bossSlot,
+            vipSlot,
+            planOpts,
+          );
+          if (
+            checkDef.valid &&
+            checkDef.vipDeaths === 0 &&
+            checkDef.vipWorstHpPct >= 45 &&
+            checkDef.totalAllyDeaths <= fbVer.totalAllyDeaths &&
+            !checkDef.triggeredExit
+          ) {
+            const r5List = evalCandidatesRolloutWasm(bs, mapTerrain, [deferredFb], planOpts, 5, 2, 0);
+            const r5Def = r5List?.[0];
+            if (r5Def && r5Def.vipDeadPct === 0 && r5Def.vipMinHpPct >= 45 && r5Def.allyDeathsAvg <= 0.5) {
+              fbActions = deferredFb;
+              fbVer = checkDef;
+            }
+          }
         }
       }
       bestActions = fbActions;

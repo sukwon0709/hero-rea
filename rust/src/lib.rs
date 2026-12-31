@@ -728,5 +728,98 @@ mod tests {
         let hit_focus = out.actions.iter().any(|a| a.kind == DirectKind::Attack && a.target == 16);
         assert!(hit_focus, "Directive focus_mask should steer attacker onto s16! got: {:?}", out.actions);
     }
+
+    #[test]
+    fn directive_clear_threats_defers_premature_castle_exit_for_exp() {
+        let w = 10usize;
+        let h = 6usize;
+        let terrain = vec![0u8; w * h];
+        let st = StaticData {
+            width: w,
+            height: h,
+            terrain,
+            learn: vec![0xff; TACTIC_COUNT * CLASS_COUNT],
+            items: [ItemInfo::default(); 256],
+            officer_ids: vec![0, 1, 2, 200, 201, 202, 203],
+            controllable_mask: 0b111, // s0 VIP, s1, s2
+            closeup: false,
+        };
+        let mut units = std::array::from_fn(|s| Unit::empty(s as u8));
+        let mut o0 = make_off(0, 12, 85, 80, 85); // VIP right next to exit (0,2)!
+        let mut o1 = make_off(6, 14, 96, 80, 90);
+        let mut o2 = make_off(6, 14, 94, 60, 88);
+        let mut o15 = make_off(0, 10, 60, 50, 60);
+        let mut o16 = make_off(0, 10, 60, 50, 60);
+        let mut o17 = make_off(0, 10, 60, 50, 60);
+        let mut o18 = make_off(0, 10, 60, 50, 60);
+        o0.hp = 950;
+        o1.hp = 1100;
+        o2.hp = 1100;
+        o15.hp = 260;
+        o16.hp = 260;
+        o17.hp = 260;
+        o18.hp = 260;
+        let officers = vec![o0, o1, o2, o15, o16, o17, o18];
+        // VIP at (1,2) is 1 tile from exit (0,2); 4 weak foes sit at x=5..7!
+        units[0] = Unit { officer: 0, slot: 0, x: 1, y: 2, status: status::FIELD, mode: ai_mode::PLAYER, ..Unit::empty(0) };
+        units[1] = Unit { officer: 1, slot: 1, x: 4, y: 2, status: status::FIELD, mode: ai_mode::PLAYER, ..Unit::empty(1) };
+        units[2] = Unit { officer: 2, slot: 2, x: 4, y: 3, status: status::FIELD, mode: ai_mode::PLAYER, ..Unit::empty(2) };
+        units[15] = Unit { officer: 3, slot: 15, x: 6, y: 2, status: status::FIELD, mode: ai_mode::HOLD, ..Unit::empty(15) };
+        units[16] = Unit { officer: 4, slot: 16, x: 5, y: 2, status: status::FIELD, mode: ai_mode::ATTACK_NEAREST, ..Unit::empty(16) };
+        units[17] = Unit { officer: 5, slot: 17, x: 5, y: 3, status: status::FIELD, mode: ai_mode::ATTACK_NEAREST, ..Unit::empty(17) };
+        units[18] = Unit { officer: 6, slot: 18, x: 6, y: 3, status: status::FIELD, mode: ai_mode::ATTACK_NEAREST, ..Unit::empty(18) };
+        let mut sim = SimState {
+            units,
+            officers,
+            unit_at: vec![NONE; w * h],
+            rng: Rng::new(77),
+            weather: 0,
+            terrain_overrides: Vec::new(),
+        };
+        sim.rebuild_unit_map(&st);
+
+        let mut dir = LlmDirective::default();
+        dir.active = true;
+        dir.phase = 0; // CLEAR_THREATS
+        dir.win_method = 1; // exit (after clearing!)
+        dir.flags = 1 | 8; // forbid_early_end | save_consumables
+        dir.closeout_turn = 22;
+        dir.focus_mask = (1u32 << 0) | (1u32 << 1) | (1u32 << 2) | (1u32 << 3);
+
+        let inp = PlannerInput {
+            map_id: 13,
+            turn: 0,
+            turn_limit: 25,
+            leader_slot: 0,
+            boss_slot: 15,
+            preferred_victory: 0,
+            rout_victory_only: true,
+            any_ally_exit: false,
+            exit_actor_mask: 1,
+            has_multiple_victory: true,
+            allow_farm_now: true,
+            exit_bonus_exp: 50,
+            combat_bonus_exp: 0,
+            survive_victory_turn: 0,
+            npc_exits: vec![],
+            vip_officer_ids: vec![0],
+            escape_coords: vec![(0, 2)],
+            duels: vec![],
+            treasures: vec![],
+            ambushes: vec![],
+            turn_reinforcements: vec![],
+            exp_weights: [1.0; PLAYER_SLOTS],
+            directive: dir,
+            st,
+            sim,
+        };
+        let out = plan_direct_turn(&inp);
+        let vip_exited_t1 = out.actions.iter().any(|a| a.slot == 0 && a.dest_x == 0 && a.dest_y == 2);
+        assert!(
+            !vip_exited_t1,
+            "CLEAR_THREATS + forbid_early_end must NOT sprint VIP onto exit (0,2) on Turn 1 while 4 weak enemies can be safely cleared! got: {:?}",
+            out.actions
+        );
+    }
 }
 
