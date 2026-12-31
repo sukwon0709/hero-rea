@@ -62,7 +62,7 @@ import {
 import { buildWorkingState } from '../planner/context';
 import { DEFAULT_ITEM_LOOKUP, type DirectPlanOptions, type DirectPlanResult } from '../planner/types';
 import type { StageIntel } from '../stageintel';
-import { evalCandidatesRolloutWasm, parityStepWasm } from '../wasmplanner';
+import { evalCandidatesRolloutWasm, parityStepWasm, planDirectTurnWasm } from '../wasmplanner';
 import {
   buildDefaultDirective,
   computeDuelClock,
@@ -72,6 +72,7 @@ import {
   parseStrategicDirective,
   passableAdjTiles,
   solveDirectiveTurn,
+  type FiveTurnRolloutMetrics,
   type StrategicDirective,
   type TwoPlyMetrics,
 } from './tactical-solver';
@@ -2785,7 +2786,12 @@ Return strict JSON:
     // Wakes up the LLM ONLY on genuine strategic events: phase exhaustion, surprise reinforcement/ambush,
     // ally lost, oscillation stall, or tactical solver stuck with no 0-death directive-compliant plan!
     let directiveWakeupReason = '';
-    let solverFallback: { actions: DirectAction[]; ver: VerifySummary; candidateName: string } | null = null;
+    let solverFallback: {
+      actions: DirectAction[];
+      ver: VerifySummary;
+      candidateName: string;
+      rollout?: FiveTurnRolloutMetrics;
+    } | null = null;
     const curPosHash = bs.ours.map((u) => `${u.slot}:${u.x},${u.y}`).join('|') + '#' + bs.enemies.map((e) => `${e.slot}:${e.x},${e.y}`).join('|');
     if (adaptive && activeDirective) {
       const surpriseSpawn = bs.enemies.length > lastEnemyCount;
@@ -2982,6 +2988,10 @@ Return strict JSON:
           };
         };
 
+        // Architecture B: Inject LLM StrategicDirective directly into Rust WASM Coordinate Ascent + 50-turn playouts (magic 0x564C)!
+        const dirPlanOpts: DirectPlanOptions = { ...planOpts, directive: activeDirective };
+        const dirRustPlan = planDirectTurnWasm(bs, mapTerrain, dirPlanOpts);
+
         const solveRes = solveDirectiveTurn({
           bs,
           ai,
@@ -2990,6 +3000,7 @@ Return strict JSON:
           directive: activeDirective,
           intel,
           rustActions: rustPlan.actions,
+          rustDirectiveActions: dirRustPlan?.actions,
           bossSlot,
           vipSlot,
           exitCoords,
@@ -3006,7 +3017,7 @@ Return strict JSON:
           },
           eval2PlyFn,
           evalRolloutBatchFn: (cands, modeHint) =>
-            evalCandidatesRolloutWasm(bs, mapTerrain, cands, planOpts, 5, 2, modeHint),
+            evalCandidatesRolloutWasm(bs, mapTerrain, cands, dirPlanOpts, 5, 2, modeHint),
           verifyFn: (acts) =>
             verifyTurnWithWasm(
               bs,
@@ -3081,6 +3092,7 @@ Return strict JSON:
               actions: solveRes.bestSurvivalFallback.actions,
               ver: solveRes.bestSurvivalFallback.ver,
               candidateName: solveRes.bestSurvivalFallback.candidateName,
+              rollout: solveRes.bestSurvivalFallback.rollout,
             };
           }
         }
@@ -3439,6 +3451,7 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
       const useSolverFb =
         solverFallback !== null &&
         solverFallback.ver.vipDeaths === 0 &&
+        (!solverFallback.rollout || solverFallback.rollout.vipDeadPct === 0) &&
         (rustVer.vipDeaths > 0 ||
           (rustVer.vipWorstHpPct < 35 && solverFallback.ver.vipWorstHpPct >= Math.max(45, rustVer.vipWorstHpPct + 15)) ||
           solverFallback.ver.totalAllyDeaths < rustVer.totalAllyDeaths ||

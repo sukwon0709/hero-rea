@@ -283,5 +283,45 @@ describe('Rust/WASM MAIN.EXE Bit-Exact Parity & Planner', () => {
     expect(rollouts![0].vipDeadPct).toBe(0);
     expect(rollouts![0].killsAvg).toBeGreaterThanOrEqual(1);
     expect(rollouts![0].vipMinHpPct).toBeGreaterThan(rollouts![1].vipMinHpPct);
+    expect(rollouts![0].wonTurnAvg).toBeLessThanOrEqual(1.1);
+  });
+
+  it('injects LLM StrategicDirective (magic 0x564C) directly into Rust Coordinate Ascent via WASM', () => {
+    const W = 8;
+    const H = 6;
+    const terrain = new Uint8Array(W * H).fill(0);
+    const { bs } = makeBattleStateForParity(W, H, terrain, [
+      { slot: 0, officer: 0, cls: 0, level: 10, force: 85, intel: 80, lead: 80, x: 1, y: 2, hp: 650 },
+      { slot: 1, officer: 1, cls: 6, level: 12, force: 95, intel: 70, lead: 95, x: 3, y: 2, hp: 850 },
+      { slot: 15, officer: 200, cls: 0, level: 8, force: 50, intel: 50, lead: 55, x: 4, y: 2, hp: 100, mode: AiMode.Hold },
+      { slot: 16, officer: 201, cls: 0, level: 8, force: 50, intel: 50, lead: 55, x: 3, y: 3, hp: 100, mode: AiMode.Hold },
+    ]);
+
+    const steered = planDirectTurnWasm(bs, terrain, {
+      allowFarm: true,
+      directive: {
+        phase: 'HERD_SANDBAG',
+        winMethod: 'boss',
+        focusTargets: [16],
+        keepAliveSlots: [15],
+        sandbagSlot: 15,
+        sandbagRecTile: null,
+        killPrioritySlots: [1, 0],
+        forbidEarlyEnd: true,
+        allowAmbush: false,
+        collectTreasures: false,
+        saveConsumables: true,
+        closeoutTurn: 18,
+        duelActorSlot: null,
+        duelTargetSlot: null,
+        advanceAnchor: null,
+      },
+    });
+    expect(steered).not.toBeNull();
+    expect(steered!.actions.length).toBe(2);
+    // Must spare keepAlive boss s15 and attack focus target s16!
+    expect(steered!.actions.some((a) => a.kind === DirectKind.Attack && a.target === 15)).toBe(false);
+    expect(steered!.actions.some((a) => a.kind === DirectKind.Attack && a.target === 16)).toBe(true);
   });
 });
+

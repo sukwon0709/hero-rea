@@ -366,6 +366,78 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         combat_bonus_exp = r.u16().unwrap_or(0);
     }
 
+    // Optional Forward Model v8 extension (magic 0x564C): LLM StrategicDirective directly injected into Rust search!
+    let mut directive = LlmDirective::default();
+    let mut eff_preferred_victory = preferred_victory;
+    let mut eff_allow_farm_now = allow_farm_now;
+    if r.u16() == Some(0x564c) {
+        if let (
+            Some(phase),
+            Some(win_method),
+            Some(d_flags),
+            Some(closeout_turn),
+            Some(sandbag_slot),
+            Some(sandbag_rec_x),
+            Some(sandbag_rec_y),
+            Some(duel_actor_slot),
+            Some(duel_target_slot),
+            Some(advance_anchor_x),
+            Some(advance_anchor_y),
+            Some(focus_mask),
+            Some(keep_alive_mask),
+            Some(ranks_slice),
+        ) = (
+            r.u8(),
+            r.u8(),
+            r.u8(),
+            r.u16(),
+            r.u8(),
+            r.u8(),
+            r.u8(),
+            r.u8(),
+            r.u8(),
+            r.u8(),
+            r.u8(),
+            r.u32(),
+            r.u32(),
+            r.bytes(PLAYER_SLOTS),
+        ) {
+            let mut kill_prio_rank = [NONE; PLAYER_SLOTS];
+            kill_prio_rank.copy_from_slice(ranks_slice);
+            directive = LlmDirective {
+                active: true,
+                phase,
+                win_method,
+                flags: d_flags,
+                closeout_turn,
+                sandbag_slot,
+                sandbag_rec_x,
+                sandbag_rec_y,
+                duel_actor_slot,
+                duel_target_slot,
+                advance_anchor_x,
+                advance_anchor_y,
+                focus_mask,
+                keep_alive_mask,
+                kill_prio_rank,
+            };
+            // Propagate LLM kill_priority_slots directly into Rust's exp_weights so ALL subsystems funnel Lv.99 kills!
+            for s in 0..PLAYER_SLOTS {
+                let rk = kill_prio_rank[s];
+                if rk < PLAYER_SLOTS as u8 {
+                    let boost = (3.4 - (rk as f32) * 0.24).max(0.85);
+                    exp_weights[s] = exp_weights[s].max(boost);
+                }
+            }
+            if directive.win_method == 1 && directive.is_closeout(turn.saturating_add(1)) {
+                eff_preferred_victory = 1;
+            }
+            if directive.phase == 1 || directive.phase == 2 {
+                eff_allow_farm_now = true;
+            }
+        }
+    }
+
     let st = StaticData {
         width,
         height,
@@ -447,12 +519,12 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         turn_limit,
         leader_slot,
         boss_slot,
-        preferred_victory,
+        preferred_victory: eff_preferred_victory,
         rout_victory_only,
         any_ally_exit,
         exit_actor_mask,
         has_multiple_victory,
-        allow_farm_now,
+        allow_farm_now: eff_allow_farm_now,
         exit_bonus_exp,
         combat_bonus_exp,
         survive_victory_turn,
@@ -464,6 +536,7 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
         ambushes,
         turn_reinforcements,
         exp_weights,
+        directive,
         st,
         sim,
     })
@@ -734,7 +807,7 @@ pub fn eval_candidates_rollout(inp_bytes: &[u8], cand_bytes: &[u8], out_buf: &mu
                 &mut ws,
                 &mut sims_run,
             );
-            let best_r = if r_a.won
+            let mut best_r = if r_a.won
                 && r_a.won_turn <= 1
                 && !r_a.vip_dead
                 && r_a.ally_deaths == 0
@@ -760,6 +833,29 @@ pub fn eval_candidates_rollout(inp_bytes: &[u8], cand_bytes: &[u8], out_buf: &mu
                     r_a
                 }
             };
+            if mode_hint != 1
+                && mode_hint != 2
+                && ctx.escape_reachable
+                && !inp.escape_coords.is_empty()
+                && (best_r.vip_dead || best_r.ally_deaths >= 2 || (mode_hint == 3 && !best_r.won))
+            {
+                let r_c = run_full_battle_playout(
+                    &root,
+                    Some(&acts_buf),
+                    &inp,
+                    &ctx,
+                    PlayoutMode::EscapeFlank,
+                    horizon,
+                    seed,
+                    &mut sc_buf,
+                    &mut ws,
+                    &mut sims_run,
+                );
+                let allow_esc_win = mode_hint == 3 || !inp.directive.forbid_early_end() || best_r.vip_dead || best_r.ally_deaths >= 2;
+                if allow_esc_win && rollout_continuation_score(&r_c, mode_hint) > rollout_continuation_score(&best_r, mode_hint) {
+                    best_r = r_c;
+                }
+            }
 
             if best_r.vip_dead {
                 vip_dead_cnt += 1;

@@ -1064,6 +1064,131 @@ pub fn step_full_turn(
     next
 }
 
+/// Computes soft strategic shaping delta from an active LLM `StrategicDirective` inside Rust's
+/// Coordinate Ascent leaf evaluator (`evaluate_rollout`). Always strictly subordinate to Tier 0A VIP survival.
+fn directive_rollout_delta(node: &RolloutState, inp: &PlannerInput, ctx: &BattleCtx, escape_committed: bool) -> f64 {
+    if !inp.directive.active {
+        return 0.0;
+    }
+    let dir = &inp.directive;
+    let live_turn_1 = inp.turn.saturating_add(1).saturating_add(node.depth as u16);
+    let dir_closeout = dir.is_closeout(live_turn_1);
+    let mut delta = 0.0f64;
+
+    // 1) Protected keep-alive slots (never accidentally kill sandbag or held boss while !dir_closeout!)
+    if !dir_closeout && dir.keep_alive_mask != 0 {
+        for es in PLAYER_SLOTS..UNIT_SLOTS {
+            if !dir.is_keep_alive(es as u8) {
+                continue;
+            }
+            // Auto-release actively charging boss unless on an exit-bonus map!
+            if es as u8 == ctx.boss_slot && ctx.boss_actively_charging && dir.win_method != 1 {
+                continue;
+            }
+            if inp.sim.units[es].status == status::FIELD && node.sim.units[es].status != status::FIELD {
+                delta -= 52_000.0;
+            }
+        }
+    }
+
+    // 2) Focus target elimination & damage concentration
+    if !escape_committed && dir.focus_mask != 0 {
+        for es in PLAYER_SLOTS..UNIT_SLOTS {
+            if !dir.is_focus(es as u8) || inp.sim.units[es].status != status::FIELD {
+                continue;
+            }
+            if node.sim.units[es].status != status::FIELD {
+                delta += 9_500.0;
+            } else {
+                let o0 = inp.sim.officer_of(es as u8);
+                let o1 = node.sim.officer_of(es as u8);
+                if o1.hp < o0.hp {
+                    let mh = max_hp(o0).max(1) as f64;
+                    delta += ((o0.hp - o1.hp) as f64 / mh) * 4_500.0;
+                }
+            }
+        }
+    }
+
+    // 3) HERD_SANDBAG (phase=1) & FARM_CLOCK (phase=2) shaping
+    if !dir_closeout && !escape_committed && dir.sandbag_slot != NONE && (dir.sandbag_slot as usize) < UNIT_SLOTS {
+        let sb = dir.sandbag_slot as usize;
+        if node.sim.units[sb].status == status::FIELD {
+            let sbu1 = &node.sim.units[sb];
+            let sbo1 = node.sim.officer_of(dir.sandbag_slot);
+            if dir.phase == 1 {
+                let ret_hp = ((max_hp(sbo1).max(1) as i32) / 5) * 2;
+                if (sbo1.hp as i32) <= ret_hp && sbo1.hp > 0 {
+                    delta += 7_500.0; // Successfully softened sandbag into retreat mode without killing!
+                }
+                if dir.sandbag_rec_x != NONE && dir.sandbag_rec_y != NONE {
+                    let rx = dir.sandbag_rec_x as usize;
+                    let ry = dir.sandbag_rec_y as usize;
+                    let ally_blocks_rec = ctx.tracked_ours.iter().any(|&os| {
+                        let ou = &node.sim.units[os as usize];
+                        ou.status == status::FIELD && ou.x as usize == rx && ou.y as usize == ry
+                    });
+                    if ally_blocks_rec {
+                        delta -= 6_500.0;
+                    }
+                    let sbu0 = &inp.sim.units[sb];
+                    let d0 = manhattan(sbu0.x as usize, sbu0.y as usize, rx, ry) as i32;
+                    let d1 = manhattan(sbu1.x as usize, sbu1.y as usize, rx, ry) as i32;
+                    delta += ((d0 - d1).clamp(-4, 6) as f64) * 2_200.0;
+                }
+            } else if dir.phase == 2 && node.dead_ally_mask == 0 {
+                delta += (node.funnel_exp_gained as f64) * 220.0 + (node.weighted_exp_gained as f64) * 85.0;
+            }
+        }
+    }
+
+    // 4) CLOSEOUT duel convergence (exact actor -> target closing!)
+    if dir_closeout
+        && dir.win_method == 2
+        && dir.duel_actor_slot != NONE
+        && dir.duel_target_slot != NONE
+        && (dir.duel_actor_slot as usize) < PLAYER_SLOTS
+        && (dir.duel_target_slot as usize) < UNIT_SLOTS
+    {
+        if node.duel_triggered {
+            delta += 36_000.0;
+        } else {
+            let aslot = dir.duel_actor_slot as usize;
+            let tslot = dir.duel_target_slot as usize;
+            if inp.sim.units[aslot].status == status::FIELD
+                && node.sim.units[aslot].status == status::FIELD
+                && node.sim.units[tslot].status == status::FIELD
+            {
+                let d0 = manhattan(
+                    inp.sim.units[aslot].x as usize,
+                    inp.sim.units[aslot].y as usize,
+                    inp.sim.units[tslot].x as usize,
+                    inp.sim.units[tslot].y as usize,
+                ) as i32;
+                let d1 = manhattan(
+                    node.sim.units[aslot].x as usize,
+                    node.sim.units[aslot].y as usize,
+                    node.sim.units[tslot].x as usize,
+                    node.sim.units[tslot].y as usize,
+                ) as i32;
+                delta += ((d0 - d1).clamp(-4, 10) as f64) * 3_200.0;
+            }
+        }
+    }
+
+    // 5) Consumables conservation, treasure collection, ambush avoidance
+    if dir.save_consumables() && !dir_closeout {
+        delta -= (node.items_used as f64) * 1_600.0;
+    }
+    if dir.collect_treasures() && node.treasure_collected {
+        delta += 5_500.0;
+    }
+    if !dir.allow_ambush() && !dir_closeout && node.ambush_popped {
+        delta -= 18_000.0;
+    }
+    delta
+}
+
 /// Clean Lexicographic Evaluator — strictly separates Tier 0 (VIP/Win) >> Tier 1 (Survival/Kills/Tempo)
 /// >> Tier 2 (HP/Terrain/Events) >> Tier 3 (EXP). Zero reward-hacking!
 pub fn evaluate_rollout(
@@ -1111,13 +1236,42 @@ pub fn evaluate_rollout(
             && ctx.safe_farm_allowed
             && !escape_committed
             && !node.won_by_early_exit;
-        if suppress_early_exit {
-            return -65_000.0;
+        let live_turn_1 = inp.turn.saturating_add(1).saturating_add(node.depth as u16);
+        let live_rem = (ctx.rem_turns - (node.depth as i32)).max(1);
+        let dir_closeout = inp.directive.is_closeout(live_turn_1);
+        let alive_ours = ctx
+            .tracked_ours
+            .iter()
+            .filter(|&&os| node.sim.units[os as usize].status == status::FIELD)
+            .count();
+        let suppress_dir_early_end = inp.directive.forbid_early_end()
+            && !dir_closeout
+            && !escape_committed
+            && alive_ours > 2
+            && dead_allies == 0.0
+            && !(ctx.boss_actively_charging && !node.won_by_early_exit && inp.directive.win_method != 1)
+            && live_rem > 4
+            && ((inp.directive.win_method == 1 && !node.won_by_early_exit)
+                || matches!(inp.directive.phase, 1 | 2));
+        if suppress_early_exit || suppress_dir_early_end {
+            return -68_000.0;
         }
         if suppress_farm_win {
             return -45_000.0;
         }
+        let dir_win_bonus = if inp.directive.active && dir_closeout {
+            if inp.directive.win_method == 1 && node.won_by_early_exit {
+                35_000.0
+            } else if inp.directive.win_method == 2 && node.duel_triggered {
+                42_000.0
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         return 1_000_000.0
+            + dir_win_bonus
             - dead_allies * (if urgent_finish { 11_000.0 } else { 46_000.0 })
             - (node.won_turn as f64) * (if ctx.rem_turns <= 4 { 20_000.0 } else { 3_500.0 })
             + (if node.defect_triggered { 28_000.0 } else { 0.0 })
@@ -1246,7 +1400,7 @@ pub fn evaluate_rollout(
             sc -= 3_500.0;
         }
         sc -= (node.items_used as f64) * 500.0;
-        return sc;
+        return sc + directive_rollout_delta(node, inp, ctx, true);
     }
 
     if safe_farm_mode {
@@ -1289,7 +1443,7 @@ pub fn evaluate_rollout(
         sc -= (node.items_used as f64) * (if ctx.total_team_hp_items <= 6 { 1_800.0 } else { 500.0 });
         sc -= (node.tactic_books_used as f64) * 15.0;
         sc += (node.end_terrain_def_avg as f64) * 30.0;
-        return sc;
+        return sc + directive_rollout_delta(node, inp, ctx, false);
     }
 
     // PURE COMBAT / BOSS_RUSH MODE: Zero sandbag/farm distortion!
@@ -1445,5 +1599,5 @@ pub fn evaluate_rollout(
     };
     sc += (node.weighted_exp_gained as f64) * exp_w;
 
-    sc
+    sc + directive_rollout_delta(node, inp, ctx, false)
 }

@@ -1247,4 +1247,226 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
     expect(s1Act.target).toBe(17);
     expect(res.reasoning).toContain('5T-OVERRIDE');
   });
+
+  it('auto-pivots depleted squad on exit-capable rout battle into CLOSEOUT exit', () => {
+    const { bs, ai } = makeFixture();
+    // Simulate depleted squad (only VIP alive vs 3 foes) on a routOnly=true map that also has an exit!
+    const depletedBs = { ...bs, ours: [bs.ours[0]], turn: 18, turnLimit: 30 };
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Rout all foes',
+      focusTargets: [15, 16, 17],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0],
+      forbidEarlyEnd: false,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'rout',
+      closeoutTurn: 28,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const intel = {
+      routVictoryOnly: true,
+      exits: [{ x1: 7, y1: 5, x2: 7, y2: 5, officer: 0, teamBonusExp: 0 }],
+      duels: [],
+      treasures: [],
+      ambushes: [],
+      reinforcements: [],
+      switches: [],
+      exitBonusExp: 0,
+      combatBonusExp: 0,
+      victoryOfficer: null,
+    } as unknown as Parameters<typeof evaluateDirectiveTransition>[4];
+
+    const trans = evaluateDirectiveTransition(dir, [], depletedBs, ai, intel, 15, 0, 0, false);
+    expect(trans.directive.phase).toBe('CLOSEOUT');
+    expect(trans.directive.winMethod).toBe('exit');
+    expect(trans.directive.forbidEarlyEnd).toBe(false);
+  });
+
+  it('rejects Turn-0 0-death candidate when 5-turn rollout still shows VIP mortality', () => {
+    const { bs, ai } = makeFixture();
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Test VIP 5T survival gate',
+      focusTargets: [17],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [1, 2, 0],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 28,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>();
+    for (const u of bs.ours) {
+      menus.set(u.slot, [
+        {
+          id: `s${u.slot}_0`,
+          action: { slot: u.slot, destX: u.x, destY: u.y, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+          desc: `WAIT @(${u.x},${u.y}) thr=0`,
+          tags: [],
+          scoreHint: 10,
+        },
+      ]);
+    }
+    const res = solveDirectiveTurn({
+      bs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: null,
+      rustActions: [],
+      rustDirectiveActions: [
+        { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      ],
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: () => mockVerifyOk({}),
+      evalRolloutBatchFn: (cands): FiveTurnRolloutMetrics[] =>
+        cands.map(() => ({
+          vipDeadPct: 50,
+          wonPct: 0,
+          wonByExitPct: 0,
+          duelPct: 0,
+          vipMinHpPct: 0,
+          allyHpPct: 40,
+          finalEscapeDist: 0xffff,
+          allyDeathsAvg: 1.0,
+          expGainAvg: 0,
+          killsAvg: 0,
+          enemyHpRatioAvg: 1.0,
+        })),
+    });
+
+    expect(res.solved).toBe(false);
+    expect(res.stuckReason).toContain('5tVipDead(50%)');
+  });
+
+  it('ignores naive 2-ply Manhattan nextTurnVipTrapped false positive when 5-turn WASM rollout proves VIP safe', () => {
+    const { bs, ai } = makeFixture();
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Prefer 0-death RUST-DIR-SEARCH over 1-death EVADE-HEAL',
+      focusTargets: [17],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [1, 2, 0],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'exit',
+      closeoutTurn: 28,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>();
+    for (const u of bs.ours) {
+      menus.set(u.slot, [
+        {
+          id: `s${u.slot}_0`,
+          action: { slot: u.slot, destX: u.x, destY: u.y, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+          desc: `WAIT @(${u.x},${u.y}) thr=0`,
+          tags: [],
+          scoreHint: 10,
+        },
+      ]);
+    }
+    const dirSearchActs: DirectAction[] = [
+      { slot: 0, destX: 1, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '이동 (1,2)' },
+      { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+    const res = solveDirectiveTurn({
+      bs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: null,
+      rustActions: [],
+      rustDirectiveActions: dirSearchActs,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [[0, 2]],
+      exitBonus: 50,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: () => mockVerifyOk({}),
+      eval2PlyFn: (acts) => {
+        const isDirSearch = acts.some((a) => a.slot === 0 && a.destX === 1 && a.destY === 2);
+        return {
+          sandbagDistBefore: 99,
+          sandbagDistAfter: 99,
+          sandbagOnRecAfter: false,
+          sandbagMoved: false,
+          wokeProtectedBoss: false,
+          nextTurnSetupKills: 0,
+          nextTurnAllyTrapped: 0,
+          nextTurnVipTrapped: isDirSearch, // Naive Manhattan false positive!
+        };
+      },
+      evalRolloutBatchFn: (cands): FiveTurnRolloutMetrics[] =>
+        cands.map((acts) => {
+          const isDirSearch = acts.some((a) => a.slot === 0 && a.destX === 1 && a.destY === 2);
+          return isDirSearch
+            ? {
+                vipDeadPct: 0,
+                wonPct: 100,
+                wonByExitPct: 100,
+                duelPct: 0,
+                vipMinHpPct: 100, // Exact 5-turn WASM proves VIP is 100% safe!
+                allyHpPct: 95,
+                finalEscapeDist: 0,
+                allyDeathsAvg: 0.0,
+                expGainAvg: 50,
+                killsAvg: 1.0,
+                enemyHpRatioAvg: 0.8,
+              }
+            : {
+                vipDeadPct: 0,
+                wonPct: 100,
+                wonByExitPct: 100,
+                duelPct: 0,
+                vipMinHpPct: 100,
+                allyHpPct: 60,
+                finalEscapeDist: 4,
+                allyDeathsAvg: 1.0, // Loses an ally!
+                expGainAvg: 20,
+                killsAvg: 0.0,
+                enemyHpRatioAvg: 1.0,
+              };
+        }),
+    });
+
+    expect(res.solved).toBe(true);
+    expect(res.candidateName).toBe('RUST-DIR-SEARCH');
+  });
 });

@@ -8,7 +8,6 @@
 use crate::engine::ai::AiScratch;
 use crate::engine::rules::{max_hp, Rng};
 use crate::engine::types::*;
-use crate::planner::candidates::generate_seed_plan_full;
 use crate::planner::context::*;
 use crate::planner::sim::*;
 
@@ -1250,13 +1249,21 @@ pub fn run_scheduled_playout_with_state(
                 }
             }
             PlayoutMode::Combat => {
-                let prefer_exit_win = inp.exit_bonus_exp > inp.combat_bonus_exp
+                let dir_exit_closeout = inp.directive.active
+                    && inp.directive.win_method == 1
+                    && ctx.escape_reachable
+                    && !inp.escape_coords.is_empty()
+                    && (inp.directive.is_closeout(((inp.turn as usize) + 1 + step) as u16) || our_len <= 2);
+                let prefer_exit_win = (inp.exit_bonus_exp > inp.combat_bonus_exp
+                    || (inp.directive.active && inp.directive.win_method == 1))
                     && ctx.escape_reachable
                     && !inp.escape_coords.is_empty()
                     && inp.preferred_victory != 1;
                 let esc_buf = (ctx.escape_turns_needed + 3).clamp(5, 16);
                 let esc_emerg = (ctx.escape_turns_needed + 1).clamp(3, 10);
-                if prefer_exit_win && rem_left <= esc_emerg && vip_hp_r >= 0.28 {
+                if dir_exit_closeout && vip_hp_r >= 0.20 {
+                    (PolicyStyle::Escape, true)
+                } else if prefer_exit_win && rem_left <= esc_emerg && vip_hp_r >= 0.28 {
                     (PolicyStyle::Escape, true)
                 } else if vip_hp_r < 0.54 {
                     (PolicyStyle::RegroupHeal, true)
@@ -1302,7 +1309,7 @@ pub fn run_scheduled_playout_with_state(
         let mut plan = if use_rec_shuttle {
             crate::planner::farm::generate_rec_shuttle_turn(inp, &state.sim, ctx, rem_left, true)
         } else {
-            generate_seed_plan_full(
+            crate::planner::candidates::generate_seed_plan_full_at_step(
                 inp,
                 &state.sim,
                 ctx,
@@ -1312,6 +1319,7 @@ pub fn run_scheduled_playout_with_state(
                 eff_esc_side,
                 state.triggered_switch_mask,
                 spare_sb,
+                step as u16,
             )
         };
         if plan.is_empty() {

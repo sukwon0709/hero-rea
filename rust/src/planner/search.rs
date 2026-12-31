@@ -33,7 +33,7 @@ struct CachedTurnPlan {
 }
 
 thread_local! {
-    static PREV_PLAN_CACHE: RefCell<Option<CachedTurnPlan>> = const { RefCell::new(None) };
+    static PREV_PLAN_CACHE: RefCell<[Option<CachedTurnPlan>; 2]> = const { RefCell::new([None, None]) };
 }
 
 /// Clean short-horizon tactical leaf evaluator (pure MAIN.EXE physics — zero stale NNUE distortion).
@@ -771,6 +771,29 @@ fn score_playout_stats(
         // HARD INVARIANT: SafeFarm MUST NEVER execute unless it has PROVEN 100% win + safe VIP HP!
         sc -= 500_000.0;
     }
+
+    // LLM StrategicDirective Steering (ONLY among proven 100%-win VIP-safe schedules — NEVER sacrifices battle victory!):
+    if inp.directive.active && win_rate >= 0.99 && v_dead == 0 {
+        let dir = &inp.directive;
+        let dir_closeout = dir.is_closeout(inp.turn.saturating_add(1));
+        if dir.win_method == 1 {
+            sc += exit_win_rate * 95_000.0;
+        } else if dir.win_method == 2 {
+            sc += ((st_res.duel_hits as f64) / k) * 65_000.0;
+        }
+        if matches!(dir.phase, 1 | 2) && !dir_closeout && avg_deaths <= best_win_deaths + 0.5 {
+            sc += avg_funnel_exp * 260.0 + avg_full_exp * 110.0;
+            if dir.closeout_turn > inp.turn.saturating_add(1) {
+                let target_rem = dir.closeout_turn.saturating_sub(inp.turn.saturating_add(1)) as f64;
+                if avg_won_turn + 2.0 < target_rem && !is_escape_plan {
+                    sc -= (target_rem - avg_won_turn).min(12.0) * 6_500.0;
+                }
+            }
+        }
+        if dir.save_consumables() && !dir_closeout && worst_vip_hp >= 0.45 && avg_deaths <= best_win_deaths + 0.1 {
+            sc -= ((st_res.items_used_sum as f64) / k) * 4_500.0;
+        }
+    }
     sc
 }
 
@@ -1014,9 +1037,13 @@ fn run_coordinate_ascent(
             vip_hp_ratio: maps.vip_hp_ratio,
             vip_front_dist: maps.vip_front_dist,
             bait_slot: NONE,
-            focus_slot: maps.focus_slot,
+            focus_slot: {
+                let df = inp.directive.first_alive_focus(&root.sim);
+                if df != NONE { df } else { maps.focus_slot }
+            },
             vip_threateners: &maps.role_plan.vip_pursuers,
             role_plan: &maps.role_plan,
+            sim_turn_offset: 0,
         };
         let is_v = ctx.is_vip(a.slot);
         let k_lim = if is_v { 11 } else { 7 };
@@ -1084,7 +1111,10 @@ fn run_coordinate_ascent(
             let Some(pos) = best_plan.iter().position(|a| a.slot == *slot) else {
                 continue;
             };
-            let eval_d = if ctx.is_vip(*slot) { vip_ca_depth } else { unit_ca_depth };
+            let is_dir_duelist = inp.directive.active
+                && inp.directive.win_method == 2
+                && *slot == inp.directive.duel_actor_slot;
+            let eval_d = if ctx.is_vip(*slot) || is_dir_duelist { vip_ca_depth } else { unit_ca_depth };
             let baseline = if eval_d != unit_ca_depth {
                 eval_plan_depth(&best_plan, eval_d, sc_buf, ws, sims_run)
             } else {
@@ -1546,9 +1576,10 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         turn_limit: inp.turn_limit,
         leader_slot: ctx.leader_slot,
     };
+    let cache_slot = usize::from(inp.directive.active);
     if inp.turn > 0 {
         let prev_sched = PREV_PLAN_CACHE.with(|cell| {
-            cell.borrow().and_then(|c| {
+            cell.borrow()[cache_slot].and_then(|c| {
                 if c.key == battle_key && inp.turn == c.turn.saturating_add(1) {
                     Some(c.schedule.advance_one_turn())
                 } else {
@@ -4242,6 +4273,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                     focus_slot: maps.focus_slot,
                     vip_threateners: &maps.role_plan.vip_pursuers,
                     role_plan: &maps.role_plan,
+                    sim_turn_offset: 0,
                 };
                 let is_v = actor_slot == vip_slot;
                 let raw_cands = generate_unit_candidates(inp, &root.sim, &ctx, &maps.tm, base.style, actor_slot, &a_uctx, &mut grid_buf, if is_v { 11 } else { 7 });
@@ -4403,13 +4435,13 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     let mut best_win_pct = winner.stats.win_pct();
     PREV_PLAN_CACHE.with(|cell| {
         if winner.stats.wins > 0 {
-            *cell.borrow_mut() = Some(CachedTurnPlan {
+            cell.borrow_mut()[cache_slot] = Some(CachedTurnPlan {
                 key: battle_key,
                 turn: inp.turn,
                 schedule: winner.schedule,
             });
         } else {
-            *cell.borrow_mut() = None;
+            cell.borrow_mut()[cache_slot] = None;
         }
     });
 
@@ -4476,6 +4508,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 focus_slot: maps.role_plan.vip_pursuers.first().copied().unwrap_or(NONE),
                 vip_threateners: &maps.role_plan.vip_pursuers,
                 role_plan: &maps.role_plan,
+                sim_turn_offset: 0,
             };
             for &st_style in &[PolicyStyle::RegroupHeal, if escape_committed { PolicyStyle::Escape } else { PolicyStyle::SurviveHold }] {
                 for c in generate_unit_candidates(inp, &root.sim, &ctx, &maps.tm, st_style, vip_slot, &v_uctx, &mut grid_buf, 10) {
@@ -4547,6 +4580,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                     focus_slot: killer_focus,
                     vip_threateners: &maps.role_plan.vip_pursuers,
                     role_plan: &maps.role_plan,
+                    sim_turn_offset: 0,
                 };
                 let mut acts: Vec<DirectAction> = Vec::with_capacity(8);
                 for &hst in &[if escape_committed { PolicyStyle::Escape } else { PolicyStyle::Assault }, PolicyStyle::RegroupHeal] {
