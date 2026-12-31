@@ -1469,4 +1469,236 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
     expect(res.solved).toBe(true);
     expect(res.candidateName).toBe('RUST-DIR-SEARCH');
   });
+
+  it('parseStrategicDirective upgrades timid Turn 1 CLOSEOUT exit plan to CLEAR_THREATS and clamps closeoutTurn', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 0;
+    bs.turnLimit = 30;
+    const intel = {
+      duels: [],
+      exits: [{ officer: 0, x1: 0, y1: 2, x2: 0, y2: 2, teamBonusExp: 50 }],
+      treasures: [],
+      ambushes: [],
+      adjacencyEvents: [],
+      routVictoryOnly: true,
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatBonusExp: 0,
+    };
+
+    const dir = parseStrategicDirective(
+      {
+        phase: 'CLOSEOUT',
+        win_method: 'exit',
+        closeout_turn: 4,
+        forbid_early_end: false,
+        focus_targets: [],
+      },
+      bs,
+      ai,
+      intel,
+      15,
+      0,
+      50,
+      0,
+    );
+    expect(dir).not.toBeNull();
+    expect(dir!.phase).toBe('CLEAR_THREATS');
+    expect(dir!.winMethod).toBe('exit');
+    expect(dir!.forbidEarlyEnd).toBe(true);
+    expect(dir!.closeoutTurn).toBeGreaterThanOrEqual(19);
+    expect(dir!.focusTargets.length).toBe(3);
+  });
+
+  it('evaluateDirectiveTransition preserves final foe on routVictoryOnly exit-bonus map to claim +50xN exit EXP', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 14;
+    bs.turnLimit = 30;
+    // Leave only 1 enemy alive on rout+exit-bonus map
+    bs.enemies = [bs.enemies[0]];
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    const intel = {
+      duels: [],
+      exits: [{ officer: 0, x1: 0, y1: 2, x2: 0, y2: 2, teamBonusExp: 50 }],
+      treasures: [],
+      ambushes: [],
+      adjacencyEvents: [],
+      routVictoryOnly: true,
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatBonusExp: 0,
+    };
+    const cur: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Clear enemies before exiting',
+      focusTargets: [15],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 1, 2],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'exit',
+      closeoutTurn: 27,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const trans = evaluateDirectiveTransition(cur, [], bs, ai, intel, 15, 50, 0, false);
+    expect(trans.directive.phase).toBe('CLOSEOUT');
+    expect(trans.directive.winMethod).toBe('exit');
+    expect(trans.directive.keepAliveSlots).toEqual([15]);
+    expect(trans.directive.focusTargets).toEqual([]);
+  });
+
+  it('solveDirectiveTurn blocks premature castle exit on rout+exit map while VIP is healthy, even with 5T rollout at 65% VIP HP', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 4;
+    bs.turnLimit = 30;
+    const intel = {
+      duels: [],
+      exits: [{ officer: 0, x1: 0, y1: 2, x2: 0, y2: 2, teamBonusExp: 50 }],
+      treasures: [],
+      ambushes: [],
+      adjacencyEvents: [],
+      routVictoryOnly: true,
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatBonusExp: 0,
+    };
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Clear enemies for EXP before exiting castle',
+      focusTargets: [15, 16, 17],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 1, 2],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'exit',
+      closeoutTurn: 27,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [
+        0,
+        [
+          {
+            id: 's0_exit',
+            action: { slot: 0, destX: 0, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '이동 (0,2)' },
+            desc: 'thr=0',
+            tags: ['TRIGGERS-EXIT!'],
+            scoreHint: 500,
+          },
+          {
+            id: 's0_fight',
+            action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+            desc: 'thr=50',
+            tags: [],
+            scoreHint: 100,
+          },
+        ],
+      ],
+      [
+        1,
+        [
+          {
+            id: 's1_atk',
+            action: { slot: 1, destX: 3, destY: 2, kind: DirectKind.Attack, id: 0, target: 17, text: '공격' },
+            desc: 'dmg=180 thr=40',
+            tags: [],
+            scoreHint: 250,
+          },
+        ],
+      ],
+      [
+        2,
+        [
+          {
+            id: 's2_atk',
+            action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Attack, id: 0, target: 17, text: '공격' },
+            desc: 'dmg=180 thr=40',
+            tags: ['KILLS'],
+            scoreHint: 350,
+          },
+        ],
+      ],
+    ]);
+    const earlyExitRust: DirectAction[] = [
+      { slot: 0, destX: 0, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '이동 (0,2)' },
+      { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+    const res = solveDirectiveTurn({
+      bs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel,
+      rustActions: earlyExitRust,
+      rustDirectiveActions: earlyExitRust,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [[0, 2]],
+      exitBonus: 50,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 2,
+      verifyFn: (acts) => {
+        const exited = acts.some((a) => a.slot === 0 && a.destX === 0 && a.destY === 2);
+        return mockVerifyOk({
+          triggeredExit: exited,
+          expAvg: exited ? 150 : 48,
+          killsAvg: exited ? 0 : 1,
+          killedEnemySlots: exited ? [] : [17],
+        });
+      },
+      evalRolloutBatchFn: (cands): FiveTurnRolloutMetrics[] =>
+        cands.map((acts) => {
+          const exited = acts.some((a) => a.slot === 0 && a.destX === 0 && a.destY === 2);
+          return exited
+            ? {
+                vipDeadPct: 0,
+                wonPct: 100,
+                wonByExitPct: 100,
+                duelPct: 0,
+                vipMinHpPct: 100,
+                allyHpPct: 100,
+                finalEscapeDist: 0,
+                allyDeathsAvg: 0,
+                expGainAvg: 150,
+                killsAvg: 0,
+                enemyHpRatioAvg: 1.0,
+              }
+            : {
+                vipDeadPct: 0,
+                wonPct: 100,
+                wonByExitPct: 100,
+                duelPct: 0,
+                vipMinHpPct: 65, // Healthy enough (not <35% cliff!) — must NOT trigger cleanExitCorridorEscape!
+                allyHpPct: 82,
+                finalEscapeDist: 2,
+                allyDeathsAvg: 0.0,
+                expGainAvg: 120,
+                killsAvg: 2.0,
+                enemyHpRatioAvg: 0.4,
+              };
+        }),
+    });
+
+    expect(res.solved).toBe(true);
+    expect(res.ver?.triggeredExit).toBe(false);
+    expect(res.actions.some((a) => a.slot === 0 && a.destX === 0 && a.destY === 2)).toBe(false);
+  });
 });

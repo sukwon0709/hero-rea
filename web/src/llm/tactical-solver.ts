@@ -446,8 +446,9 @@ export function buildDefaultDirective(
     ? (bs.enemies.find((e) => e.officer === endingDuel.enemyOfficer)?.slot ?? null)
     : null;
 
+  const hasExits = (intel?.exits?.length ?? 0) > 0 || exitBonus > combatBonus;
   const winMethod: StrategicDirective['winMethod'] =
-    exitBonus > combatBonus && !intel?.routVictoryOnly
+    exitBonus > combatBonus && hasExits
       ? 'exit'
       : endingDuel && duelActorSlot !== null && duelTargetSlot !== null
         ? 'duel'
@@ -458,7 +459,8 @@ export function buildDefaultDirective(
   const chargingBossThreat = isChargingBossDangerous(bs, ai, intel, bossSlot, winMethod);
   // Pick a non-boss mobile enemy as fallback sandbag only if recovery tiles exist and >= 2 enemies exist
   const mobileFoes = bs.enemies.filter((e) => e.slot !== bossSlot);
-  const focusTargets = chargingBossThreat ? bs.enemies.map((e) => e.slot) : mobileFoes.map((e) => e.slot);
+  const focusTargets =
+    intel?.routVictoryOnly || chargingBossThreat ? bs.enemies.map((e) => e.slot) : mobileFoes.map((e) => e.slot);
   const keepAliveSlots =
     bossSlot !== NONE && !intel?.routVictoryOnly && !chargingBossThreat ? [bossSlot] : [];
 
@@ -470,7 +472,9 @@ export function buildDefaultDirective(
     sandbagSlot: null,
     sandbagRecTile: null,
     killPrioritySlots,
-    forbidEarlyEnd: !intel?.routVictoryOnly && !chargingBossThreat && (winMethod === 'exit' || bs.turnLimit - bs.turn >= 5),
+    forbidEarlyEnd:
+      (hasExits && bs.turnLimit - bs.turn >= 5) ||
+      (!intel?.routVictoryOnly && !chargingBossThreat && (winMethod === 'exit' || bs.turnLimit - bs.turn >= 5)),
     allowAmbush: false,
     collectTreasures: true,
     saveConsumables: true,
@@ -502,10 +506,11 @@ export function parseStrategicDirective(
 
   const enemySet = new Set(bs.enemies.map((e) => e.slot));
   const allySet = new Set(bs.ours.map((u) => u.slot));
+  const hasExits = (intel?.exits?.length ?? 0) > 0 || exitBonus > combatBonus;
 
   const validPhases = new Set<BattlePhaseMode>(['CLEAR_THREATS', 'HERD_SANDBAG', 'FARM_CLOCK', 'CLOSEOUT']);
   const phaseRaw = String(obj.phase ?? '').toUpperCase() as BattlePhaseMode;
-  const phase: BattlePhaseMode = validPhases.has(phaseRaw) ? phaseRaw : def.phase;
+  let phase: BattlePhaseMode = validPhases.has(phaseRaw) ? phaseRaw : def.phase;
 
   const parseSlotArr = (val: unknown, allowed: Set<number>): number[] => {
     if (!Array.isArray(val)) return [];
@@ -517,7 +522,7 @@ export function parseStrategicDirective(
     return out;
   };
 
-  const focusTargets = parseSlotArr(obj.focus_targets ?? obj.focusTargets, enemySet);
+  let focusTargets = parseSlotArr(obj.focus_targets ?? obj.focusTargets, enemySet);
   const keepAliveSlots = parseSlotArr(obj.keep_alive_slots ?? obj.keepAliveSlots, enemySet);
   const sandbagRaw = parseSlotNumber(obj.sandbag_slot ?? obj.sandbagSlot);
   const sandbagSlot = sandbagRaw !== null && enemySet.has(sandbagRaw) ? sandbagRaw : null;
@@ -533,14 +538,31 @@ export function parseStrategicDirective(
   const wmRaw = String(obj.win_method ?? obj.winMethod ?? def.winMethod).toLowerCase();
   let winMethod: StrategicDirective['winMethod'] =
     wmRaw === 'exit' || wmRaw === 'duel' || wmRaw === 'boss' || wmRaw === 'rout' ? wmRaw : def.winMethod;
-  // Enforce exit bonus invariant if exitBonus > combatBonus!
-  if (exitBonus > combatBonus && !intel?.routVictoryOnly) winMethod = 'exit';
+  // Enforce exit bonus invariant if exitBonus > combatBonus (even on routVictoryOnly exit maps)!
+  if (exitBonus > combatBonus && hasExits) winMethod = 'exit';
 
   const closeRaw = Number(obj.closeout_turn ?? obj.closeoutTurn ?? obj.target_end_turn);
-  const closeoutTurn =
+  let closeoutTurn =
     Number.isFinite(closeRaw) && closeRaw >= 2
       ? Math.max(2, Math.min(bs.turnLimit, Math.round(closeRaw)))
       : def.closeoutTurn;
+
+  // Guard against overly-timid Turn 1-2 LLM Master Plans rushing VIP straight into a castle/exit
+  // while our squad is healthy and plenty of killable enemies & turns remain!
+  const earlyExitClampEligible =
+    hasExits &&
+    bs.turn <= 1 &&
+    bs.ours.length >= 3 &&
+    bs.enemies.length >= 3 &&
+    bs.turnLimit - bs.turn >= 10;
+  if (earlyExitClampEligible && winMethod === 'exit') {
+    if (phase === 'CLOSEOUT') {
+      phase = 'CLEAR_THREATS';
+      if (focusTargets.length === 0) focusTargets = def.focusTargets;
+    }
+    const minExitCloseout = Math.max(4, Math.min(bs.turnLimit - 2, Math.floor(bs.turnLimit * 0.65)));
+    if (closeoutTurn < minExitCloseout) closeoutTurn = minExitCloseout;
+  }
 
   const duelActorRaw = parseSlotNumber(obj.duel_actor_slot ?? obj.duelActorSlot);
   const duelTargetRaw = parseSlotNumber(obj.duel_target_slot ?? obj.duelTargetSlot);
@@ -555,9 +577,10 @@ export function parseStrategicDirective(
         ? Boolean(obj.forbidEarlyEnd)
         : phase !== 'CLOSEOUT' && def.forbidEarlyEnd;
 
-  // Never force keeping an actively charging boss alive during an overwhelming rush (except exit-bonus maps)!
+  // Never force keeping an actively charging boss alive during an overwhelming rush (except exit-bonus maps),
+  // but keep forbidEarlyEnd enabled on exit-capable maps so VIP still defers early castle escape!
   if (chargingBossThreat) {
-    forbidEarlyEnd = false;
+    if (!hasExits) forbidEarlyEnd = false;
     const bIdx = keepAliveSlots.indexOf(bossSlot);
     if (bIdx >= 0) keepAliveSlots.splice(bIdx, 1);
   } else if (
@@ -568,6 +591,9 @@ export function parseStrategicDirective(
     !keepAliveSlots.includes(bossSlot)
   ) {
     keepAliveSlots.push(bossSlot);
+  }
+  if (earlyExitClampEligible && phase !== 'CLOSEOUT') {
+    forbidEarlyEnd = true;
   }
   if (sandbagSlot !== null && phase !== 'CLOSEOUT' && !keepAliveSlots.includes(sandbagSlot)) {
     keepAliveSlots.push(sandbagSlot);
@@ -632,21 +658,51 @@ export function evaluateDirectiveTransition(
     sandbagSlot: q.sandbagSlot !== null && aliveEnemies.has(q.sandbagSlot) ? q.sandbagSlot : null,
   }));
 
+  const hasExits = (intel?.exits?.length ?? 0) > 0;
+
   // 0) Auto-release charging boss protection: if an actively charging boss approaches our army during a rush,
-  // lift `keepAliveSlots`/`forbidEarlyEnd` in 0ms so our army can kill it instead of getting slaughtered!
+  // lift `keepAliveSlots` in 0ms so our army can kill it instead of getting slaughtered (while keeping early-exit deferral on exit maps!).
   let releasedChargingBossNote: string | undefined;
   if (
     dir.phase !== 'CLOSEOUT' &&
     isChargingBossDangerous(bs, ai, intel, bossSlot, dir.winMethod) &&
-    (dir.keepAliveSlots.includes(bossSlot) || dir.forbidEarlyEnd)
+    (dir.keepAliveSlots.includes(bossSlot) || (!hasExits && dir.forbidEarlyEnd))
   ) {
     dir = {
       ...dir,
       keepAliveSlots: dir.keepAliveSlots.filter((s) => s !== bossSlot),
       focusTargets: dir.focusTargets.includes(bossSlot) ? dir.focusTargets : [...dir.focusTargets, bossSlot],
-      forbidEarlyEnd: false,
+      forbidEarlyEnd: hasExits ? dir.forbidEarlyEnd : false,
     };
     releasedChargingBossNote = `charging boss s${bossSlot} entered combat -> released boss protection`;
+  }
+
+  // 0B) On routVictoryOnly exit-bonus maps (e.g. rout-all OR castle exit with +50/ally bonus),
+  // once all enemies except the final 1 are dead, protect that last enemy and enter exit CLOSEOUT
+  // so VIP claims the +50xN exit bonus instead of accidentally routing the last foe for +0!
+  if (
+    intel?.routVictoryOnly &&
+    hasExits &&
+    exitBonus > combatBonus &&
+    dir.winMethod === 'exit' &&
+    bs.enemies.length === 1 &&
+    remTurns >= 3 &&
+    (dir.phase !== 'CLOSEOUT' || !dir.keepAliveSlots.includes(bs.enemies[0].slot))
+  ) {
+    const lastSlot = bs.enemies[0].slot;
+    return {
+      directive: {
+        ...dir,
+        phase: 'CLOSEOUT',
+        winMethod: 'exit',
+        focusTargets: [],
+        keepAliveSlots: [lastSlot],
+        forbidEarlyEnd: false,
+        summary: `Auto-Closeout: preserve final foe s${lastSlot} and exit for +${exitBonus}xN team bonus`,
+      },
+      remainingQueue: [],
+      autoAdvancedNote: `1 foe left on rout+exit-bonus map -> preserve s${lastSlot} & exit`,
+    };
   }
 
   // 1) Mandatory Closeout Window (0ms auto-transition!)
@@ -709,14 +765,39 @@ export function evaluateDirectiveTransition(
     }
   }
 
-  const hasExits = (intel?.exits?.length ?? 0) > 0;
   const depletedExitPivot =
     hasExits &&
     ((bs.ours.length === 1 && bs.enemies.length >= 2) ||
       (dir.winMethod === 'exit' && bs.ours.length <= 2 && bs.enemies.length >= 2) ||
       (dir.winMethod === 'rout' &&
         ((bs.ours.length <= 2 && bs.enemies.length >= 4) ||
-          (bs.enemies.length >= bs.ours.length * 2 + 2 && remTurns <= 15))));
+          (bs.enemies.length >= bs.ours.length * 2 + 2 && (remTurns <= 10 || bs.ours.length <= 3)))));
+
+  // If a massive new reinforcement wave spawned after an earlier boss CLOSEOUT (e.g. phase-2 ambush wave),
+  // exit stale CLOSEOUT when our squad is healthy and clock is ample (unless exit survival pivot demands escaping).
+  if (
+    dir.phase === 'CLOSEOUT' &&
+    !exitDeadlineUrgent &&
+    !depletedExitPivot &&
+    bs.enemies.length >= 5 &&
+    bs.ours.length >= 4 &&
+    remTurns >= 12 &&
+    nextTurnNum < dir.closeoutTurn &&
+    dir.focusTargets.length === 0
+  ) {
+    const newFocus = bs.enemies.map((e) => e.slot).filter((s) => !dir.keepAliveSlots.includes(s));
+    return {
+      directive: {
+        ...dir,
+        phase: 'CLEAR_THREATS',
+        focusTargets: newFocus,
+        forbidEarlyEnd: hasExits || !intel?.routVictoryOnly,
+        summary: `Reinforcement wave (${bs.enemies.length} foes) -> resume CLEAR_THREATS`,
+      },
+      remainingQueue: remQueue,
+      autoAdvancedNote: `stale CLOSEOUT reset for ${bs.enemies.length} foes -> CLEAR_THREATS`,
+    };
+  }
 
   const enterCloseout =
     (dir.phase !== 'CLOSEOUT' &&
@@ -735,7 +816,9 @@ export function evaluateDirectiveTransition(
     const keepForCloseout =
       effWinMethod === 'exit' && !intel?.routVictoryOnly && bossSlot !== NONE && aliveEnemies.has(bossSlot)
         ? [bossSlot]
-        : [];
+        : effWinMethod === 'exit' && intel?.routVictoryOnly && bs.enemies.length === 1
+          ? [bs.enemies[0].slot]
+          : [];
     const closeFocus = bs.enemies.map((e) => e.slot).filter((s) => !keepForCloseout.includes(s));
     const closeSummary = depletedExitPivot
       ? `Auto-Closeout (exit survival pivot: ${bs.ours.length} vs ${bs.enemies.length}, T${nextTurnNum}/${bs.turnLimit})`
@@ -785,7 +868,7 @@ export function evaluateDirectiveTransition(
               phase: 'FARM_CLOCK',
               sandbagSlot: null,
               keepAliveSlots: !intel?.routVictoryOnly ? [bossSlot] : [],
-              forbidEarlyEnd: !intel?.routVictoryOnly,
+              forbidEarlyEnd: hasExits || !intel?.routVictoryOnly,
               summary: `Auto-pivot to HOLD-boss shuttle farm (${remTurns} turns left)`,
             },
             remainingQueue: remQueue,
@@ -825,7 +908,7 @@ export function evaluateDirectiveTransition(
             phase: 'FARM_CLOCK',
             sandbagSlot: null,
             keepAliveSlots: !intel?.routVictoryOnly ? [bossSlot] : [],
-            forbidEarlyEnd: !intel?.routVictoryOnly,
+            forbidEarlyEnd: hasExits || !intel?.routVictoryOnly,
             summary: `Auto-farm remaining boss s${bossSlot} with recovery shuttle until T${dir.closeoutTurn}`,
           },
           remainingQueue: [],
@@ -995,6 +1078,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     bossSlot,
     vipSlot,
     exitCoords,
+    exitBonus,
+    combatBonus,
     exitDeadlineUrgent,
     unvisitedTreasures,
     priorityOfficers,
@@ -1009,9 +1094,15 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   const duelClock = computeDuelClock(ai, directive, remTurns);
   const duelDeadlineUrgent = Boolean(duelClock?.urgent);
   const isCloseout = directive.phase === 'CLOSEOUT' || remTurns <= 2 || exitDeadlineUrgent || duelDeadlineUrgent;
+  const chargingBossNow = isChargingBossDangerous(bs, ai, intel, bossSlot, directive.winMethod);
   const protectedSet = new Set<number>(directive.keepAliveSlots);
   if (directive.sandbagSlot !== null && !isCloseout) protectedSet.add(directive.sandbagSlot);
-  if (bossSlot !== NONE && !intel?.routVictoryOnly && (directive.winMethod === 'exit' || directive.forbidEarlyEnd)) {
+  if (
+    bossSlot !== NONE &&
+    !intel?.routVictoryOnly &&
+    !chargingBossNow &&
+    (directive.winMethod === 'exit' || directive.forbidEarlyEnd)
+  ) {
     protectedSet.add(bossSlot);
   }
 
@@ -2235,6 +2326,33 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   const survivalFallbacks: { cand: CandidatePlan; ver: SolverVerifySummary }[] = [];
   const rejectSummaries: string[] = [];
 
+  const killableFoesNow = bs.enemies.filter((e) => !protectedSet.has(e.slot)).length;
+  const forbidExitNow =
+    exitCoords.length > 0 &&
+    !isCloseout &&
+    !exitDeadlineUrgent &&
+    ((directive.forbidEarlyEnd && (directive.phase !== 'CLEAR_THREATS' || killableFoesNow > 0)) ||
+      (remTurns >= 6 && killableFoesNow >= 2 && bs.ours.length >= 3));
+  const forbidBossEndNow = directive.forbidEarlyEnd && !isCloseout && !intel?.routVictoryOnly && !chargingBossNow;
+  const vipUnitNow = ai.units[vipSlot];
+  const vipExitMpNow =
+    vipUnitNow && vipUnitNow.status === Status.Field && exitCoords.length > 0
+      ? computeExitMp(ai, vipUnitNow.x, vipUnitNow.y, ai.officers[vipUnitNow.officer].cls, exitCoords)
+      : 999;
+  const vipMovNow =
+    vipUnitNow && vipUnitNow.status === Status.Field
+      ? Math.max(2, movePoints(ai.officers[vipUnitNow.officer], ai.items))
+      : 4;
+  const vipTurnsToExitNow = vipExitMpNow < 500 ? Math.ceil(vipExitMpNow / vipMovNow) : 99;
+  const protectRoutExitLastFoe =
+    Boolean(intel?.routVictoryOnly) &&
+    exitCoords.length > 0 &&
+    exitBonus > combatBonus &&
+    directive.winMethod === 'exit' &&
+    bs.enemies.length === 1 &&
+    vipTurnsToExitNow <= remTurns &&
+    (remTurns >= 2 || vipTurnsToExitNow <= 1);
+
   for (const cand of uniqueCands) {
     const ver = verifyFn(cand.actions);
     // Hard safety & directive compliance gates
@@ -2242,10 +2360,15 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       rejectSummaries.push(`${cand.name}:illegal(${ver.errors[0]?.slice(0, 48) ?? '?'})`);
       continue;
     }
-    const forbidEndNow = directive.forbidEarlyEnd && !isCloseout;
+    const routExitKillsLast =
+      protectRoutExitLastFoe && !ver.triggeredExit && ver.killedEnemySlots.includes(bs.enemies[0].slot);
+    const earlyEndViolation =
+      (forbidExitNow && ver.triggeredExit) ||
+      (forbidBossEndNow && (ver.bossKilledInSim || ver.triggeredEndingDuel));
     const violatesEndRule =
       (directive.winMethod === 'exit' && !intel?.routVictoryOnly && (ver.bossKilledInSim || ver.triggeredEndingDuel)) ||
-      (forbidEndNow && (ver.bossKilledInSim || ver.triggeredEndingDuel || ver.triggeredExit));
+      routExitKillsLast ||
+      earlyEndViolation;
     const violatesAmbush = !directive.allowAmbush && !isCloseout && !exitDeadlineUrgent && ver.triggeredAmbush;
 
     if (ver.vipDeaths > 0 || ver.totalAllyDeaths > 0) {
@@ -2263,11 +2386,14 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       rejectSummaries.push(`${cand.name}:npcBossSteal`);
       continue;
     }
-    if (directive.winMethod === 'exit' && !intel?.routVictoryOnly && (ver.bossKilledInSim || ver.triggeredEndingDuel)) {
+    if ((directive.winMethod === 'exit' && !intel?.routVictoryOnly && (ver.bossKilledInSim || ver.triggeredEndingDuel)) || routExitKillsLast) {
       rejectSummaries.push(`${cand.name}:exitBossKilled`);
+      if (!routExitKillsLast && ver.vipDeaths === 0 && ver.totalAllyDeaths === 0) {
+        survivalFallbacks.push({ cand, ver });
+      }
       continue;
     }
-    if (forbidEndNow && (ver.bossKilledInSim || ver.triggeredEndingDuel || ver.triggeredExit)) {
+    if (earlyEndViolation) {
       rejectSummaries.push(`${cand.name}:earlyEnd`);
       survivalFallbacks.push({ cand, ver });
       continue;
@@ -2578,7 +2704,11 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   const exitCorridorPressured = Boolean(
     bestWin?.r5 &&
       bestWin.r5.wonByExitPct >= 50 &&
-      (bestWin.r5.allyDeathsAvg >= 0.5 || bestWin.r5.vipMinHpPct < 70),
+      (bestWin.r5.vipDeadPct > 0 ||
+        bestWin.r5.vipMinHpPct < 35 ||
+        bestWin.r5.allyDeathsAvg >= 1.5 ||
+        ((isCloseout || exitDeadlineUrgent || bs.enemies.length <= 2) &&
+          (bestWin.r5.allyDeathsAvg >= 0.5 || bestWin.r5.vipMinHpPct < 70))),
   );
   if (
     bestWin?.r5 &&
@@ -2597,14 +2727,20 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       if (fb.ver.vipDeaths > 0 || r5.vipDeadPct > baseR5.vipDeadPct) continue;
       const savesVip = r5.vipDeadPct < baseR5.vipDeadPct;
       const fbEndsEarly =
-        directive.forbidEarlyEnd &&
-        !isCloseout &&
-        (fb.ver.bossKilledInSim || fb.ver.triggeredEndingDuel || fb.ver.triggeredExit);
+        (forbidExitNow && fb.ver.triggeredExit) ||
+        (forbidBossEndNow && (fb.ver.bossKilledInSim || fb.ver.triggeredEndingDuel));
       const cleanExitCorridorEscape =
         exitCorridorPressured &&
         fb.ver.triggeredExit &&
         fb.ver.vipDeaths === 0 &&
         fb.ver.totalAllyDeaths === 0;
+      const cleanCollapseRescue =
+        (baseR5.vipDeadPct > 0 || (baseR5.allyDeathsAvg >= 1.0 && baseR5.wonPct === 0)) &&
+        (fb.ver.bossKilledInSim || fb.ver.triggeredEndingDuel) &&
+        fb.ver.vipDeaths === 0 &&
+        fb.ver.totalAllyDeaths === 0 &&
+        r5.vipDeadPct === 0 &&
+        r5.allyDeathsAvg === 0;
       const strictlyFewer5tDeaths =
         !fbEndsEarly &&
         r5.allyDeathsAvg + 0.75 <= baseR5.allyDeathsAvg &&
@@ -2616,7 +2752,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         r5.vipDeadPct === 0 &&
         r5.allyDeathsAvg <= baseR5.allyDeathsAvg &&
         r5.vipMinHpPct >= Math.min(45, baseR5.vipMinHpPct);
-      if (!savesVip && !strictlyFewer5tDeaths && !winsIn5t && !cleanExitCorridorEscape) continue;
+      if (!savesVip && !strictlyFewer5tDeaths && !winsIn5t && !cleanExitCorridorEscape && !cleanCollapseRescue) continue;
       const ovScore =
         -(r5.vipDeadPct / 100) * 12000 -
         r5.allyDeathsAvg * 2000 -

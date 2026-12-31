@@ -1244,6 +1244,22 @@ pub fn evaluate_rollout(
             .iter()
             .filter(|&&os| node.sim.units[os as usize].status == status::FIELD)
             .count();
+        let killable_foes = (PLAYER_SLOTS..UNIT_SLOTS)
+            .filter(|&es| {
+                if node.sim.units[es].status != status::FIELD {
+                    return false;
+                }
+                let es_u8 = es as u8;
+                let prot_boss = !inp.rout_victory_only
+                    && es_u8 == ctx.boss_slot
+                    && (inp.exit_bonus_exp > inp.combat_bonus_exp || inp.directive.win_method == 1);
+                !prot_boss && !inp.directive.is_keep_alive(es_u8)
+            })
+            .count();
+        let dir_early_exit_defer = node.won_by_early_exit
+            && alive_ours >= 3
+            && killable_foes >= 2
+            && live_rem > (ctx.escape_turns_needed + 4).max(6);
         let suppress_dir_early_end = inp.directive.forbid_early_end()
             && !dir_closeout
             && !escape_committed
@@ -1251,7 +1267,8 @@ pub fn evaluate_rollout(
             && dead_allies == 0.0
             && !(ctx.boss_actively_charging && !node.won_by_early_exit && inp.directive.win_method != 1)
             && live_rem > 4
-            && ((inp.directive.win_method == 1 && !node.won_by_early_exit)
+            && (dir_early_exit_defer
+                || (inp.directive.win_method == 1 && !node.won_by_early_exit)
                 || matches!(inp.directive.phase, 1 | 2));
         if suppress_early_exit || suppress_dir_early_end {
             return -68_000.0;
