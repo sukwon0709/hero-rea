@@ -18,7 +18,7 @@ import {
 } from '../src/engine/battle/types';
 import type { BattleState } from '../src/commander';
 import { DEFAULT_ITEM_LOOKUP } from '../src/planner/types';
-import { extractNnueFeaturesWasm, parityStepWasm, planDirectTurnWasm } from '../src/wasmplanner';
+import { evalCandidatesRolloutWasm, extractNnueFeaturesWasm, parityStepWasm, planDirectTurnWasm } from '../src/wasmplanner';
 
 function makeLearnTable(): Uint8Array {
   const learn = new Uint8Array(TACTIC_COUNT * CLASS_COUNT).fill(0xff);
@@ -266,5 +266,22 @@ describe('Rust/WASM MAIN.EXE Bit-Exact Parity & Planner', () => {
     expect(feats).not.toBeNull();
     expect(feats!.length).toBe(32);
     expect(feats![0]).toBeGreaterThan(0);
+
+    // 5-turn batched Rust WASM rollout: killing enemy s15 vs standing idle
+    const killCand: DirectAction[] = [
+      { slot: 1, destX: 4, destY: 5, kind: DirectKind.Attack, id: 0, target: 15, text: '공격' },
+      { slot: 0, destX: 2, destY: 5, kind: DirectKind.Wait, id: 0, target: NONE, text: '이동' },
+    ];
+    const idleCand: DirectAction[] = [
+      { slot: 1, destX: 1, destY: 5, kind: DirectKind.Wait, id: 0, target: NONE, text: '후퇴' },
+      { slot: 0, destX: 3, destY: 5, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+    const rollouts = evalCandidatesRolloutWasm(bs, terrain, [killCand, idleCand], { allowFarmNow: false }, 5, 2, 0);
+    expect(rollouts).not.toBeNull();
+    expect(rollouts!.length).toBe(2);
+    expect(rollouts![0].wonPct).toBe(100);
+    expect(rollouts![0].vipDeadPct).toBe(0);
+    expect(rollouts![0].killsAvg).toBeGreaterThanOrEqual(1);
+    expect(rollouts![0].vipMinHpPct).toBeGreaterThan(rollouts![1].vipMinHpPct);
   });
 });

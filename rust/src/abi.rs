@@ -8,6 +8,7 @@ use crate::engine::rules::Rng;
 use crate::engine::types::*;
 use crate::planner::context::*;
 use crate::planner::nnue;
+use crate::planner::playout::{run_full_battle_playout, PlayoutMode, PlayoutResult, PlayoutWorkspace};
 use crate::planner::sim::RolloutState;
 
 struct Reader<'a> {
@@ -590,4 +591,225 @@ pub fn extract_nnue_features_from_bytes(inp_bytes: &[u8], out_buf: &mut [u8]) ->
         out_buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     nnue::FEAT_DIM * 4
+}
+
+#[inline]
+fn rollout_continuation_score(r: &PlayoutResult, mode_hint: u8) -> f32 {
+    let mut sc = 0.0f32;
+    if r.vip_dead {
+        sc -= 100_000.0 - (r.vip_dead_turn as f32) * 300.0;
+    }
+    if r.won {
+        sc += match mode_hint {
+            1 => {
+                if r.won_by_early_exit {
+                    55_000.0 - (r.won_turn as f32) * 800.0
+                } else {
+                    20_000.0 - (r.won_turn as f32) * 400.0
+                }
+            }
+            2 => -2_500.0, // Farm mode prefers keeping sandbag/boss alive!
+            3 => 42_000.0 - (r.won_turn as f32) * 800.0,
+            _ => 42_000.0,
+        };
+    }
+    sc -= (r.ally_deaths as f32) * 3_800.0;
+    sc += r.vip_min_hp_ratio * 1_400.0;
+    sc += r.ally_hp_ratio * 650.0;
+    sc += r.weighted_exp * 8.0;
+    sc -= r.enemy_hp_ratio * 1_500.0;
+    if mode_hint == 1 && r.final_escape_dist < 0xffff {
+        sc -= (r.final_escape_dist.min(200) as f32) * 45.0;
+    }
+    if r.duel_triggered && mode_hint != 2 {
+        sc += 900.0;
+    }
+    sc
+}
+
+/// Evaluates a batch of Turn-0 candidate DirectAction lists over `min(horizon, rem_turns)` full turns (default 5 turns:
+/// Turn 0 = candidate, Turns 1..horizon-1 = exact MAIN.EXE enemy AI + full-strength Rust policy)
+/// in ONE zero-overhead WASM call (~3-8ms total for 6 candidates!).
+///
+/// Input `cand_bytes`:
+///   `[horizon:u8, seed_count:u8, mode_hint:u8, cand_count:u8, (n_acts:u8, n_acts * 6B DirectAction)...]`
+/// Output `out_buf` (`cand_count * 28` bytes, little-endian):
+///   `+0: vip_dead_pct(u8), +1: won_pct(u8), +2: won_by_exit_pct(u8), +3: duel_pct(u8),`
+///   `+4: vip_min_hp_pct(u8), +5: ally_hp_pct(u8), +6: final_escape_dist(u16),`
+///   `+8: ally_deaths_avg(f32), +12: exp_gain_avg(f32), +16: kills_avg(f32), +20: enemy_hp_ratio_avg(f32), +24: won_turn_avg(f32)`
+pub fn eval_candidates_rollout(inp_bytes: &[u8], cand_bytes: &[u8], out_buf: &mut [u8]) -> usize {
+    if cand_bytes.len() < 4 {
+        return 0;
+    }
+    let Some(inp) = decode_planner_input(inp_bytes) else {
+        return 0;
+    };
+    let rem_turns = inp.turn_limit.saturating_sub(inp.turn).max(1) as usize;
+    let horizon = (cand_bytes[0] as usize).clamp(1, 10).min(rem_turns);
+    let seed_count = (cand_bytes[1] as usize).clamp(1, 5);
+    let mode_hint = cand_bytes[2];
+    let cand_count = cand_bytes[3] as usize;
+    let needed = cand_count * 28;
+    if cand_count == 0 || out_buf.len() < needed {
+        return 0;
+    }
+
+    let ctx = build_battle_ctx(&inp);
+    let root = RolloutState::from_root(inp.sim.clone(), &ctx);
+    let init_enemies = (PLAYER_SLOTS..UNIT_SLOTS)
+        .filter(|&s| inp.sim.units[s].status == status::FIELD)
+        .count();
+
+    let (mode_a, mode_b) = match mode_hint {
+        1 => (PlayoutMode::EscapeFlank, PlayoutMode::FightThenEscape),
+        2 => (PlayoutMode::SafeFarm, PlayoutMode::Phalanx),
+        3 => (PlayoutMode::BossRush, PlayoutMode::Combat),
+        _ => (PlayoutMode::Combat, PlayoutMode::Defense),
+    };
+
+    const BASE_SEEDS: [u32; 5] = [12345, 54321, 99991, 31337, 77777];
+    let mut sc_buf = AiScratch::new(inp.st.width * inp.st.height);
+    let mut ws = PlayoutWorkspace::new(inp.st.width * inp.st.height);
+    let mut sims_run = 0u32;
+    let mut acts_buf: Vec<DirectAction> = Vec::with_capacity(PLAYER_SLOTS);
+
+    let mut pos = 4usize;
+    let mut out_off = 0usize;
+    for _ in 0..cand_count {
+        if pos >= cand_bytes.len() {
+            return 0;
+        }
+        let n_acts = cand_bytes[pos] as usize;
+        pos += 1;
+        if pos + n_acts * 6 > cand_bytes.len() {
+            return 0;
+        }
+        acts_buf.clear();
+        for i in 0..n_acts {
+            let o = pos + i * 6;
+            let kind = match cand_bytes[o + 3] {
+                0 => DirectKind::Wait,
+                1 => DirectKind::Attack,
+                2 => DirectKind::Tactic,
+                3 => DirectKind::Item,
+                4 => DirectKind::Pass,
+                _ => DirectKind::Auto,
+            };
+            acts_buf.push(DirectAction {
+                slot: cand_bytes[o],
+                dest_x: cand_bytes[o + 1],
+                dest_y: cand_bytes[o + 2],
+                kind,
+                id: cand_bytes[o + 4],
+                target: cand_bytes[o + 5],
+            });
+        }
+        pos += n_acts * 6;
+
+        let mut vip_dead_cnt = 0u32;
+        let mut won_cnt = 0u32;
+        let mut won_exit_cnt = 0u32;
+        let mut duel_cnt = 0u32;
+        let mut worst_vip_hp = 1.0f32;
+        let mut ally_hp_sum = 0.0f32;
+        let mut esc_dist_sum = 0u32;
+        let mut esc_dist_cnt = 0u32;
+        let mut ally_deaths_sum = 0.0f32;
+        let mut exp_sum = 0.0f32;
+        let mut kills_sum = 0.0f32;
+        let mut foe_hp_sum = 0.0f32;
+        let mut won_turn_sum = 0.0f32;
+
+        for si in 0..seed_count {
+            let seed = BASE_SEEDS[si].wrapping_add((inp.turn as u32).wrapping_mul(997));
+            let r_a = run_full_battle_playout(
+                &root,
+                Some(&acts_buf),
+                &inp,
+                &ctx,
+                mode_a,
+                horizon,
+                seed,
+                &mut sc_buf,
+                &mut ws,
+                &mut sims_run,
+            );
+            let best_r = if r_a.won
+                && r_a.won_turn <= 1
+                && !r_a.vip_dead
+                && r_a.ally_deaths == 0
+                && (mode_hint != 1 || r_a.won_by_early_exit)
+            {
+                r_a
+            } else {
+                let r_b = run_full_battle_playout(
+                    &root,
+                    Some(&acts_buf),
+                    &inp,
+                    &ctx,
+                    mode_b,
+                    horizon,
+                    seed,
+                    &mut sc_buf,
+                    &mut ws,
+                    &mut sims_run,
+                );
+                if rollout_continuation_score(&r_b, mode_hint) > rollout_continuation_score(&r_a, mode_hint) {
+                    r_b
+                } else {
+                    r_a
+                }
+            };
+
+            if best_r.vip_dead {
+                vip_dead_cnt += 1;
+            }
+            if best_r.won {
+                won_cnt += 1;
+                won_turn_sum += (best_r.won_turn as f32).max(1.0);
+            } else {
+                won_turn_sum += (horizon + 1) as f32;
+            }
+            if best_r.won_by_early_exit {
+                won_exit_cnt += 1;
+            }
+            if best_r.duel_triggered {
+                duel_cnt += 1;
+            }
+            if best_r.vip_min_hp_ratio < worst_vip_hp {
+                worst_vip_hp = best_r.vip_min_hp_ratio;
+            }
+            ally_hp_sum += best_r.ally_hp_ratio;
+            if best_r.final_escape_dist < 0xffff {
+                esc_dist_sum += best_r.final_escape_dist as u32;
+                esc_dist_cnt += 1;
+            }
+            ally_deaths_sum += best_r.ally_deaths as f32;
+            exp_sum += best_r.weighted_exp;
+            kills_sum += init_enemies.saturating_sub(best_r.enemies_left) as f32;
+            foe_hp_sum += best_r.enemy_hp_ratio;
+        }
+
+        let denom = seed_count as f32;
+        out_buf[out_off] = ((vip_dead_cnt * 100) / (seed_count as u32)).min(100) as u8;
+        out_buf[out_off + 1] = ((won_cnt * 100) / (seed_count as u32)).min(100) as u8;
+        out_buf[out_off + 2] = ((won_exit_cnt * 100) / (seed_count as u32)).min(100) as u8;
+        out_buf[out_off + 3] = ((duel_cnt * 100) / (seed_count as u32)).min(100) as u8;
+        out_buf[out_off + 4] = (worst_vip_hp.clamp(0.0, 1.0) * 100.0).round() as u8;
+        out_buf[out_off + 5] = ((ally_hp_sum / denom).clamp(0.0, 1.0) * 100.0).round() as u8;
+        let avg_esc: u16 = if esc_dist_cnt > 0 {
+            (esc_dist_sum / esc_dist_cnt).min(0xfffe) as u16
+        } else {
+            0xffff
+        };
+        out_buf[out_off + 6..out_off + 8].copy_from_slice(&avg_esc.to_le_bytes());
+        out_buf[out_off + 8..out_off + 12].copy_from_slice(&(ally_deaths_sum / denom).to_le_bytes());
+        out_buf[out_off + 12..out_off + 16].copy_from_slice(&(exp_sum / denom).to_le_bytes());
+        out_buf[out_off + 16..out_off + 20].copy_from_slice(&(kills_sum / denom).to_le_bytes());
+        out_buf[out_off + 20..out_off + 24].copy_from_slice(&(foe_hp_sum / denom).to_le_bytes());
+        out_buf[out_off + 24..out_off + 28].copy_from_slice(&(won_turn_sum / denom).to_le_bytes());
+        out_off += 28;
+    }
+
+    out_off
 }

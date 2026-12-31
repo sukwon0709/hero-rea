@@ -62,6 +62,21 @@ pub unsafe extern "C" fn extract_nnue_features_abi(
     abi::extract_nnue_features_from_bytes(in_slice, out_slice)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn eval_candidates_rollout_abi(
+    in_ptr: *const u8,
+    in_len: usize,
+    cand_ptr: *const u8,
+    cand_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let in_slice = slice::from_raw_parts(in_ptr, in_len);
+    let cand_slice = slice::from_raw_parts(cand_ptr, cand_len);
+    let out_slice = slice::from_raw_parts_mut(out_ptr, out_cap);
+    abi::eval_candidates_rollout(in_slice, cand_slice, out_slice)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::engine::ai::{ai_take_turn, execute_direct_unit, AiScratch};

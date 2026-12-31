@@ -17,8 +17,10 @@ import {
   computeDuelClock,
   computeTerrainBfsDist,
   evaluateDirectiveTransition,
+  isChargingBossDangerous,
   parseStrategicDirective,
   solveDirectiveTurn,
+  type FiveTurnRolloutMetrics,
   type SolverMenuEntry,
   type SolverVerifySummary,
   type StrategicDirective,
@@ -927,6 +929,322 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
     expect(s1Act.destY).toBe(1);
     expect(res.ver?.triggeredEndingDuel).toBe(true);
   });
+
+  it('uses 5-turn rollout evaluation to reject a 1-turn-safe / 5-turn-death-trap candidate even when it has higher Turn-0 EXP', () => {
+    const { bs, ai } = makeFixture();
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Survive heavy rush with 5-turn lookahead',
+      focusTargets: [17, 16],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 2, 1],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 28,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+
+    // s1 has a greedy attack on s17 (+25 EXP on Turn 0, 0 Turn-0 deaths, but 5-turn rollout shows 2 ally deaths!)
+    // vs a safe cohesive hold (0 Turn-0 EXP, 0 deaths over 5 turns!)
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [0, [{ id: 's0_w', action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,2) thr=0', tags: [], scoreHint: 10 }]],
+      [
+        1,
+        [
+          { id: 's1_atk', action: { slot: 1, destX: 3, destY: 2, kind: DirectKind.Attack, id: 0, target: 17, text: '보병대 공격' }, desc: 'ATK s17 from (3,2) -> dmg=180, cnt=0, exp=+25, thr=0', tags: [], scoreHint: 90 },
+          { id: 's1_hold', action: { slot: 1, destX: 2, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기 (2,1)' }, desc: 'MOVE (2,1) thr=0', tags: [], scoreHint: 20 },
+        ],
+      ],
+      [2, [{ id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 }]],
+    ]);
+
+    const rustHold: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 2, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기 (2,1)' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+
+    const res = solveDirectiveTurn({
+      bs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: null,
+      rustActions: rustHold,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: (acts) => {
+        const greedy = acts.some((a) => a.slot === 1 && a.kind === DirectKind.Attack);
+        return mockVerifyOk({
+          expAvg: greedy ? 25 : 0,
+          killsAvg: 0,
+          killedEnemySlots: [],
+        });
+      },
+      evalRolloutBatchFn: (cands): FiveTurnRolloutMetrics[] =>
+        cands.map((acts) => {
+          const greedy = acts.some((a) => a.slot === 1 && a.kind === DirectKind.Attack);
+          return greedy
+            ? {
+                vipDeadPct: 0,
+                wonPct: 0,
+                wonByExitPct: 0,
+                duelPct: 0,
+                vipMinHpPct: 45,
+                allyHpPct: 35,
+                finalEscapeDist: 0xffff,
+                allyDeathsAvg: 2.0, // Trap kills 2 allies over next 5 turns!
+                expGainAvg: 40,
+                killsAvg: 1.0,
+                enemyHpRatioAvg: 0.75,
+              }
+            : {
+                vipDeadPct: 0,
+                wonPct: 0,
+                wonByExitPct: 0,
+                duelPct: 0,
+                vipMinHpPct: 95,
+                allyHpPct: 90,
+                finalEscapeDist: 0xffff,
+                allyDeathsAvg: 0.0, // Clean 0-death 5-turn trajectory!
+                expGainAvg: 90,
+                killsAvg: 2.0,
+                enemyHpRatioAvg: 0.35,
+              };
+        }),
+    });
+
+    expect(res.solved).toBe(true);
+    const s1Act = res.actions.find((a) => a.slot === 1)!;
+    // Must pick safe 5-turn hold (2,1) over Turn-0 +25 EXP trap!
+    expect(s1Act.kind).toBe(DirectKind.Wait);
+    expect(s1Act.destX).toBe(2);
+    expect(s1Act.destY).toBe(1);
+    expect(res.reasoning).toContain('[5T:');
+  });
+
+  it('auto-releases actively charging boss from keepAliveSlots while keeping passive HOLD boss protected', () => {
+    const { bs, ai } = makeFixture();
+    // Passive HOLD boss s15@(6,1): MUST remain protected!
+    ai.units[15].mode = AiMode.Hold;
+    expect(isChargingBossDangerous(bs, ai, null, 15, 'boss')).toBe(false);
+    const passiveDir = parseStrategicDirective(
+      { phase: 'CLEAR_THREATS', focus_targets: [17], keep_alive_slots: [15], forbid_early_end: true, win_method: 'boss' },
+      bs,
+      ai,
+      null,
+      15,
+      0,
+      0,
+      0,
+    );
+    expect(passiveDir!.keepAliveSlots).toContain(15);
+    expect(passiveDir!.forbidEarlyEnd).toBe(true);
+
+    // Actively charging boss s15@(6,1) within approach range: MUST auto-release so army can kill it!
+    ai.units[15].mode = AiMode.AttackNearest;
+    expect(isChargingBossDangerous(bs, ai, null, 15, 'boss')).toBe(true);
+    const chargingDir = parseStrategicDirective(
+      { phase: 'CLEAR_THREATS', focus_targets: [17], keep_alive_slots: [15], forbid_early_end: true, win_method: 'boss' },
+      bs,
+      ai,
+      null,
+      15,
+      0,
+      0,
+      0,
+    );
+    expect(chargingDir!.keepAliveSlots).not.toContain(15);
+    expect(chargingDir!.forbidEarlyEnd).toBe(false);
+
+    // Transition also auto-releases if boss switches from HOLD -> AttackNearest mid-battle!
+    const trans = evaluateDirectiveTransition(passiveDir!, [], bs, ai, null, 15, 0, 0, false);
+    expect(trans.directive.keepAliveSlots).not.toContain(15);
+    expect(trans.directive.forbidEarlyEnd).toBe(false);
+    expect(trans.autoAdvancedNote).toContain('charging boss');
+  });
+
+  it('keeps EVADE-HEAL cohesive around VIP instead of scattering into opposite map corners', () => {
+    const { bs, ai } = makeFixture();
+    // VIP s0 at (2,2); s1 has two thr=0 wait options: cohesive (2,1) next to VIP vs scattered corner (7,5)
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Cohesive evade check',
+      focusTargets: [17],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 2, 1],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 28,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [0, [{ id: 's0_w', action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,2) thr=0', tags: [], scoreHint: 10 }]],
+      [
+        1,
+        [
+          { id: 's1_far', action: { slot: 1, destX: 7, destY: 5, kind: DirectKind.Wait, id: 0, target: NONE, text: '구석 도주' }, desc: 'MOVE (7,5) thr=0', tags: [], scoreHint: 10 },
+          { id: 's1_near', action: { slot: 1, destX: 2, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '유비 호위' }, desc: 'MOVE (2,1) thr=0', tags: [], scoreHint: 10 },
+        ],
+      ],
+      [2, [{ id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 }]],
+    ]);
+
+    const res = solveDirectiveTurn({
+      bs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: null,
+      rustActions: [],
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: () => mockVerifyOk({ expAvg: 0, killsAvg: 0, killedEnemySlots: [] }),
+    });
+
+    expect(res.solved).toBe(true);
+    const s1Act = res.actions.find((a) => a.slot === 1)!;
+    // Must stay cohesive near VIP (2,1), NOT scatter to (7,5)!
+    expect(s1Act.destX).toBe(2);
+    expect(s1Act.destY).toBe(1);
+  });
+
+  it('promotes a 5-turn winning fighting fallback over a Turn-0 0-death retreat that collapses over 5 turns', () => {
+    const { bs, ai } = makeFixture();
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Break out of encirclement instead of retreating into wall',
+      focusTargets: [17, 16, 15],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 2, 1],
+      forbidEarlyEnd: false,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 28,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [0, [{ id: 's0_w', action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,2) thr=0', tags: [], scoreHint: 10 }]],
+      [
+        1,
+        [
+          { id: 's1_fight', action: { slot: 1, destX: 3, destY: 2, kind: DirectKind.Attack, id: 0, target: 17, text: '보병대 공격' }, desc: 'ATK s17 from (3,2) -> dmg=220, cnt=0, exp=+25, thr=220', tags: [], scoreHint: 85 },
+          { id: 's1_flee', action: { slot: 1, destX: 0, destY: 0, kind: DirectKind.Wait, id: 0, target: NONE, text: '구석 후퇴' }, desc: 'MOVE (0,0) thr=0', tags: [], scoreHint: 20 },
+        ],
+      ],
+      [2, [{ id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 }]],
+    ]);
+
+    const rustFight: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 3, destY: 2, kind: DirectKind.Attack, id: 0, target: 17, text: '보병대 공격' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+
+    const res = solveDirectiveTurn({
+      bs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: null,
+      rustActions: rustFight,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: (acts) => {
+        const fighting = acts.some((a) => a.slot === 1 && a.kind === DirectKind.Attack);
+        // Turn-0: fleeing has 0 deaths; fighting risks 1 non-VIP death (s2) -> enters survivalFallbacks
+        return mockVerifyOk({
+          allyDeaths: fighting ? [{ slot: 2, name: '장비', deaths: 5 }] : [],
+          totalAllyDeaths: fighting ? 5 : 0,
+          expAvg: fighting ? 25 : 0,
+          killsAvg: fighting ? 1 : 0,
+          killedEnemySlots: fighting ? [17] : [],
+        });
+      },
+      evalRolloutBatchFn: (cands): FiveTurnRolloutMetrics[] =>
+        cands.map((acts) => {
+          const fighting = acts.some((a) => a.slot === 1 && a.kind === DirectKind.Attack);
+          return fighting
+            ? {
+                vipDeadPct: 0,
+                wonPct: 100,
+                wonByExitPct: 0,
+                duelPct: 0,
+                vipMinHpPct: 85,
+                allyHpPct: 70,
+                finalEscapeDist: 0xffff,
+                allyDeathsAvg: 1.0, // Fighting loses 1 ally on Turn 0, then wins cleanly!
+                expGainAvg: 180,
+                killsAvg: 5.0,
+                enemyHpRatioAvg: 0.1,
+              }
+            : {
+                vipDeadPct: 0,
+                wonPct: 0,
+                wonByExitPct: 0,
+                duelPct: 0,
+                vipMinHpPct: 20, // Corner retreat collapses over 5 turns!
+                allyHpPct: 15,
+                finalEscapeDist: 0xffff,
+                allyDeathsAvg: 4.0,
+                expGainAvg: 10,
+                killsAvg: 0.5,
+                enemyHpRatioAvg: 0.9,
+              };
+        }),
+    });
+
+    expect(res.solved).toBe(true);
+    const s1Act = res.actions.find((a) => a.slot === 1)!;
+    // Must promote the 5-turn winning fighting fallback over the Turn-0 0-death corner retreat!
+    expect(s1Act.kind).toBe(DirectKind.Attack);
+    expect(s1Act.target).toBe(17);
+    expect(res.reasoning).toContain('5T-OVERRIDE');
+  });
 });
-
-
