@@ -154,6 +154,7 @@ mod tests {
             ambushes: vec![],
             turn_reinforcements: vec![],
             exp_weights: [1.0; PLAYER_SLOTS],
+            directive: LlmDirective::default(),
             st,
             sim,
         };
@@ -263,6 +264,7 @@ mod tests {
             }],
             turn_reinforcements: vec![],
             exp_weights: [1.0; PLAYER_SLOTS],
+            directive: LlmDirective::default(),
             st,
             sim,
         };
@@ -442,6 +444,7 @@ mod tests {
             ambushes: vec![],
             turn_reinforcements: vec![],
             exp_weights: [1.0; PLAYER_SLOTS],
+            directive: LlmDirective::default(),
             st,
             sim,
         };
@@ -600,6 +603,7 @@ mod tests {
             }],
             turn_reinforcements: vec![],
             exp_weights: [1.0; PLAYER_SLOTS],
+            directive: LlmDirective::default(),
             st: st.clone(),
             sim: sim.clone(),
         };
@@ -637,4 +641,92 @@ mod tests {
         );
         assert_eq!(t1_s.won_turn, 1, "survive_victory_turn=2 must win when Turn 1 completes with VIP alive");
     }
+
+    #[test]
+    fn test_llm_directive_steers_coordinate_ascent() {
+        let w = 8usize;
+        let h = 6usize;
+        let st = StaticData {
+            width: w,
+            height: h,
+            terrain: vec![0u8; w * h],
+            learn: vec![0xff; TACTIC_COUNT * CLASS_COUNT],
+            items: [ItemInfo::default(); 256],
+            officer_ids: vec![0, 1, 200, 201],
+            controllable_mask: 0b11,
+            closeup: false,
+        };
+        let mut units = core::array::from_fn(|i| Unit::empty(i as u8));
+        let mut o0 = make_off(0, 10, 85, 80, 80); // VIP
+        let mut o1 = make_off(6, 12, 95, 95, 70); // Cav attacker
+        let mut o15 = make_off(0, 8, 55, 50, 50); // Held boss (100 HP — 1-shottable!)
+        let mut o16 = make_off(0, 8, 55, 50, 50); // Focus target (100 HP — 1-shottable!)
+        o0.hp = 650;
+        o1.hp = 850;
+        o15.hp = 100;
+        o16.hp = 100;
+        let officers = vec![o0, o1, o15, o16];
+        units[0] = Unit { officer: 0, slot: 0, x: 1, y: 2, status: status::FIELD, mode: ai_mode::PLAYER, ..Unit::empty(0) };
+        units[1] = Unit { officer: 1, slot: 1, x: 3, y: 2, status: status::FIELD, mode: ai_mode::PLAYER, ..Unit::empty(1) };
+        units[15] = Unit { officer: 2, slot: 15, x: 4, y: 2, status: status::FIELD, mode: ai_mode::HOLD, ..Unit::empty(15) };
+        units[16] = Unit { officer: 3, slot: 16, x: 3, y: 3, status: status::FIELD, mode: ai_mode::HOLD, ..Unit::empty(16) };
+        let mut sim = SimState {
+            units,
+            officers,
+            unit_at: vec![NONE; w * h],
+            rng: Rng::new(77),
+            weather: 0,
+            terrain_overrides: Vec::new(),
+        };
+        sim.rebuild_unit_map(&st);
+
+        // Directive: FARM_CLOCK/HERD with keep_alive=[s15(boss)] + focus=[s16] + forbid_early_end!
+        let mut dir = LlmDirective::default();
+        dir.active = true;
+        dir.phase = 1; // HERD_SANDBAG / keep boss alive
+        dir.win_method = 3;
+        dir.flags = 1 | 8; // forbid_early_end | save_consumables
+        dir.closeout_turn = 18;
+        dir.sandbag_slot = 15;
+        dir.focus_mask = 1u32 << (16 - PLAYER_SLOTS);
+        dir.keep_alive_mask = 1u32 << (15 - PLAYER_SLOTS);
+        dir.kill_prio_rank[1] = 0;
+
+        let inp = PlannerInput {
+            map_id: 2,
+            turn: 2,
+            turn_limit: 20,
+            leader_slot: 0,
+            boss_slot: 15,
+            preferred_victory: 0,
+            rout_victory_only: false,
+            any_ally_exit: false,
+            exit_actor_mask: 0,
+            has_multiple_victory: false,
+            allow_farm_now: true,
+            exit_bonus_exp: 0,
+            combat_bonus_exp: 0,
+            survive_victory_turn: 0,
+            npc_exits: vec![],
+            vip_officer_ids: vec![0],
+            escape_coords: vec![],
+            duels: vec![],
+            treasures: vec![],
+            ambushes: vec![],
+            turn_reinforcements: vec![],
+            exp_weights: [1.0; PLAYER_SLOTS],
+            directive: dir,
+            st,
+            sim,
+        };
+        let out = plan_direct_turn(&inp);
+        assert_eq!(out.actions.len(), 2);
+        // Must NOT prematurely kill protected keep_alive boss s15!
+        let killed_boss = out.actions.iter().any(|a| a.kind == DirectKind::Attack && a.target == 15);
+        assert!(!killed_boss, "Directive keep_alive + forbid_early_end must spare boss s15! got: {:?}", out.actions);
+        // Should focus-fire focus_mask target s16!
+        let hit_focus = out.actions.iter().any(|a| a.kind == DirectKind::Attack && a.target == 16);
+        assert!(hit_focus, "Directive focus_mask should steer attacker onto s16! got: {:?}", out.actions);
+    }
 }
+

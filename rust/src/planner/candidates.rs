@@ -89,6 +89,7 @@ pub struct UnitGenCtx<'a> {
     pub focus_slot: u8,
     pub vip_threateners: &'a [u8],
     pub role_plan: &'a SquadRolePlan,
+    pub sim_turn_offset: u16,
 }
 
 /// Computes diverse top-K legal candidate actions for `slot` under `style`.
@@ -610,7 +611,8 @@ pub fn generate_unit_candidates(
             ) <= 2
         });
     let is_exit_hold_farm = uctx.specialist_mode == 9;
-    let live_rem_turns = ctx.rem_turns;
+    let live_turn_1 = inp.turn.saturating_add(1).saturating_add(uctx.sim_turn_offset);
+    let live_rem_turns = (ctx.rem_turns - (uctx.sim_turn_offset as i32)).max(1);
     let suppress_exit_tile = !is_exit_hold_farm
         && !is_escape
         && inp.preferred_victory != 1
@@ -798,7 +800,8 @@ pub fn generate_unit_candidates(
     for &(tx, ty) in &tiles {
         let tidx = ty * st.width + tx;
         if ctx.escape_cells[tidx] {
-            if !can_exit && is_escape && inp.escape_coords.len() <= 2 {
+            let vip_near_exit = uctx.vip_pos.map_or(false, |(vx, vy)| manhattan(vx, vy, tx, ty) <= 6);
+            if !can_exit && inp.escape_coords.len() <= 2 && (is_escape || vip_near_exit) {
                 continue;
             }
             if can_exit && (suppress_exit_tile || hold_exit_soft) {
@@ -2409,7 +2412,38 @@ pub fn generate_unit_candidates(
         }
 
         // Common movement score on ONE apples-to-apples scale!
-        let move_sc = pos_sc + (prog as f32) * prog_mult + role_pull + rec_pull + switch_pull + vip_pos_adj + rescue_pull;
+        let mut dir_move_adj = 0.0f32;
+        let dir_closeout = inp.directive.is_closeout(live_turn_1);
+        if inp.directive.active {
+            let dir = &inp.directive;
+            if !dir_closeout && dir.phase == 1 && dir.sandbag_rec_x != NONE && dir.sandbag_rec_y != NONE {
+                if tx == dir.sandbag_rec_x as usize && ty == dir.sandbag_rec_y as usize {
+                    dir_move_adj -= 850.0; // Keep sandbag recovery tile open during HERD_SANDBAG!
+                }
+            }
+            if dir_closeout
+                && dir.win_method == 2
+                && slot == dir.duel_actor_slot
+                && dir.duel_target_slot != NONE
+                && (dir.duel_target_slot as usize) < UNIT_SLOTS
+                && sim.units[dir.duel_target_slot as usize].status == status::FIELD
+            {
+                let tu = &sim.units[dir.duel_target_slot as usize];
+                let d0 = manhattan(u.x as usize, u.y as usize, tu.x as usize, tu.y as usize) as i32;
+                let d1 = manhattan(tx, ty, tu.x as usize, tu.y as usize) as i32;
+                dir_move_adj += ((d0 - d1).clamp(-4, 10) as f32) * 420.0;
+            } else if !dir_closeout
+                && uctx.sim_turn_offset <= 2
+                && dir.phase == 0
+                && dir.advance_anchor_x != NONE
+                && dir.advance_anchor_y != NONE
+            {
+                let d0 = manhattan(u.x as usize, u.y as usize, dir.advance_anchor_x as usize, dir.advance_anchor_y as usize) as i32;
+                let d1 = manhattan(tx, ty, dir.advance_anchor_x as usize, dir.advance_anchor_y as usize) as i32;
+                dir_move_adj += ((d0 - d1).clamp(-4, 6) as f32) * 65.0;
+            }
+        }
+        let move_sc = pos_sc + (prog as f32) * prog_mult + role_pull + rec_pull + switch_pull + vip_pos_adj + rescue_pull + dir_move_adj;
 
         // --- Category 0: SPECIAL OBJECTIVES (Exit, Duel/Defection, Switch, Treasure) ---
         if can_exit && ctx.escape_cells[tidx] && !suppress_exit_tile {
@@ -2452,7 +2486,16 @@ pub fn generate_unit_candidates(
                 && !inp.escape_coords.is_empty()
                 && live_rem_turns > 3
                 && !vip_live_threatened;
-            defer_exit_duel || (spare_sb && (d.ends_battle || (d.is_defect && alive_enemies.len() <= 2)))
+            let defer_dir_duel = inp.directive.forbid_early_end()
+                && !dir_closeout
+                && !is_boss_strike
+                && !is_escape
+                && !is_special_win
+                && d.ends_battle
+                && !vip_live_threatened
+                && live_rem_turns > 3
+                && !(ctx.boss_actively_charging && inp.directive.win_method != 1);
+            defer_exit_duel || defer_dir_duel || (spare_sb && (d.ends_battle || (d.is_defect && alive_enemies.len() <= 2)))
         });
         if triggers_suppressed_duel && tiles.len() > 1 {
             continue;
@@ -2644,6 +2687,29 @@ pub fn generate_unit_candidates(
                 } else {
                     sb_hp_floor
                 };
+                let live_ours_cnt = ctx
+                    .tracked_ours
+                    .iter()
+                    .filter(|&&os| sim.units[os as usize].status == status::FIELD)
+                    .count();
+                let dir_keep_alive = inp.directive.active
+                    && !dir_closeout
+                    && !is_boss_strike
+                    && !is_escape
+                    && inp.directive.is_keep_alive(es)
+                    && !(ctx.boss_actively_charging
+                        && es == ctx.boss_slot
+                        && (inp.directive.win_method != 1 || uctx.vip_hp_ratio < 0.60 || live_ours_cnt <= 2))
+                    && !boss_blocking_sole_exit
+                    && !boss_threatens_crit_vip
+                    && live_rem_turns > 3;
+                if dir_keep_alive
+                    && (kills
+                        || crit_dmg >= eo.hp as u32
+                        || (inp.directive.forbid_early_end() && es == ctx.boss_slot && eo.hp.saturating_sub(dmg) < 140))
+                {
+                    continue;
+                }
                 if (protected_sb || spare_boss_for_exit)
                     && (kills
                         || crit_dmg >= eo.hp as u32
@@ -2850,6 +2916,16 @@ pub fn generate_unit_candidates(
                         }
                     } else if !kills && foe_on_rec && !is_farm && (dmg as f32) < eo_mhp * 0.22 && (eu.flags & unit_flag::CONFUSED) == 0 {
                         sc -= 420.0; // Avoid wasted solo pokes completely erased by +20% recovery terrain regen!
+                    }
+                    if inp.directive.is_focus(es) {
+                        sc += if kills { 1_100.0 } else { 750.0 };
+                    }
+                    if !dir_closeout
+                        && inp.directive.is_keep_alive(es)
+                        && !(ctx.boss_actively_charging && es == ctx.boss_slot && inp.directive.win_method != 1)
+                        && kills
+                    {
+                        sc -= 4_800.0;
                     }
                     if eo.cls == CLASS_BAND || eo.cls == CLASS_SUPPLY || eo.cls == CLASS_SORCERER {
                         sc += 340.0;
@@ -3248,6 +3324,25 @@ pub fn generate_unit_candidates(
                     if spare_boss_for_exit && (kills || (eo.hp as i32) - est_dmg * 3 / 2 < 260) {
                         continue;
                     }
+                    let live_ours_cnt_t = ctx
+                        .tracked_ours
+                        .iter()
+                        .filter(|&&os| sim.units[os as usize].status == status::FIELD)
+                        .count();
+                    let dir_keep_alive_t = inp.directive.active
+                        && !dir_closeout
+                        && !is_boss_strike
+                        && !is_escape
+                        && inp.directive.is_keep_alive(es)
+                        && !(ctx.boss_actively_charging
+                            && es == ctx.boss_slot
+                            && (inp.directive.win_method != 1 || uctx.vip_hp_ratio < 0.60 || live_ours_cnt_t <= 2))
+                        && !boss_blocking_sole_exit
+                        && !boss_threatens_crit_vip
+                        && live_rem_turns > 3;
+                    if dir_keep_alive_t && (kills || (eo.hp as i32) - est_dmg * 3 / 2 < 140) {
+                        continue;
+                    }
                     let duel_kill_protected = ctx.rem_turns >= 4
                         && !is_boss_strike
                         && !is_escape
@@ -3323,6 +3418,16 @@ pub fn generate_unit_candidates(
                             }
                         } else if !kills && foe_on_rec && !is_farm && (est_dmg as f32) < eo_mhp * 0.22 && (eu.flags & unit_flag::CONFUSED) == 0 {
                             sc -= 360.0;
+                        }
+                        if inp.directive.is_focus(es) {
+                            sc += if kills { 950.0 } else { 650.0 };
+                        }
+                        if !dir_closeout
+                            && inp.directive.is_keep_alive(es)
+                            && !(ctx.boss_actively_charging && es == ctx.boss_slot && inp.directive.win_method != 1)
+                            && kills
+                        {
+                            sc -= 4_800.0;
                         }
                         let is_on_exit_tile_t = ctx.escape_reachable
                             && !inp.escape_coords.is_empty()
@@ -4780,8 +4885,37 @@ pub fn generate_seed_plan_full(
     triggered_switch_mask: u32,
     spare_sandbag: bool,
 ) -> Vec<DirectAction> {
+    generate_seed_plan_full_at_step(
+        inp,
+        base_sim,
+        ctx,
+        style,
+        sc_buf,
+        flank_escape,
+        esc_side,
+        triggered_switch_mask,
+        spare_sandbag,
+        0,
+    )
+}
+
+/// Full-state seed plan generator at simulated playout turn offset `sim_turn_offset` (0 at root turn).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_seed_plan_full_at_step(
+    inp: &PlannerInput,
+    base_sim: &SimState,
+    ctx: &BattleCtx,
+    style: PolicyStyle,
+    sc_buf: &mut AiScratch,
+    flank_escape: bool,
+    esc_side: i8,
+    triggered_switch_mask: u32,
+    spare_sandbag: bool,
+    sim_turn_offset: u16,
+) -> Vec<DirectAction> {
     if esc_side == 12 {
-        return crate::planner::farm::generate_rec_shuttle_turn(inp, base_sim, ctx, ctx.rem_turns, true);
+        let live_rem = (ctx.rem_turns - (sim_turn_offset as i32)).max(1);
+        return crate::planner::farm::generate_rec_shuttle_turn(inp, base_sim, ctx, live_rem, true);
     }
     let st = &inp.st;
     let mut sim = base_sim.clone();
@@ -5656,7 +5790,12 @@ pub fn generate_seed_plan_full(
             vip_pos = Some((lu.x as usize, lu.y as usize));
             vip_hp_ratio = (lo.hp as f32) / (max_hp(lo).max(1) as f32);
         }
-        let focus_slot = if role_plan.focus_target != NONE
+        let dir_focus = inp.directive.first_alive_focus(&sim);
+        let focus_slot = if dir_focus != NONE
+            && !(spare_sandbag && (dir_focus == ctx.sandbag_slot || (!inp.rout_victory_only && dir_focus == ctx.boss_slot)))
+        {
+            dir_focus
+        } else if role_plan.focus_target != NONE
             && sim.units[role_plan.focus_target as usize].status == status::FIELD
             && !(spare_sandbag && (role_plan.focus_target == ctx.sandbag_slot || (!inp.rout_victory_only && role_plan.focus_target == ctx.boss_slot)))
         {
@@ -5714,6 +5853,7 @@ pub fn generate_seed_plan_full(
             focus_slot,
             vip_threateners: &role_plan.vip_pursuers,
             role_plan: &role_plan,
+            sim_turn_offset,
         };
         let cands = generate_unit_candidates(inp, &sim, ctx, &tm, style, s, &uctx, &mut grid_buf, 4);
         let best = if let Some(first) = cands.first() {

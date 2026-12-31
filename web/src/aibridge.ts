@@ -53,7 +53,7 @@ export const LLM_PRESETS: Record<
     plannerModel: 'gemini-4-neon',
     fastModel: 'gemini-4-neon',
     thinkingLevel: 'LOW',
-    label: 'Option A 최적 (gemini-4-neon LOW + 5턴 WASM 솔버)',
+    label: 'Option B 최적 (gemini-4-neon LOW + Rust 지시탐색·5턴 WASM)',
   },
   flash25: {
     plannerModel: 'gemini-2.5-flash',
@@ -419,7 +419,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         llmKeyInput?.focus();
         setLlmStatus('Gemini API 키를 입력하고 [연결 테스트]를 누르면 다음 전투 턴부터 LLM 지휘관이 동작합니다.');
       } else if (llmCfg.enabled) {
-        write(`LLM 지휘관 켜짐 (${llmCfg.plannerModel} ${llmCfg.thinkingLevel} + 5턴 WASM 솔버)`);
+        write(`LLM 지휘관 켜짐 (${llmCfg.plannerModel} ${llmCfg.thinkingLevel} + Rust 지시탐색·5턴 WASM)`);
       } else {
         write('LLM 지휘관 꺼짐 (순수 Rust WASM AI로 동작)');
       }

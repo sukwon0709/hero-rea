@@ -9,6 +9,24 @@ import type { StageIntel } from '../stageintel';
 
 export type DirectPhase = 'COMBAT' | 'FARM' | 'FINISH' | 'ESCAPE';
 
+export interface PlannerDirectiveWire {
+  phase: 'CLEAR_THREATS' | 'HERD_SANDBAG' | 'FARM_CLOCK' | 'CLOSEOUT';
+  winMethod: 'exit' | 'duel' | 'boss' | 'rout';
+  focusTargets: readonly number[];
+  keepAliveSlots: readonly number[];
+  sandbagSlot: number | null;
+  sandbagRecTile: readonly [number, number] | null;
+  killPrioritySlots: readonly number[];
+  forbidEarlyEnd: boolean;
+  allowAmbush: boolean;
+  collectTreasures: boolean;
+  saveConsumables: boolean;
+  closeoutTurn: number;
+  duelActorSlot: number | null;
+  duelTargetSlot: number | null;
+  advanceAnchor: readonly [number, number] | null;
+}
+
 export interface DirectPlanOptions {
   items?: ItemLookup;
   stageIntel?: StageIntel | null;
@@ -21,6 +39,8 @@ export interface DirectPlanOptions {
   verifySafety?: boolean;
   /** Use compiled Rust/WASM engine & Method 2/Phase 3 planner when available (default true). */
   useWasm?: boolean;
+  /** Optional LLM StrategicDirective injected directly into Rust Coordinate Ascent & 50-turn playout search (magic 0x564C). */
+  directive?: PlannerDirectiveWire | null;
 }
 
 export interface DirectPlanResult {

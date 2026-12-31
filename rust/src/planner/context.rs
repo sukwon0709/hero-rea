@@ -108,6 +108,105 @@ pub struct ReinInfo {
     pub effect_flags: u8,
 }
 
+/// Structured Strategic Directive injected from the LLM General (or default strategic controller)
+/// directly into Rust's Coordinate Ascent, candidate generator, and 50-turn playout evaluator.
+#[derive(Clone, Copy, Debug)]
+pub struct LlmDirective {
+    pub active: bool,
+    pub phase: u8,                // 0=CLEAR_THREATS, 1=HERD_SANDBAG, 2=FARM_CLOCK, 3=CLOSEOUT
+    pub win_method: u8,           // 0=auto, 1=exit, 2=duel, 3=boss, 4=rout
+    pub flags: u8,                // bit0=forbid_early_end, bit1=allow_ambush, bit2=collect_treasures, bit3=save_consumables
+    pub closeout_turn: u16,       // 1-indexed turn to enter CLOSEOUT
+    pub sandbag_slot: u8,         // 0xff = none
+    pub sandbag_rec_x: u8,        // 0xff = none
+    pub sandbag_rec_y: u8,        // 0xff = none
+    pub duel_actor_slot: u8,      // 0xff = none
+    pub duel_target_slot: u8,     // 0xff = none
+    pub advance_anchor_x: u8,     // 0xff = none
+    pub advance_anchor_y: u8,     // 0xff = none
+    pub focus_mask: u32,          // bit (es - PLAYER_SLOTS) for enemy slots 15..44
+    pub keep_alive_mask: u32,     // bit (es - PLAYER_SLOTS) for enemy slots 15..44
+    pub kill_prio_rank: [u8; PLAYER_SLOTS], // 0=top Lv.99 finisher .. 14=lowest, 0xff=unspecified
+}
+
+impl Default for LlmDirective {
+    fn default() -> Self {
+        Self {
+            active: false,
+            phase: 0,
+            win_method: 0,
+            flags: 0,
+            closeout_turn: 0,
+            sandbag_slot: NONE,
+            sandbag_rec_x: NONE,
+            sandbag_rec_y: NONE,
+            duel_actor_slot: NONE,
+            duel_target_slot: NONE,
+            advance_anchor_x: NONE,
+            advance_anchor_y: NONE,
+            focus_mask: 0,
+            keep_alive_mask: 0,
+            kill_prio_rank: [NONE; PLAYER_SLOTS],
+        }
+    }
+}
+
+impl LlmDirective {
+    #[inline]
+    pub fn is_focus(&self, es: u8) -> bool {
+        self.active
+            && (es as usize) >= PLAYER_SLOTS
+            && (es as usize) < UNIT_SLOTS
+            && ((self.focus_mask >> ((es as usize) - PLAYER_SLOTS)) & 1) != 0
+    }
+
+    #[inline]
+    pub fn is_keep_alive(&self, es: u8) -> bool {
+        self.active
+            && (es as usize) >= PLAYER_SLOTS
+            && (es as usize) < UNIT_SLOTS
+            && ((self.keep_alive_mask >> ((es as usize) - PLAYER_SLOTS)) & 1) != 0
+    }
+
+    #[inline]
+    pub fn forbid_early_end(&self) -> bool {
+        self.active && (self.flags & 1) != 0
+    }
+
+    #[inline]
+    pub fn allow_ambush(&self) -> bool {
+        self.active && (self.flags & 2) != 0
+    }
+
+    #[inline]
+    pub fn collect_treasures(&self) -> bool {
+        self.active && (self.flags & 4) != 0
+    }
+
+    #[inline]
+    pub fn save_consumables(&self) -> bool {
+        self.active && (self.flags & 8) != 0
+    }
+
+    #[inline]
+    pub fn is_closeout(&self, turn_1based: u16) -> bool {
+        self.active && (self.phase == 3 || (self.closeout_turn > 0 && turn_1based >= self.closeout_turn))
+    }
+
+    #[inline]
+    pub fn first_alive_focus(&self, sim: &SimState) -> u8 {
+        if !self.active || self.focus_mask == 0 {
+            return NONE;
+        }
+        for es in PLAYER_SLOTS..UNIT_SLOTS {
+            if ((self.focus_mask >> (es - PLAYER_SLOTS)) & 1) != 0 && sim.units[es].status == status::FIELD {
+                return es as u8;
+            }
+        }
+        NONE
+    }
+}
+
 /// Complete turn input passed across the binary WASM/native boundary.
 #[derive(Clone, Debug)]
 pub struct PlannerInput {
@@ -133,6 +232,7 @@ pub struct PlannerInput {
     pub ambushes: Vec<AmbushInfo>,
     pub turn_reinforcements: Vec<ReinInfo>,
     pub exp_weights: [f32; PLAYER_SLOTS],
+    pub directive: LlmDirective,
     pub st: StaticData,
     pub sim: SimState,
 }
@@ -1329,6 +1429,16 @@ pub fn build_battle_ctx(inp: &PlannerInput) -> BattleCtx {
         if s_val > best_sb_sc {
             best_sb_sc = s_val;
             sandbag_slot = es;
+        }
+    }
+    if inp.directive.active {
+        let dsb = inp.directive.sandbag_slot;
+        if dsb != NONE
+            && (dsb as usize) >= PLAYER_SLOTS
+            && (dsb as usize) < UNIT_SLOTS
+            && sim.units[dsb as usize].status == status::FIELD
+        {
+            sandbag_slot = dsb;
         }
     }
 

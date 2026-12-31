@@ -451,6 +451,50 @@ export function encodePlannerInput(
   w.u16((ctx.exitBonusExp ?? 0) & 0xffff);
   w.u16((ctx.combatBonusExp ?? 0) & 0xffff);
 
+  // Forward Model v8 extension (magic 0x564C): LLM StrategicDirective injected directly into Rust search!
+  const dir = options.directive;
+  if (dir) {
+    w.u16(0x564c);
+    const phaseCode =
+      dir.phase === 'CLOSEOUT' ? 3 : dir.phase === 'FARM_CLOCK' ? 2 : dir.phase === 'HERD_SANDBAG' ? 1 : 0;
+    const winCode =
+      dir.winMethod === 'exit' ? 1 : dir.winMethod === 'duel' ? 2 : dir.winMethod === 'boss' ? 3 : dir.winMethod === 'rout' ? 4 : 0;
+    const dFlags =
+      (dir.forbidEarlyEnd ? 1 : 0) |
+      (dir.allowAmbush ? 2 : 0) |
+      (dir.collectTreasures ? 4 : 0) |
+      (dir.saveConsumables ? 8 : 0);
+    w.u8(phaseCode);
+    w.u8(winCode);
+    w.u8(dFlags);
+    w.u16(Math.max(0, Math.min(65535, Math.round(dir.closeoutTurn || 0))));
+    w.u8(dir.sandbagSlot !== null && dir.sandbagSlot >= 0 && dir.sandbagSlot < UNIT_SLOTS ? dir.sandbagSlot : NONE);
+    w.u8(dir.sandbagRecTile ? dir.sandbagRecTile[0] & 0xff : NONE);
+    w.u8(dir.sandbagRecTile ? dir.sandbagRecTile[1] & 0xff : NONE);
+    w.u8(dir.duelActorSlot !== null && dir.duelActorSlot >= 0 && dir.duelActorSlot < PLAYER_SLOTS ? dir.duelActorSlot : NONE);
+    w.u8(dir.duelTargetSlot !== null && dir.duelTargetSlot >= 0 && dir.duelTargetSlot < UNIT_SLOTS ? dir.duelTargetSlot : NONE);
+    w.u8(dir.advanceAnchor ? dir.advanceAnchor[0] & 0xff : NONE);
+    w.u8(dir.advanceAnchor ? dir.advanceAnchor[1] & 0xff : NONE);
+    let focusMask = 0;
+    for (const es of dir.focusTargets) {
+      if (es >= PLAYER_SLOTS && es < UNIT_SLOTS) focusMask |= 1 << (es - PLAYER_SLOTS);
+    }
+    let keepMask = 0;
+    for (const es of dir.keepAliveSlots) {
+      if (es >= PLAYER_SLOTS && es < UNIT_SLOTS) keepMask |= 1 << (es - PLAYER_SLOTS);
+    }
+    w.u32(focusMask >>> 0);
+    w.u32(keepMask >>> 0);
+    const ranks = new Uint8Array(PLAYER_SLOTS).fill(NONE);
+    for (let i = 0; i < dir.killPrioritySlots.length; i++) {
+      const s = dir.killPrioritySlots[i];
+      if (s >= 0 && s < PLAYER_SLOTS && ranks[s] === NONE) {
+        ranks[s] = Math.min(254, i);
+      }
+    }
+    w.bytes(ranks);
+  }
+
   return { bytes: w.finish(), officerNames };
 }
 
