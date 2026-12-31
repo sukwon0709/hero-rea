@@ -185,6 +185,8 @@ export interface BattleContext {
   }[];
   surviveVictoryTurn: number;
   npcExits: { officer: number; x1: number; y1: number; x2: number; y2: number }[];
+  exitBonusExp?: number;
+  combatBonusExp?: number;
   isVipSlot: (ai: AiState, cs: CombatState, slot: number) => boolean;
   canUnitTriggerExit: (ai: AiState, cs: CombatState, slot: number) => boolean;
   isFarmableSandbag: (ai: AiState, es: number, enemyCount: number, ourCount: number) => boolean;

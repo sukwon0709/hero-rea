@@ -20,6 +20,7 @@ import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createLiveViewer } from './live-viewer.mjs';
 
 const GAME_DIR = process.env.HERO_GAME_DIR ?? '';
 if (!GAME_DIR || !existsSync(join(GAME_DIR, 'MAIN.EXE'))) {
@@ -47,6 +48,15 @@ const dumpNnue = args['dump-nnue'] !== undefined;
 const dumpSnapshotsPath = args['dump-snapshots'] ? String(args['dump-snapshots']) : '';
 const verbose = args.verbose !== undefined;
 const trace = args.trace !== undefined;
+const useLlm = args.llm !== undefined;
+const llmPlannerModel = args['llm-planner'] ? String(args['llm-planner']) : 'gemini-4-neon';
+const llmTurnModel = args['llm-turn'] ? String(args['llm-turn']) : 'gemini-4-neon';
+const llmFastModel = args['llm-fast-model'] ? String(args['llm-fast-model']) : 'gemini-4-helium';
+const llmAdaptive = args['llm-adaptive'] !== undefined;
+const llmThinking = args['llm-thinking'] ? String(args['llm-thinking']) : 'HIGH';
+const llmCachePath = args['llm-cache'] ? String(args['llm-cache']) : '';
+const timeBudgetSec = Number(args['time-budget-sec'] ?? 0);
+const livePort = Number(args['live-port'] ?? 0);
 const traceBattles = new Set(
   String(args['trace-battle'] ?? '')
     .split(',')
@@ -63,6 +73,7 @@ try {
       contents: `
         export { Playthrough } from './src/native/dev/playthrough.ts';
         export { planDirectTurn } from './src/directplanner.ts';
+        export { createLlmHybridCommander } from './src/llm/hybrid-commander.ts';
         export { extractNnueFeaturesWasm } from './src/wasmplanner.ts';
         export { executeDirectUnit, DirectKind } from './src/direct.ts';
         export { analyzeStageIntel } from './src/stageintel.ts';
@@ -417,10 +428,10 @@ try {
     const countHeals = (o) => o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
     const countBooks = (o) => o.dyn.items.filter((id) => id >= 0x22 && id <= 0x2a).length;
 
-    // Sort priority for 콩/보리: Core Trio (관우 -> 장비 -> 유비) then highest-level frontline climbers
+    // Sort priority for 콩/보리: Core Trio (관우 -> 장비 -> 유비) then low-level roster allies (e.g. 간옹/신규 합류) for 0-retreat survival + +8 EXP!
     const prioOrder = [...roster].sort((a, b) => {
-      const rankOf = (o) => (o.index === 1 ? 0 : o.index === 2 ? 1 : o.index === 0 ? 2 : o.index === 13 ? 3 : 10);
-      return rankOf(a) - rankOf(b) || b.dyn.level - a.dyn.level || a.index - b.index;
+      const rankOf = (o) => (o.index === 1 ? 0 : o.index === 2 ? 1 : o.index === 0 ? 2 : o.dyn.level <= 5 ? 3 : 10);
+      return rankOf(a) - rankOf(b) || a.dyn.level - b.dyn.level || a.index - b.index;
     });
 
     // Reserve gold for imminent Lv.15/Lv.30 promo only when someone is Lv.14+ and shop sells promo items
@@ -596,7 +607,49 @@ try {
   }
 
   // Hook EVERY real battle to execute our EXACT Classic DOS AI pipeline!
+  let llmCacheData = {};
+  if (llmCachePath && existsSync(llmCachePath)) {
+    try {
+      llmCacheData = JSON.parse(readFileSync(llmCachePath, 'utf8'));
+    } catch {
+      llmCacheData = {};
+    }
+  }
+  const llmCacheStore = llmCachePath
+    ? {
+        get: (k) => llmCacheData[k],
+        set: (k, v) => {
+          llmCacheData[k] = v;
+          writeFileSync(llmCachePath, JSON.stringify(llmCacheData), 'utf8');
+        },
+      }
+    : undefined;
+  const live = livePort > 0 ? createLiveViewer(livePort) : null;
+  if (live) {
+    console.log(`[LIVE-VIEWER] Real 640x480 game UI streaming at http://localhost:${livePort}`);
+  }
+  let hitTimeBudget = false;
+  const llmCmd = useLlm
+    ? m.createLlmHybridCommander({
+        plannerModel: llmPlannerModel,
+        turnModel: llmTurnModel,
+        fastModel: llmFastModel,
+        adaptive: llmAdaptive,
+        plannerThinkingLevel: llmThinking,
+        turnThinkingLevel: llmThinking,
+        verbose: verbose || trace,
+        cache: llmCacheStore,
+        onEvent: live ? (evt) => live.onLlmEvent(evt) : undefined,
+      })
+    : null;
   const g = p.game;
+  if (live && g.video) {
+    const origPresent = g.video.present.bind(g.video);
+    g.video.present = (force = false) => {
+      origPresent(force);
+      live.captureScreen(g.screen, false);
+    };
+  }
   const gx = g;
   gx.afterSetup = (sc) => {
     if (battleReports.length >= maxBattles) {
@@ -672,14 +725,21 @@ try {
       console.log(`[START] battle #${battleReports.length + 1}: ${rec.name} (map ${rec.map}, limit=${sc.b.info.turnLimit}, gold=${g.state.progress.money}g, spent=${totalGoldSpent}g) | ${invSummary}`);
     }
 
-    // Fast headless rendering
+    // Rendering: keep real-time BattleView rendering when --live-port is active; throttle in headless batch mode
     const v = sc.v;
     if (!v.throttled) {
       const render = v.render.bind(v);
       v.throttled = true;
-      v.render = () => {
-        if ((v.tick & 63) === 0) render();
-      };
+      if (live) {
+        v.render = () => {
+          render();
+          live.captureScreen(g.screen, false);
+        };
+      } else {
+        v.render = () => {
+          if ((v.tick & 63) === 0) render();
+        };
+      }
     }
 
     // Auto-join reinforcement units (same as Playthrough)
@@ -803,33 +863,139 @@ try {
           .slice(0, 4)
           .map((u) => u.officer);
         const cohortOfficers = useSmartFormation ? selectLv99Cohort(g.state) : undefined;
-        const dPlan = m.planDirectTurn(bs, sc.b.map.terrain, {
+        const planOpts = {
           stageIntel: intel,
           items: sc.b.s.items,
           priorityOfficers,
           cohortOfficers,
           allowFarm: true,
           verifySafety: true,
-        });
-        const ph = dPlan.phase;
+        };
+        const curBattleIdx = battleReports.length + 1;
+        const pushLiveSnapshot = () => {
+          if (!live) return;
+          const nowExp = snapshotRosterExp(g.state);
+          let curBattleExp = 0;
+          for (const [id, v] of nowExp) {
+            const prev = startExp.get(id) ?? v;
+            if (v > prev) curBattleExp += v - prev;
+          }
+          const alliesLive = sc.units
+            .slice(0, m.PLAYER_SLOTS)
+            .filter((u) => u.status === m.Status.Field && u.officer !== 0xffff)
+            .map((u) => {
+              const o = sc.b.stateOfficer(u);
+              const bo = sc.b.officerOf(u);
+              const its = o.dyn.items
+                .filter((id) => id !== 0xff)
+                .map((id) => g.state.items[id]?.name ?? '')
+                .filter(Boolean)
+                .join(',');
+              return {
+                slot: u.slot,
+                name: o.name,
+                vip: guarded.has(u.officer),
+                lv: o.dyn.level,
+                exp: o.dyn.exp,
+                hp: bo.hp,
+                maxHp: m.maxHp(bo),
+                x: u.x,
+                y: u.y,
+                items: its,
+              };
+            });
+          const rosterLive = m
+            .rosterOfficers(g.state)
+            .map((o) => ({ id: o.index, name: o.name, lv: o.dyn.level, exp: o.dyn.exp }))
+            .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+          live.updateBattleSnapshot({
+            battleIdx: curBattleIdx,
+            battleName: `#${curBattleIdx} ${rec.name}`,
+            turn: sc.b.info.turn + 1,
+            turnLimit: sc.b.info.turnLimit,
+            battleExp: curBattleExp,
+            battleRetreats: allyRetreats,
+            gold: g.state.progress.money,
+            allies: alliesLive,
+            roster: rosterLive,
+            stats: llmCmd ? llmCmd.getStats() : {},
+          });
+        };
+        if (live) {
+          await live.waitIfPaused();
+          const firstOur = bs.ours[0];
+          if (firstOur) {
+            sc.v.vx = Math.max(0, Math.min(sc.b.width - 13, firstOur.x - 6));
+            sc.v.vy = Math.max(0, Math.min(sc.b.height - 11, firstOur.y - 5));
+            sc.v.panelUnit = firstOur.slot;
+          }
+          sc.v.render();
+          live.captureScreen(g.screen, true);
+          pushLiveSnapshot();
+        }
+        const dPlan = m.planDirectTurn(bs, sc.b.map.terrain, planOpts);
+        let chosenActions = dPlan.actions;
+        let ph = dPlan.phase;
+        let turnSummary = dPlan.summary;
+        let shouldCheckpoint = false;
+        if (llmCmd) {
+          try {
+            const llmRes = await llmCmd.planTurn(
+              bs,
+              sc.b.s,
+              sc.b.s,
+              sc.b.map.terrain,
+              intel,
+              dPlan,
+              planOpts,
+              `#${curBattleIdx} ${rec.name}`,
+            );
+            chosenActions = llmRes.actions;
+            ph = llmRes.source;
+            const tTag = llmRes.tier ? `${llmRes.tier} ` : '';
+            turnSummary = `${llmRes.source}(${tTag}${llmRes.fromCache ? 'CACHED' : `${llmRes.ms}ms`}) ${llmRes.reasoning}`;
+            if (timeBudgetSec > 0 && !llmRes.fromCache && (Date.now() - tStart) / 1000 >= timeBudgetSec) {
+              shouldCheckpoint = true;
+            }
+          } catch (err) {
+            console.error('[LLM-HYBRID ERROR]', err);
+          }
+        }
         phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
 
-        const curBattleIdx = battleReports.length + 1;
         const doTrace = trace || traceBattles.has(curBattleIdx);
         if (verbose || doTrace) {
           const extra = doTrace
-            ? ` | acts=[${dPlan.actions.map((a) => `s${a.slot}@(${a.destX},${a.destY}):${a.text}`).join('; ')}] | foes=[${bs.enemies.slice(0, 5).map((e) => `${e.name}(s${e.slot},lv${e.level})@(${e.x},${e.y})hp${e.troops}/${e.maxTroops}m${e.morale}f${e.flags}`).join(' ')}]`
+            ? ` | acts=[${chosenActions.map((a) => `s${a.slot}@(${a.destX},${a.destY}):${a.text}`).join('; ')}] | foes=[${bs.enemies.slice(0, 5).map((e) => `${e.name}(s${e.slot},lv${e.level})@(${e.x},${e.y})hp${e.troops}/${e.maxTroops}m${e.morale}f${e.flags}`).join(' ')}]`
             : '';
-          const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${ph}] ${dPlan.summary} | ours=${bs.ours.length} foes=${bs.enemies.length}${extra}`;
+          const tLine = `  T${sc.b.info.turn + 1}/${sc.b.info.turnLimit} [${ph}] ${turnSummary} | ours=${bs.ours.length} foes=${bs.enemies.length}${extra}`;
           turnLogs.push(tLine);
           console.log(tLine);
         }
+        if (shouldCheckpoint) {
+          hitTimeBudget = true;
+          const stL = llmCmd.getStats();
+          console.log(
+            `[CHECKPOINT] Time budget (${timeBudgetSec}s) reached after #${curBattleIdx} ${rec.name} T${sc.b.info.turn + 1}/${sc.b.info.turnLimit}. calls=${stL.llmCalls}, cacheHits=${stL.cacheHits}, retries=${stL.llmRetries}, fallbacks=${stL.fallbacks}. Re-run with --llm-cache to resume.`,
+          );
+          rmSync(dir, { recursive: true, force: true });
+          process.exit(0);
+        }
 
         // Execute EVERY planned unit in EXACT AI-chosen action order (100% parity with aiblob.asm v3 + 1cb6:3f32!)
-        for (const act of dPlan.actions) {
+        for (const act of chosenActions) {
           if (sc.b.info.result) break;
           const u = sc.units[act.slot];
           if (!u || u.status !== m.Status.Field || (u.flags & m.UnitFlag.Acted)) continue;
+          if (live) {
+            await live.waitIfPaused();
+            const oAct = sc.b.stateOfficer(u);
+            live.setCurrentAction(`T${sc.b.info.turn + 1} · ${oAct?.name ?? `s${act.slot}`}: ${act.text} @(${act.destX},${act.destY})`);
+            sc.v.vx = Math.max(0, Math.min(sc.b.width - 13, act.destX - 6));
+            sc.v.vy = Math.max(0, Math.min(sc.b.height - 11, act.destY - 5));
+            sc.v.panelUnit = act.slot;
+            sc.v.cursor = [act.destX, act.destY];
+          }
           const leftSlots = [];
           const handled = m.executeDirectUnit(sc.b.s, sc.b.s, act, (ls) => {
             leftSlots.push(ls);
@@ -838,11 +1004,22 @@ try {
             if (act.kind === m.DirectKind.Tactic) directTactics++;
             if (act.kind === m.DirectKind.Item) directItems++;
             u.flags |= m.UnitFlag.Acted;
+            if (live) {
+              sc.v.render();
+              live.captureScreen(g.screen, true);
+              pushLiveSnapshot();
+              await live.stepPause();
+            }
             if (leftSlots.length) await sc.leaveAll(leftSlots);
             if (!sc.b.info.result && sc.units[act.slot].status === m.Status.Field) {
               await sc.unitEvents(act.slot);
             }
             await sc.victoryCheck();
+            if (live) {
+              sc.v.render();
+              live.captureScreen(g.screen, true);
+              pushLiveSnapshot();
+            }
             if (doTrace && sc.b.info.result) {
               console.log(`    [END after direct act s${act.slot}: ${act.text}] result=${sc.b.info.result} left=[${leftSlots}]`);
             }
@@ -857,7 +1034,14 @@ try {
       const doTrace2 = trace || traceBattles.has(curBattleIdx2);
       const uBefore = sc.units[slot];
       const oBefore = uBefore && uBefore.officer !== 0xffff ? sc.b.stateOfficer(uBefore) : null;
+      if (live && slot >= m.PLAYER_SLOTS && oBefore) {
+        live.setCurrentAction(`적군 페이즈 · ${oBefore.name} 행동 중...`);
+      }
       await origAiUnit(slot);
+      if (live && slot >= m.PLAYER_SLOTS) {
+        sc.v.render();
+        live.captureScreen(g.screen, true);
+      }
       if (doTrace2 && sc.b.info.result) {
         console.log(`    [END after origAiUnit s${slot} (${oBefore?.name ?? '?'}) @(${uBefore?.x},${uBefore?.y})] result=${sc.b.info.result}`);
       }
@@ -906,6 +1090,14 @@ try {
         phases: phaseCounts,
       };
       battleReports.push(report);
+      if (live) {
+        const curRoster = m
+          .rosterOfficers(g.state)
+          .map((o) => ({ id: o.index, name: o.name, lv: o.dyn.level, exp: o.dyn.exp }))
+          .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
+        live.recordBattleComplete(report, llmCmd ? llmCmd.getStats() : {}, curRoster);
+        live.captureScreen(g.screen, true);
+      }
       if (battleReports.length === maxBattles) {
         finalGoldSnap = {
           spent: totalGoldSpent,
@@ -978,7 +1170,9 @@ try {
     `=== REAL-GAME CAMPAIGN LV.99 SIM (route=${routeMode}, prep=${prepMode}, evals=${maxEvals}, depth=${maxDepth}, seed=${seed}, maxBattles=${maxBattles}) ===\n`,
   );
   let res = await p.run();
-  if (res === 'error' && battleReports.length >= maxBattles) {
+  if (hitTimeBudget) {
+    res = 'checkpoint';
+  } else if (res === 'error' && battleReports.length >= maxBattles) {
     res = 'stopped';
   }
   const elapsedSec = ((Date.now() - tStart) / 1000).toFixed(1);
@@ -1009,6 +1203,15 @@ try {
   console.log('\n============================================================');
   console.log(`Campaign Result: ${res} (${elapsedSec}s)`);
   console.log(`Battles: ${wonCount}/${battleReports.length} AI WON (${failCount} failed) | Total Retreats: ${totalRetreats} | Total EXP: +${totalExp}`);
+  if (llmCmd) {
+    const stL = llmCmd.getStats();
+    const tierStr = Object.entries(stL.tierCounts ?? {})
+      .map(([k, v]) => `${k}:${v}`)
+      .join(', ');
+    console.log(
+      `LLM Hybrid (${llmAdaptive ? `adaptive ${llmPlannerModel}+${llmFastModel}` : `${llmPlannerModel}/${llmTurnModel}`}): calls=${stL.llmCalls}, cacheHits=${stL.cacheHits}, retries=${stL.llmRetries}, fallbacks=${stL.fallbacks}, totalApi=${(stL.totalLlmMs / 1000).toFixed(1)}s${tierStr ? ` | tiers=[${tierStr}]` : ''}`,
+    );
+  }
   const gSnap = finalGoldSnap ?? { spent: totalGoldSpent, bought: totalItemsBought, remaining: p.game.state.progress.money };
   console.log(`Gold: spent=${gSnap.spent}g (${gSnap.bought} bought) | remaining=${gSnap.remaining}g`);
   console.log(`Lv.99 Officers: ${lv99.length} / ${roster.length}`);
@@ -1026,6 +1229,15 @@ try {
   if (dumpSnapshotsPath && capturedSnapshots.length > 0) {
     writeFileSync(dumpSnapshotsPath, JSON.stringify({ version: 1, prep: prepMode, seed, snapshots: capturedSnapshots }));
     console.log(`\nSaved ${capturedSnapshots.length} battle snapshots to ${dumpSnapshotsPath}`);
+  }
+  if (live) {
+    live.finishCampaign(
+      `🏁 완료! ${wonCount}/${battleReports.length}승 · 총 EXP +${totalExp} · 퇴각 ${totalRetreats} (${elapsedSec}s)`,
+      llmCmd ? llmCmd.getStats() : {},
+      roster.map((o) => ({ id: o.id, name: o.name, lv: o.lv, exp: o.exp })),
+    );
+    console.log(`[LIVE-VIEWER] Campaign finished — keeping viewer alive at http://localhost:${livePort}`);
+    await new Promise(() => {});
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });
