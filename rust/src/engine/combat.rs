@@ -40,7 +40,7 @@ impl LeftList {
 }
 
 #[inline]
-fn add_exp(st: &StaticData, sim: &mut SimState, slot: u8, gained: u16) {
+pub fn add_exp(st: &StaticData, sim: &mut SimState, slot: u8, gained: u16) {
     let oid = sim.units[slot as usize].officer as usize;
     let id = if oid < st.officer_ids.len() {
         st.officer_ids[oid]

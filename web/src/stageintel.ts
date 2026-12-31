@@ -33,6 +33,8 @@ export interface DuelOpportunity {
   routsOfficers?: number[];
   /** True if this duel directly or via SET_FLAG chains into MAP_CHIP (lowering a drawbridge / opening a gate). */
   unlocksMap?: boolean;
+  /** Exact terrain tiles modified when MAP_CHIP fires directly or via flag chain. */
+  mapChips?: { x: number; y: number; terrain: number }[];
 }
 
 export interface ExitObjective {
@@ -54,6 +56,8 @@ export interface TreasureObjective {
   x2: number;
   y2: number;
   itemIds: number[];
+  /** Optional gold reward (DATA kind=2) when the chest grants money instead of/in addition to items. */
+  goldAmount?: number;
 }
 
 export interface AdjacencyEvent {
@@ -71,6 +75,8 @@ export interface AdjacencyEvent {
   routsOfficers?: number[];
   /** True if this event directly or via SET_FLAG chains into MAP_CHIP (lowering a drawbridge / opening a gate). */
   unlocksMap?: boolean;
+  /** Exact terrain tiles modified when MAP_CHIP fires directly or via flag chain. */
+  mapChips?: { x: number; y: number; terrain: number }[];
 }
 
 export interface WakeupEffect {
@@ -100,12 +106,26 @@ export interface AmbushWarning {
   spawnCount: number;
   /** Optional spawn coordinates parsed from PLACE / REINFORCE / BATTLE_UNITS commands. */
   spawnCoords?: [number, number][];
+  /** Exact spawned officer IDs from PLACE / REINFORCE / BATTLE_UNITS (for exact Status.Reserve parity). */
+  spawnOfficers?: number[];
   /** Existing on-field enemy units woken up / retargeted via SET_AI (zero clone spawning!). */
   wakeups?: WakeupEffect[];
+  /** Number of HALVE(side=0, what=1) commands halving player HP when this event fires. */
+  halvePlayerHp?: number;
+  /** Number of HALVE(side=0, what=0) commands halving player morale when this event fires. */
+  halvePlayerMorale?: number;
+  /** Number of HALVE(side!=0, what=1) commands halving enemy HP when this event fires. */
+  halveEnemyHp?: number;
+  /** Number of HALVE(side!=0, what=0) commands halving enemy morale when this event fires. */
+  halveEnemyMorale?: number;
+  /** True when SET_FLAG inside this turn event permanently disables active victory switches. */
+  expiresVictorySwitches?: boolean;
+  /** True when this trigger calls LEAVE_GROUP, silencing sibling triggers in the same group once fired. */
+  leavesGroup?: boolean;
 }
 
 export interface MapSwitchObjective {
-  /** Officer ID that triggers MAP_CHIP (0 = 유비, 0x400 = any player unit). */
+  /** Officer ID that triggers MAP_CHIP or multi-checkpoint capture (0 = 유비, 0x400 = any player unit). */
   officer: number;
   x1: number;
   y1: number;
@@ -113,11 +133,19 @@ export interface MapSwitchObjective {
   y2: number;
   /** Exact terrain tiles modified when MAP_CHIP fires (DS:0x4ff5 table). */
   mapChips?: { x: number; y: number; terrain: number }[];
+  /** True when capturing this (and sibling flag-chained) checkpoint(s) ends the battle in victory. */
+  endsBattle?: boolean;
+  /** Real enemy guards spawned when this MAP_CHIP switch triggers (excluding cutscene REIN+REMOVE actors). */
+  spawnCount?: number;
+  spawnCoords?: [number, number][];
+  spawnOfficers?: number[];
 }
 
 export interface StageIntel {
   /** Active, not-yet-triggered duels where both participants are currently on the field. */
   duels: DuelOpportunity[];
+  /** Not-yet-spawned duels where the enemy is currently in Status.Reserve (activates automatically inside playouts). */
+  reserveDuels?: DuelOpportunity[];
   /** Victory target officer ID (from DS:0xd4dc+0x3be when victoryEnabled), or null. */
   victoryOfficer: number | null;
   /** Defeat-trigger protected officer ID (from DS:0xd4dc+0x3c2 when defeatEnabled), or null. */
@@ -140,6 +168,8 @@ export interface StageIntel {
   treasures?: TreasureObjective[];
   /** Active non-duel beneficial adjacency events (persuasion, defection, enemy retreat/halve, instant win). */
   adjEvents?: AdjacencyEvent[];
+  /** Not-yet-spawned beneficial adjacency events targeting Status.Reserve enemies. */
+  reserveAdjEvents?: AdjacencyEvent[];
   /** Active enemy reinforcement / ambush / garrison wakeup warnings (area lines, upcoming turns, officer defeats). */
   ambushes?: AmbushWarning[];
   /** Active position/area MAP_CHIP switch cells (lowering a drawbridge or opening a castle gate). */
@@ -242,25 +272,41 @@ function extractEnemySpawns(
   cmds: Command[],
   excludedAllyOfficers: Set<number>,
   reserveCoords?: ReadonlyMap<number, [number, number][]>,
-): { count: number; spawnCoords: [number, number][]; wakeups: WakeupEffect[] } {
+  reserveAllyOfficers?: ReadonlySet<number>,
+): { count: number; spawnCoords: [number, number][]; spawnOfficers: number[]; wakeups: WakeupEffect[] } {
   let count = 0;
   const spawnCoords: [number, number][] = [];
+  const spawnOfficers: number[] = [];
   const wakeups: WakeupEffect[] = [];
   const usedIdx = new Map<number, number>();
+  const removedInCmds = new Set<number>();
+  for (const c of cmds) {
+    if (c.name === 'REMOVE') removedInCmds.add(c.officer);
+  }
   for (const c of cmds) {
     if (c.name === 'PLACE') {
-      if (!excludedAllyOfficers.has(c.officer)) {
-        count++;
-        spawnCoords.push([c.x, c.y]);
+      if (!removedInCmds.has(c.officer)) {
+        if (!excludedAllyOfficers.has(c.officer)) {
+          count++;
+          spawnCoords.push([c.x, c.y]);
+          spawnOfficers.push(c.officer);
+        } else if (reserveAllyOfficers?.has(c.officer)) {
+          spawnOfficers.push(c.officer);
+        }
       }
     } else if (c.name === 'REINFORCE') {
-      if (!excludedAllyOfficers.has(c.officer)) {
-        count++;
-        const list = reserveCoords?.get(c.officer);
-        if (list && list.length > 0) {
-          const idx = usedIdx.get(c.officer) ?? 0;
-          spawnCoords.push(list[idx % list.length]);
-          usedIdx.set(c.officer, idx + 1);
+      if (!removedInCmds.has(c.officer)) {
+        if (!excludedAllyOfficers.has(c.officer)) {
+          count++;
+          spawnOfficers.push(c.officer);
+          const list = reserveCoords?.get(c.officer);
+          if (list && list.length > 0) {
+            const idx = usedIdx.get(c.officer) ?? 0;
+            spawnCoords.push(list[idx % list.length]);
+            usedIdx.set(c.officer, idx + 1);
+          }
+        } else if (reserveAllyOfficers?.has(c.officer)) {
+          spawnOfficers.push(c.officer);
         }
       }
     } else if (c.name === 'BATTLE_UNITS' && c.side === 0) {
@@ -268,6 +314,7 @@ function extractEnemySpawns(
         if (u.officer !== 0xffff) {
           count++;
           spawnCoords.push([u.x, u.y]);
+          spawnOfficers.push(u.officer);
         }
       }
     } else if (c.name === 'SET_AI') {
@@ -282,14 +329,22 @@ function extractEnemySpawns(
       }
     }
   }
-  return { count, spawnCoords, wakeups };
+  return { count, spawnCoords, spawnOfficers, wakeups };
+}
+
+const MAP_CHIP_TERRAIN_TABLE = [19, 10, 0, 3, 4, 8];
+
+function decodeMapChipCmd(c: Extract<Command, { name: 'MAP_CHIP' }>): { x: number; y: number; terrain: number } {
+  const k = c.c & 0x7f;
+  const terrain = k === 2 ? (c.c & 1 ? 4 : 0) : (MAP_CHIP_TERRAIN_TABLE[k + (c.c & 1 ? 0 : 2)] ?? 0);
+  return { x: c.a, y: c.b, terrain };
 }
 
 /** Checks whether a command list directly ends the battle, unlocks map tiles (MAP_CHIP), or removes/routs enemies. */
 function inspectTerminationCommands(
   cmds: Command[],
   enemyOfficers: Set<number>,
-): { endsBattle: boolean; unlocksMap: boolean; removed: Set<number> } {
+): { endsBattle: boolean; unlocksMap: boolean; mapChips: { x: number; y: number; terrain: number }[]; removed: Set<number> } {
   const hasGameOver = cmds.some((c) => c.name === 'GAME_OVER');
   // Note: GOTO_BLOCK switches script blocks inside a multi-phase battle (e.g. lowering a drawbridge / Phase 2),
   // just like LEAVE_GROUP — ONLY BATTLE_END, NEXT_CHAPTER, and ENDING actually terminate the battle!
@@ -301,7 +356,13 @@ function inspectTerminationCommands(
         c.name === 'NEXT_CHAPTER' ||
         c.name === 'ENDING',
     );
-  const unlocksMap = !hasGameOver && cmds.some((c) => c.name === 'MAP_CHIP');
+  const mapChips: { x: number; y: number; terrain: number }[] = [];
+  if (!hasGameOver) {
+    for (const c of cmds) {
+      if (c.name === 'MAP_CHIP') mapChips.push(decodeMapChipCmd(c));
+    }
+  }
+  const unlocksMap = mapChips.length > 0;
   const removed = new Set<number>();
   for (const c of cmds) {
     if ((c.name === 'REMOVE' || c.name === 'UNIT_FORCE') && enemyOfficers.has(c.officer)) {
@@ -311,12 +372,17 @@ function inspectTerminationCommands(
       removed.add(c.officer);
     }
   }
-  return { endsBattle, unlocksMap, removed };
+  return { endsBattle, unlocksMap, mapChips, removed };
 }
 
-/** True when a record has an IF guard requiring any flag in `setFlags` whose guarded body executes MAP_CHIP. */
-function recordFlagUnlocksMap(stage: Stage, codeOffset: number, setFlags: number[]): boolean {
-  if (!setFlags.length) return false;
+/** Returns MAP_CHIP terrain overrides guarded by any flag in `setFlags` inside a record body. */
+function recordFlagUnlockChips(
+  stage: Stage,
+  codeOffset: number,
+  setFlags: number[],
+): { x: number; y: number; terrain: number }[] {
+  if (!setFlags.length) return [];
+  const chips: { x: number; y: number; terrain: number }[] = [];
   let pc = codeOffset;
   let matchRemaining = 0;
   for (let steps = 0; steps < 256; steps++) {
@@ -330,11 +396,11 @@ function recordFlagUnlocksMap(stage: Stage, codeOffset: number, setFlags: number
       }
       continue;
     }
-    if (c.name === 'MAP_CHIP' && matchRemaining > 0) return true;
+    if (c.name === 'MAP_CHIP' && matchRemaining > 0) chips.push(decodeMapChipCmd(c));
     if (matchRemaining > 0) matchRemaining--;
     if (c.name === 'GOTO_BLOCK' || c.name === 'NEXT_CHAPTER' || c.name === 'GAME_OVER' || c.name === 'ENDING') break;
   }
-  return false;
+  return chips;
 }
 
 /**
@@ -384,9 +450,10 @@ function peekGotoBlockTermination(
   cmds: Command[],
   enemyOfficers: Set<number>,
   flags: Uint8Array,
-): { endsBattle: boolean; unlocksMap: boolean; removed: Set<number> } {
+): { endsBattle: boolean; unlocksMap: boolean; mapChips: { x: number; y: number; terrain: number }[]; removed: Set<number> } {
   let endsBattle = false;
   let unlocksMap = false;
+  const mapChips: { x: number; y: number; terrain: number }[] = [];
   const removed = new Set<number>();
   for (const c of cmds) {
     if (c.name !== 'GOTO_BLOCK') continue;
@@ -401,10 +468,11 @@ function peekGotoBlockTermination(
       const sub = inspectTerminationCommands(bCmds, enemyOfficers);
       if (sub.endsBattle) endsBattle = true;
       if (sub.unlocksMap) unlocksMap = true;
+      mapChips.push(...sub.mapChips);
       for (const off of sub.removed) removed.add(off);
     }
   }
-  return { endsBattle, unlocksMap, removed };
+  return { endsBattle, unlocksMap, mapChips, removed };
 }
 
 /**
@@ -420,10 +488,11 @@ function analyzeEventTermination(
   stage: Stage,
   ctx: ScriptContextInfo,
   flags: Uint8Array,
-): { endsBattle: boolean; unlocksMap: boolean; removesCount: number; routsOfficers: number[] } {
+): { endsBattle: boolean; unlocksMap: boolean; mapChips: { x: number; y: number; terrain: number }[]; removesCount: number; routsOfficers: number[] } {
   const direct = inspectTerminationCommands(cmds, enemyOfficers);
   let endsBattle = direct.endsBattle || (commanderOfficer !== null && targetOfficer === commanderOfficer);
   let unlocksMap = direct.unlocksMap;
+  const mapChips: { x: number; y: number; terrain: number }[] = [...direct.mapChips];
   const removed = new Set(direct.removed);
 
   // Check chained trigger 12 (targetOfficer defeated) and SET_FLAG-gated records in the same active group
@@ -444,11 +513,16 @@ function analyzeEventTermination(
   const gotoDirect = peekGotoBlockTermination(stage, cmds, enemyOfficers, nextFlags);
   if (gotoDirect.endsBattle) endsBattle = true;
   if (gotoDirect.unlocksMap) unlocksMap = true;
+  mapChips.push(...gotoDirect.mapChips);
   for (const off of gotoDirect.removed) removed.add(off);
 
   for (const r2 of recs) {
-    if (!unlocksMap && setFlags.length > 0 && recordFlagUnlocksMap(stage, r2.code, setFlags)) {
-      unlocksMap = true;
+    if (setFlags.length > 0) {
+      const fChips = recordFlagUnlockChips(stage, r2.code, setFlags);
+      if (fChips.length > 0) {
+        unlocksMap = true;
+        mapChips.push(...fChips);
+      }
     }
     const isChainedDefeat = r2.trigger === 12 && r2.p1 === targetOfficer;
     const checkWithFlags = isChainedDefeat || setFlags.length > 0;
@@ -463,6 +537,7 @@ function analyzeEventTermination(
     const sub = inspectTerminationCommands(cmds2, enemyOfficers);
     if (sub.endsBattle) endsBattle = true;
     if (sub.unlocksMap) unlocksMap = true;
+    mapChips.push(...sub.mapChips);
     for (const off of sub.removed) removed.add(off);
     if (!endsBattle && peekLeaveGroupVictory(stage, ctx, cmds2, nextFlags).isVictory) {
       endsBattle = true;
@@ -470,12 +545,23 @@ function analyzeEventTermination(
     const gotoSub = peekGotoBlockTermination(stage, cmds2, enemyOfficers, nextFlags);
     if (gotoSub.endsBattle) endsBattle = true;
     if (gotoSub.unlocksMap) unlocksMap = true;
+    mapChips.push(...gotoSub.mapChips);
     for (const off of gotoSub.removed) removed.add(off);
   }
 
   if (commanderOfficer !== null && removed.has(commanderOfficer)) endsBattle = true;
   const routsOfficers = [...removed].filter((off) => off !== targetOfficer);
-  return { endsBattle, unlocksMap, removesCount: removed.size, routsOfficers };
+  // Deduplicate mapChips by (x, y)
+  const uniqChips: { x: number; y: number; terrain: number }[] = [];
+  const seenChip = new Set<number>();
+  for (const ch of mapChips) {
+    const k = (ch.y << 8) | ch.x;
+    if (!seenChip.has(k)) {
+      seenChip.add(k);
+      uniqChips.push(ch);
+    }
+  }
+  return { endsBattle, unlocksMap, mapChips: uniqChips, removesCount: removed.size, routsOfficers };
 }
 
 /**
@@ -488,6 +574,18 @@ function analyzeEventTermination(
  * (without `GAME_OVER`). Some stages (e.g. exit triggers that advance to a victory group) put
  * `BATTLE_END` inside the next group's auto-trigger (trigger 0 or 1).
  */
+function applySetFlagsToCopy(flags: Uint8Array, cmds: Command[]): Uint8Array {
+  let copy: Uint8Array | null = null;
+  for (const c of cmds) {
+    if (c.name !== 'SET_FLAG' || c.flag < 0 || c.flag >= 256) continue;
+    if (!copy) copy = flags.slice();
+    const mask = 0x80 >> (c.flag & 7);
+    if (c.clear === 0) copy[c.flag >> 3] |= mask;
+    else copy[c.flag >> 3] &= ~mask;
+  }
+  return copy ?? flags;
+}
+
 function peekLeaveGroupVictory(
   stage: Stage,
   ctx: ScriptContextInfo,
@@ -502,12 +600,19 @@ function peekLeaveGroupVictory(
   const curGroup = blk.records[startIdx].group;
   let nextIdx = startIdx;
   while (nextIdx < blk.records.length && blk.records[nextIdx].group === curGroup) nextIdx++;
-  if (nextIdx >= blk.records.length) return { isVictory: false, bonusExp: 0 };
-  const nextGroup = blk.records[nextIdx].group;
-  for (let i = nextIdx; i < blk.records.length && blk.records[i].group === nextGroup; i++) {
-    const r = blk.records[i];
+  let targetBlk = blk;
+  if (nextIdx >= blk.records.length) {
+    const fallBlk = stage.blocks[ctx.block + 1];
+    if (!fallBlk || !fallBlk.records.length) return { isVictory: false, bonusExp: 0 };
+    targetBlk = fallBlk;
+    nextIdx = 0;
+  }
+  const nextGroup = targetBlk.records[nextIdx].group;
+  const nextFlags = applySetFlagsToCopy(flags, cmds);
+  for (let i = nextIdx; i < targetBlk.records.length && targetBlk.records[i].group === nextGroup; i++) {
+    const r = targetBlk.records[i];
     if (r.trigger !== 0 && r.trigger !== 1) continue;
-    const nCmds = walkReachableCommands(stage, r.code, flags);
+    const nCmds = walkReachableCommands(stage, r.code, nextFlags);
     if (!nCmds.length || nCmds.some((c) => c.name === 'GAME_OVER')) continue;
     const endIdx = nCmds.findIndex((c) => c.name === 'BATTLE_END' || c.name === 'NEXT_CHAPTER' || c.name === 'ENDING');
     if (endIdx >= 0 && nCmds[endIdx + 1]?.name !== 'GAME_OVER') {
@@ -516,6 +621,40 @@ function peekLeaveGroupVictory(
     }
   }
   return { isVictory: false, bonusExp: 0 };
+}
+
+/**
+ * Peeks into the immediately following group's auto-triggers (trigger 0/1) when `cmds` contains `LEAVE_GROUP`
+ * (without `GAME_OVER`). Applies `SET_FLAG` from `cmds` to cloned `nextFlags` so flag-branched transitions
+ * (e.g. Eight-Gate formation weak-point defeat -> SET_FLAG -> HALVE enemy morale + 6 retreats vs 18 chargers!)
+ * are predicted with 100% accuracy!
+ */
+function peekLeaveGroupCommands(
+  stage: Stage,
+  ctx: ScriptContextInfo,
+  cmds: Command[],
+  flags: Uint8Array,
+): Command[] {
+  if (cmds.some((c) => c.name === 'GAME_OVER')) return [];
+  if (!cmds.some((c) => c.name === 'LEAVE_GROUP')) return [];
+  const blk = stage.blocks[ctx.block];
+  if (!blk || !blk.records.length) return [];
+  const startIdx = ctx.group < blk.records.length ? ctx.group : 0;
+  const curGroup = blk.records[startIdx].group;
+  let nextIdx = startIdx;
+  while (nextIdx < blk.records.length && blk.records[nextIdx].group === curGroup) nextIdx++;
+  if (nextIdx >= blk.records.length) return [];
+  const nextGroup = blk.records[nextIdx].group;
+  const nextFlags = applySetFlagsToCopy(flags, cmds);
+  const out: Command[] = [];
+  for (let i = nextIdx; i < blk.records.length && blk.records[i].group === nextGroup; i++) {
+    const r = blk.records[i];
+    if (r.trigger !== 0 && r.trigger !== 1) continue;
+    const nCmds = walkReachableCommands(stage, r.code, nextFlags);
+    if (!nCmds.length || nCmds.some((c) => c.name === 'GAME_OVER')) continue;
+    out.push(...nCmds);
+  }
+  return out;
 }
 
 export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIntel | null {
@@ -542,10 +681,12 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
   const flags = ctx?.flags ?? new Uint8Array(32);
 
   const duels: DuelOpportunity[] = [];
+  const reserveDuels: DuelOpportunity[] = [];
   const exits: ExitObjective[] = [];
   const npcExits: ExitObjective[] = [];
   const treasures: TreasureObjective[] = [];
   const adjEvents: AdjacencyEvent[] = [];
+  const reserveAdjEvents: AdjacencyEvent[] = [];
   const ambushes: AmbushWarning[] = [];
   const mapSwitches: MapSwitchObjective[] = [];
   let scriptDeadline: number | undefined;
@@ -557,7 +698,14 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
   const allAllyOfficers = new Set(
     [...s.bySlot.values()].filter((u) => u.slot < 15).map((u) => u.officer),
   );
+  const reserveAllyOfficers = new Set(
+    (s.reserves ?? []).filter((u) => u.slot < 15).map((u) => u.officer),
+  );
+  const reserveEnemyOfficers = new Set(
+    (s.reserves ?? []).filter((u) => u.slot >= 15).map((u) => u.officer),
+  );
   const enemyOfficers = new Set(s.enemies.map((u) => u.officer));
+  const allEnemyOfficers = new Set<number>([...enemyOfficers, ...reserveEnemyOfficers]);
   let inferredVictoryOfficer: number | null = victoryOfficer;
   let hasRoutVictoryTrigger = false;
   let hasExitVictoryTrigger = false;
@@ -593,7 +741,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
 
   if (stage && ctx) {
     const reserveCoords = new Map<number, [number, number][]>();
-    const excludedAllyOfficers = new Set<number>(allAllyOfficers);
+    const excludedAllyOfficers = new Set<number>([...allAllyOfficers, ...reserveAllyOfficers]);
     const addReserve = (officer: number, x: number, y: number) => {
       let arr = reserveCoords.get(officer);
       if (!arr) {
@@ -602,21 +750,41 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       }
       arr.push([x, y]);
     };
-    for (const c of stage.commands.values()) {
-      if (c.name === 'BATTLE_SETUP') {
-        for (const u of c.units) {
-          if (u.officer === 0xffff) continue;
-          if ((u.flags & 1) !== 0) addReserve(u.officer, u.x, u.y);
-          else if (!enemyOfficers.has(u.officer)) excludedAllyOfficers.add(u.officer);
-        }
-      } else if (c.name === 'BATTLE_UNITS') {
-        for (const u of c.units) {
-          if (u.officer === 0xffff) continue;
-          if (c.side === 0) addReserve(u.officer, u.x, u.y);
-          else if (!enemyOfficers.has(u.officer)) excludedAllyOfficers.add(u.officer);
-        }
+    // 1) Prefer live Status.Reserve deployment coordinates first (exact for current battle!)
+    for (const ru of s.reserves ?? []) {
+      if (ru.slot >= 15 && ru.x < s.width && ru.y < s.height) {
+        addReserve(ru.officer, ru.x, ru.y);
       }
     }
+    // 2) Then current battle block (+ preceding setup block) before falling back to other stage blocks
+    const addSetupCmds = (cmdsIter: Iterable<Command>) => {
+      for (const c of cmdsIter) {
+        if (c.name === 'BATTLE_SETUP') {
+          for (const u of c.units) {
+            if (u.officer === 0xffff) continue;
+            if ((u.flags & 1) !== 0) addReserve(u.officer, u.x, u.y);
+            else if (!allEnemyOfficers.has(u.officer)) excludedAllyOfficers.add(u.officer);
+          }
+        } else if (c.name === 'BATTLE_UNITS') {
+          for (const u of c.units) {
+            if (u.officer === 0xffff) continue;
+            if (c.side === 0) addReserve(u.officer, u.x, u.y);
+            else if (!allEnemyOfficers.has(u.officer)) excludedAllyOfficers.add(u.officer);
+          }
+        }
+      }
+    };
+    const localBlockCmds: Command[] = [];
+    for (const bi of [ctx.block, ctx.block - 1]) {
+      if (bi < 0 || bi >= stage.blocks.length) continue;
+      const b = stage.blocks[bi];
+      const nextOff = bi + 1 < stage.blocks.length ? stage.blocks[bi + 1].offset : stage.data.length;
+      for (const [off, c] of stage.commands) {
+        if (off >= b.offset && off < nextOff) localBlockCmds.push(c);
+      }
+    }
+    addSetupCmds(localBlockCmds);
+    addSetupCmds(stage.commands.values());
 
     const seenDuels = new Set<string>();
     const seenAdj = new Set<string>();
@@ -624,15 +792,89 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     const seenAmbushes = new Set<string>();
     const seenSwitches = new Set<string>();
 
+    // Pre-scan clear-flag guards and group-scoped victory switches (e.g. IF(set=[106], clr=[110]) -> REMOVE(boss),
+    // or group 3 checkpoint switches removed when LEAVE_GROUP enters group 4) so turn/area triggers that expire
+    // those switches are generically recognized in the forward model!
+    const victorySwitchClearFlags = new Set<number>();
+    const expiringVictorySwitchRecs = new Set<typeof recs[number]>();
+    let hasGroupVictorySwitches = false;
+    for (const r of recs) {
+      if (r.trigger !== 6) continue;
+      if (r.p1 !== 0x400 && !ourOfficers.has(r.p1)) continue;
+      const ownSet = new Set<number>();
+      const clearGuards: number[] = [];
+      const rawAll: Command[] = [];
+      let pc = r.code;
+      for (let step = 0; step < 128; step++) {
+        const c = stage.commands.get(pc);
+        if (!c) break;
+        pc += c.size;
+        if (c.name === 'END') break;
+        if (c.name === 'IF') {
+          for (const cf of c.clear) clearGuards.push(cf);
+        } else {
+          if (c.name === 'SET_FLAG' && c.clear === 0) ownSet.add(c.flag);
+          rawAll.push(c);
+        }
+      }
+      if (ownSet.size === 0) continue;
+      if (rawAll.some((c) => c.name === 'ADD_ITEM' || c.name === 'GAME_OVER' || c.name === 'PLACE' || c.name === 'REINFORCE' || c.name === 'BATTLE_UNITS')) {
+        continue;
+      }
+      const sub = inspectTerminationCommands(rawAll, enemyOfficers);
+      const gotoWin = peekGotoBlockTermination(stage, rawAll, enemyOfficers, flags).endsBattle;
+      const leaveWin = peekLeaveGroupVictory(stage, ctx, rawAll, flags).isVictory;
+      const removesCmd = inferredVictoryOfficer !== null && sub.removed.has(inferredVictoryOfficer);
+      if (sub.endsBattle || gotoWin || leaveWin || removesCmd) {
+        hasGroupVictorySwitches = true;
+        let addedClear = false;
+        for (const cf of clearGuards) {
+          if (!ownSet.has(cf)) {
+            victorySwitchClearFlags.add(cf);
+            addedClear = true;
+          }
+        }
+        if (addedClear) expiringVictorySwitchRecs.add(r);
+      }
+    }
+    let leaveGroupExpiresSwitches = false;
+    if (hasGroupVictorySwitches && stage && ctx) {
+      const blk = stage.blocks[ctx.block];
+      if (blk && blk.records.length) {
+        const startIdx = ctx.group < blk.records.length ? ctx.group : 0;
+        const curGroup = blk.records[startIdx].group;
+        let nextIdx = startIdx;
+        while (nextIdx < blk.records.length && blk.records[nextIdx].group === curGroup) nextIdx++;
+        let nextHasVictorySwitch = false;
+        if (nextIdx < blk.records.length) {
+          const nextGroup = blk.records[nextIdx].group;
+          for (let i = nextIdx; i < blk.records.length && blk.records[i].group === nextGroup; i++) {
+            const nr = blk.records[i];
+            if (nr.trigger !== 6) continue;
+            const nCmds = walkReachableCommands(stage, nr.code, flags);
+            const sub = inspectTerminationCommands(nCmds, enemyOfficers);
+            if (sub.endsBattle || (inferredVictoryOfficer !== null && sub.removed.has(inferredVictoryOfficer))) {
+              nextHasVictorySwitch = true;
+              break;
+            }
+          }
+        }
+        leaveGroupExpiresSwitches = !nextHasVictorySwitch;
+      }
+    }
+
     for (const r of recs) {
       const cmds = walkReachableCommands(stage, r.code, flags);
       if (!cmds.length) continue;
 
       // 1) Adjacency events (trigger 4: p1 = acting officer or 0x400, p2 = neighbour officer)
       if (r.trigger === 4) {
-        const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
-        const enemyOk = enemyOfficers.has(r.p2);
-        if (actorOk && enemyOk) {
+        const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1) || reserveAllyOfficers.has(r.p1);
+        const enemyOnField = enemyOfficers.has(r.p2);
+        const enemyInReserve = !enemyOnField && reserveEnemyOfficers.has(r.p2);
+        const actorOnField = r.p1 === 0x400 || ourOfficers.has(r.p1);
+        if (actorOk && (enemyOnField || enemyInReserve)) {
+          const isReservedEv = enemyInReserve || !actorOnField;
           const duelCmd = cmds.find((c) => c.name === 'DUEL');
           if (duelCmd && duelCmd.name === 'DUEL') {
             const key = `${r.p1}:${r.p2}`;
@@ -642,8 +884,8 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               const defeatsEnemy = cmds.some(
                 (c) => (c.name === 'REMOVE' && c.officer === r.p2) || c.name === 'BATTLE_END',
               );
-              const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, ctx, flags);
-              duels.push({
+              const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, allEnemyOfficers, recs, stage, ctx, flags);
+              const entry: DuelOpportunity = {
                 actorOfficer: r.p1,
                 enemyOfficer: r.p2,
                 givesItem,
@@ -652,11 +894,14 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                 removesCount: term.removesCount,
                 ...(term.routsOfficers.length ? { routsOfficers: term.routsOfficers } : {}),
                 ...(term.unlocksMap ? { unlocksMap: true } : {}),
-              });
+                ...(term.mapChips.length ? { mapChips: term.mapChips } : {}),
+              };
+              if (isReservedEv) reserveDuels.push(entry);
+              else duels.push(entry);
             }
           } else {
             // Non-duel beneficial adjacency events: defection/recruit, enemy leaves, enemy halved, free item, MAP_CHIP unlock, or instant battle victory!
-            const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, enemyOfficers, recs, stage, ctx, flags);
+            const term = analyzeEventTermination(cmds, r.p2, commanderOfficer, allEnemyOfficers, recs, stage, ctx, flags);
             const kind: AdjacencyEvent['kind'] | null = cmds.some((c) => c.name === 'UNIT_FORCE' && c.officer === r.p2)
               ? 'defect'
               : cmds.some((c) => c.name === 'REMOVE' && c.officer === r.p2)
@@ -674,7 +919,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               const key = `${r.p1}:${r.p2}:${kind}`;
               if (!seenAdj.has(key)) {
                 seenAdj.add(key);
-                adjEvents.push({
+                const entry: AdjacencyEvent = {
                   actorOfficer: r.p1,
                   enemyOfficer: r.p2,
                   kind,
@@ -682,7 +927,10 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                   removesCount: term.removesCount,
                   ...(term.routsOfficers.length ? { routsOfficers: term.routsOfficers } : {}),
                   ...(term.unlocksMap ? { unlocksMap: true } : {}),
-                });
+                  ...(term.mapChips.length ? { mapChips: term.mapChips } : {}),
+                };
+                if (isReservedEv) reserveAdjEvents.push(entry);
+                else adjEvents.push(entry);
               }
             }
           }
@@ -695,10 +943,46 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       const leaveRes = !directVictory ? peekLeaveGroupVictory(stage, ctx, cmds, flags) : { isVictory: false, bonusExp: 0 };
       const isVictory = directVictory || leaveRes.isVictory;
 
-      // 2) Turn-based (trigger 9, p1 = 1-based battle turn) or defeat/area-triggered enemy reinforcements & garrison wake-ups
-      const { count: enemySpawns, spawnCoords, wakeups } = extractEnemySpawns(cmds, excludedAllyOfficers, reserveCoords);
+      // 2) Turn-based (trigger 9, p1 = 1-based battle turn) or defeat/area-triggered enemy reinforcements, wakeups, HALVE & switch expiry
+      const leaveExtraCmds = !isVictory && !hasGameOver ? peekLeaveGroupCommands(stage, ctx, cmds, flags) : [];
+      const effCmds = leaveExtraCmds.length > 0 ? [...cmds, ...leaveExtraCmds] : cmds;
+      const { count: enemySpawns, spawnCoords, spawnOfficers, wakeups } = extractEnemySpawns(
+        effCmds,
+        excludedAllyOfficers,
+        reserveCoords,
+        reserveAllyOfficers,
+      );
+      let halvePlayerHp = 0;
+      let halvePlayerMorale = 0;
+      let halveEnemyHp = 0;
+      let halveEnemyMorale = 0;
+      const leavesGroup = cmds.some((c) => c.name === 'LEAVE_GROUP');
+      let expiresVictorySwitches = leaveGroupExpiresSwitches && leavesGroup;
+      for (const c of effCmds) {
+        if (c.name === 'HALVE') {
+          if (c.a === 0) {
+            if (c.b === 0) halvePlayerMorale++;
+            else halvePlayerHp++;
+          } else {
+            if (c.b === 0) halveEnemyMorale++;
+            else halveEnemyHp++;
+          }
+        } else if (c.name === 'SET_FLAG' && c.clear === 0 && victorySwitchClearFlags.has(c.flag)) {
+          expiresVictorySwitches = true;
+        }
+      }
+      const hasScriptEffect =
+        halvePlayerHp > 0 || halvePlayerMorale > 0 || halveEnemyHp > 0 || halveEnemyMorale > 0 || expiresVictorySwitches;
+      const effectPatch = {
+        ...(halvePlayerHp > 0 ? { halvePlayerHp } : {}),
+        ...(halvePlayerMorale > 0 ? { halvePlayerMorale } : {}),
+        ...(halveEnemyHp > 0 ? { halveEnemyHp } : {}),
+        ...(halveEnemyMorale > 0 ? { halveEnemyMorale } : {}),
+        ...(expiresVictorySwitches ? { expiresVictorySwitches: true } : {}),
+        ...(leavesGroup ? { leavesGroup: true } : {}),
+      };
       const currentTurn1Based = s.turn + 1;
-      if ((enemySpawns > 0 || wakeups.length > 0) && !isVictory && !hasGameOver) {
+      if ((enemySpawns > 0 || spawnOfficers.length > 0 || wakeups.length > 0 || hasScriptEffect) && !isVictory && !hasGameOver) {
         if (r.trigger === 9 && r.p1 > currentTurn1Based) {
           const key = `turn:${r.p1}`;
           if (!seenAmbushes.has(key)) {
@@ -713,7 +997,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               turn: r.p1,
               spawnCount: enemySpawns,
               ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
+              ...(spawnOfficers.length > 0 ? { spawnOfficers } : {}),
               ...(wakeups.length > 0 ? { wakeups } : {}),
+              ...effectPatch,
             });
           }
         } else if (r.trigger === 12 && enemyOfficers.has(r.p1)) {
@@ -730,7 +1016,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
               turn: 0,
               spawnCount: enemySpawns,
               ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
+              ...(spawnOfficers.length > 0 ? { spawnOfficers } : {}),
               ...(wakeups.length > 0 ? { wakeups } : {}),
+              ...effectPatch,
             });
           }
         } else if ((r.trigger === 6 || r.trigger === 11) && !cmds.some((c) => c.name === 'MAP_CHIP')) {
@@ -757,7 +1045,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
                 turn: 0,
                 spawnCount: enemySpawns,
                 ...(spawnCoords.length > 0 ? { spawnCoords } : {}),
+                ...(spawnOfficers.length > 0 ? { spawnOfficers } : {}),
                 ...(wakeups.length > 0 ? { wakeups } : {}),
+                ...effectPatch,
               });
             }
           }
@@ -778,6 +1068,9 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       if ((r.trigger === 6 || r.trigger === 11) && !isVictory && !hasGameOver) {
         const actorOk = r.p1 === 0x400 || ourOfficers.has(r.p1);
         const itemIds = cmds.filter((c): c is Extract<Command, { name: 'ADD_ITEM' }> => c.name === 'ADD_ITEM').map((c) => c.item);
+        const goldAmount = cmds
+          .filter((c): c is Extract<Command, { name: 'DATA' }> => c.name === 'DATA' && c.kind === 2 && c.value > 0)
+          .reduce((acc, c) => acc + c.value, 0);
         const x1 = (r.p2 >> 8) & 0xff;
         const y1 = r.p2 & 0xff;
         const x2 = r.trigger === 11 ? (r.p3 >> 8) & 0xff : x1;
@@ -786,29 +1079,62 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
         const ty1 = Math.min(y1, y2);
         const tx2 = Math.max(x1, x2);
         const ty2 = Math.max(y1, y2);
-        if (actorOk && itemIds.length > 0) {
+        if (actorOk && (itemIds.length > 0 || (goldAmount > 0 && enemySpawns === 0))) {
           const key = `${r.p1}:${tx1},${ty1},${tx2},${ty2}`;
           if (!seenTreasures.has(key)) {
             seenTreasures.add(key);
-            treasures.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2, itemIds });
+            treasures.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2, itemIds, ...(goldAmount > 0 ? { goldAmount } : {}) });
           }
         }
         if (actorOk && cmds.some((c) => c.name === 'MAP_CHIP')) {
           const key = `${r.p1}:${tx1},${ty1},${tx2},${ty2}`;
           if (!seenSwitches.has(key)) {
             seenSwitches.add(key);
-            const MAP_CHIP_TERRAIN = [19, 10, 0, 3, 4, 8];
             const mapChips = cmds
               .filter((c): c is Extract<Command, { name: 'MAP_CHIP' }> => c.name === 'MAP_CHIP')
-              .map((c) => {
-                const k = c.c & 0x7f;
-                const terrain =
-                  k === 2
-                    ? (c.c & 1 ? 4 : 0)
-                    : (MAP_CHIP_TERRAIN[k + (c.c & 1 ? 0 : 2)] ?? 0);
-                return { x: c.a, y: c.b, terrain };
-              });
-            mapSwitches.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2, mapChips });
+              .map(decodeMapChipCmd);
+            mapSwitches.push({
+              officer: r.p1,
+              x1: tx1,
+              y1: ty1,
+              x2: tx2,
+              y2: ty2,
+              mapChips,
+              ...(enemySpawns > 0 ? { spawnCount: enemySpawns } : {}),
+              ...(enemySpawns > 0 && spawnCoords.length > 0 ? { spawnCoords } : {}),
+              ...(spawnOfficers.length > 0 ? { spawnOfficers } : {}),
+            });
+          }
+        } else if (
+          r.trigger === 6 &&
+          actorOk &&
+          itemIds.length === 0 &&
+          cmds.some((c) => c.name === 'SET_FLAG' && c.clear === 0) &&
+          !cmds.some((c) => c.name === 'PLACE' || c.name === 'REINFORCE' || c.name === 'BATTLE_UNITS')
+        ) {
+          // Flag-chained multi-checkpoint victory objective: IF(/f_self) SET_FLAG(f_self) IF(siblings/) -> BATTLE_END / GOTO_BLOCK(win) / REMOVE(commander)
+          const rawAll: Command[] = [];
+          let pc = r.code;
+          for (let step = 0; step < 128; step++) {
+            const c = stage.commands.get(pc);
+            if (!c) break;
+            pc += c.size;
+            if (c.name === 'END') break;
+            if (c.name !== 'IF') rawAll.push(c);
+          }
+          const hasBad = rawAll.some((c) => c.name === 'GAME_OVER' || c.name === 'PLACE' || c.name === 'REINFORCE' || c.name === 'BATTLE_UNITS');
+          if (!hasBad) {
+            const sub = inspectTerminationCommands(rawAll, enemyOfficers);
+            const gotoWin = peekGotoBlockTermination(stage, rawAll, enemyOfficers, flags).endsBattle;
+            const leaveWin = peekLeaveGroupVictory(stage, ctx, rawAll, flags).isVictory;
+            const removesCmd = inferredVictoryOfficer !== null && sub.removed.has(inferredVictoryOfficer);
+            if (sub.endsBattle || gotoWin || leaveWin || removesCmd) {
+              const key = `${r.p1}:${tx1},${ty1},${tx2},${ty2}`;
+              if (!seenSwitches.has(key)) {
+                seenSwitches.add(key);
+                mapSwitches.push({ officer: r.p1, x1: tx1, y1: ty1, x2: tx2, y2: ty2, endsBattle: true });
+              }
+            }
           }
         }
       }
@@ -825,7 +1151,15 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
       } else if (r.trigger === 6 && (r.p1 === 0x400 || ourOfficers.has(r.p1))) {
         const x = (r.p2 >> 8) & 0xff;
         const y = r.p2 & 0xff;
-        exits.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, teamBonusExp: bonusExp });
+        if (expiringVictorySwitchRecs.has(r)) {
+          const key = `${r.p1}:${x},${y},${x},${y}`;
+          if (!seenSwitches.has(key)) {
+            seenSwitches.add(key);
+            mapSwitches.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, endsBattle: true });
+          }
+        } else {
+          exits.push({ officer: r.p1, x1: x, y1: y, x2: x, y2: y, teamBonusExp: bonusExp });
+        }
       } else if (r.trigger === 6 && allAllyOfficers.has(r.p1) && !ourOfficers.has(r.p1)) {
         const x = (r.p2 >> 8) & 0xff;
         const y = r.p2 & 0xff;
@@ -865,6 +1199,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
 
   return {
     duels,
+    ...(reserveDuels.length ? { reserveDuels } : {}),
     victoryOfficer: inferredVictoryOfficer,
     defeatOfficer,
     combatVictoryBonusExp,
@@ -876,6 +1211,7 @@ export function analyzeStageIntel(s: BattleState, stage?: Stage | null): StageIn
     preferredVictory,
     treasures,
     adjEvents,
+    ...(reserveAdjEvents.length ? { reserveAdjEvents } : {}),
     ambushes,
     ...(mapSwitches.length ? { mapSwitches } : {}),
     ...(scriptDeadline !== undefined ? { scriptDeadline } : {}),

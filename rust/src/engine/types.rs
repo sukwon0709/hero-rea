@@ -147,6 +147,7 @@ pub const TERRAIN_VILLAGE: u8 = 8;
 pub const TERRAIN_FORTRESS: u8 = 13;
 pub const TERRAIN_BARRACKS: u8 = 14;
 pub const TERRAIN_FOREST: u8 = 1;
+pub const TERRAIN_BRIDGE: u8 = 4;
 
 pub const TACTIC_TERRAIN: [[u8; 4]; 3] = [
     [1, 7, 0, 6],
