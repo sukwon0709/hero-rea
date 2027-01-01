@@ -408,6 +408,7 @@ export function isChargingBossDangerous(
   const bossAtk = attackPower(bo, bu.morale, ai.items);
   let minDist = 999;
   let minAllyMaxHp = 9999;
+  let minAllyHpPct = 100;
   let sumMaxHp = 0;
   let sumHpPct = 0;
   for (const u of bs.ours) {
@@ -415,11 +416,14 @@ export function isChargingBossDangerous(
     if (d < minDist) minDist = d;
     if (u.maxTroops < minAllyMaxHp) minAllyMaxHp = u.maxTroops;
     sumMaxHp += u.maxTroops;
-    sumHpPct += (u.troops * 100) / Math.max(1, u.maxTroops);
+    const hpPct = (u.troops * 100) / Math.max(1, u.maxTroops);
+    if (hpPct < minAllyHpPct) minAllyHpPct = hpPct;
+    sumHpPct += hpPct;
   }
   const avgAllyMaxHp = bs.ours.length > 0 ? sumMaxHp / bs.ours.length : minAllyMaxHp;
   const refAllyHp = bs.ours.length >= 4 ? avgAllyMaxHp : minAllyMaxHp;
   const avgHpPct = bs.ours.length > 0 ? sumHpPct / bs.ours.length : 0;
+  const hasHealer = bs.ours.some((u) => u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY);
   const chargingFoes = bs.enemies.filter((e) => {
     const eu = ai.units[e.slot];
     return eu && eu.status === Status.Field && (eu.mode === 0 || eu.mode === 1);
@@ -429,13 +433,21 @@ export function isChargingBossDangerous(
   if (bs.enemies.length >= 3) {
     const vipU = bs.ours.find((u) => u.slot === bs.leader);
     const vipHpPct = vipU ? (vipU.troops * 100) / Math.max(1, vipU.maxTroops) : avgHpPct;
+    const bossThreatCap = hasHealer ? Math.max(460, refAllyHp * 0.74) : Math.max(410, refAllyHp * 0.65);
+    const healthyFullSquad =
+      bs.ours.length >= 5 &&
+      avgHpPct >= 76 &&
+      vipHpPct >= 66 &&
+      bossAtk < bossThreatCap &&
+      (minDist > bossMov + 1 || (hasHealer && avgHpPct >= 80 && minAllyHpPct >= 45));
     const dominatingNonLethal =
-      bs.ours.length >= 4 &&
-      avgHpPct >= 78 &&
-      vipHpPct >= 68 &&
-      chargingFoes <= bs.ours.length + 3 &&
-      bossAtk < Math.max(390, refAllyHp * 0.62) &&
-      (minDist > bossMov || bs.ours.length >= bs.enemies.length);
+      healthyFullSquad ||
+      (bs.ours.length >= 4 &&
+        avgHpPct >= 78 &&
+        vipHpPct >= 68 &&
+        chargingFoes <= bs.ours.length + 3 &&
+        bossAtk < Math.max(390, refAllyHp * 0.62) &&
+        (minDist > bossMov || bs.ours.length >= bs.enemies.length));
     if (dominatingNonLethal) return false;
     return minDist <= bossMov + 6 || (chargingFoes >= 8 && minDist <= bossMov + 14);
   }
@@ -944,11 +956,15 @@ export function evaluateDirectiveTransition(
       bs.enemies.length <= 2 && onRecoveryTerrain(ai, bu.x, bu.y) ? passableAdjTiles(ai, bu.x, bu.y, 0).length : 4;
     const baseKillBuf =
       bs.enemies.length === 1 && openBossAdj >= 3
-        ? bo && bo.hp >= 2200
-          ? 4
-          : bo && bo.hp >= 1200
+        ? bs.ours.length >= 5
+          ? bo && bo.hp >= 2200
             ? 3
             : 2
+          : bo && bo.hp >= 2200
+            ? 4
+            : bo && bo.hp >= 1200
+              ? 3
+              : 2
         : bo && bo.hp >= 2200
           ? 5
           : bo && bo.hp >= 1200
@@ -973,7 +989,11 @@ export function evaluateDirectiveTransition(
     if (turnsList.length > 0) {
       turnsList.sort((a, b) => a - b);
       bossApproachTurns = turnsList.length >= 2 ? turnsList[1] : turnsList[0];
-      if (remTurns <= bossApproachTurns + bossKillBuffer) {
+      const effBossBuf =
+        dir.phase === 'CLEAR_THREATS' && bs.enemies.length >= 3
+          ? baseKillBuf + chokeBuf + Math.min(2, bs.enemies.length - 1)
+          : bossKillBuffer;
+      if (remTurns <= bossApproachTurns + effBossBuf) {
         bossDeadlineUrgent = true;
       }
     }
@@ -1052,7 +1072,18 @@ export function evaluateDirectiveTransition(
   ) {
     const ru = ai.units[bs.enemies[0].slot];
     const ro = ai.officers[ru.officer];
-    routKillBuffer = ro && ro.hp >= 2200 ? 5 : ro && ro.hp >= 1200 ? 4 : 3;
+    const openRoutAdj = onRecoveryTerrain(ai, ru.x, ru.y) ? passableAdjTiles(ai, ru.x, ru.y, 0).length : 4;
+    const routChokeBuf = openRoutAdj <= 1 ? 5 : openRoutAdj <= 2 ? 3 : 0;
+    routKillBuffer =
+      (bs.ours.length >= 5 && openRoutAdj >= 3
+        ? ro && ro.hp >= 2200
+          ? 3
+          : 2
+        : ro && ro.hp >= 2200
+          ? 5
+          : ro && ro.hp >= 1200
+            ? 4
+            : 3) + routChokeBuf;
     const rTurns: number[] = [];
     for (const ally of bs.ours) {
       const au = ai.units[ally.slot];
@@ -1169,6 +1200,8 @@ export function evaluateDirectiveTransition(
 
   // 1B-pre) Early 2-Foe Sandbag Protection on routVictoryOnly maps (e.g. 태산/하구/팽성):
   // Lock the safest 1 of the last 2 enemies BEFORE KILL-FUNNEL kills both in a single turn and ends 15+ turns early!
+  const minDominateFarmHpPct =
+    hasBandOrSupply && bs.ours.length >= 4 && bs.ours.length >= bs.enemies.length * 2 ? 55 : 70;
   if (
     Boolean(intel?.routVictoryOnly) &&
     !bossNotSpawnedYet &&
@@ -1180,7 +1213,7 @@ export function evaluateDirectiveTransition(
     !exitDeadlineUrgent &&
     nextTurnNum < dir.closeoutTurn &&
     bs.ours.length >= 3 &&
-    avgAllyHpPct >= 70 &&
+    avgAllyHpPct >= minDominateFarmHpPct &&
     bs.enemies.length === 2 &&
     (hasBandOrSupply || hasZeroDmgCaster || openRecCount > 0)
   ) {
@@ -1221,7 +1254,7 @@ export function evaluateDirectiveTransition(
 
   // 1B-boss) Re-Lock Safe Boss after dominating early clash OR when all remaining foes are passive HOLD/Wait:
   // If boss protection was lifted during an early multi-enemy rush, re-protect the boss as soon as our squad
-  // dominates (ours >= enemies, <=8 foes left, avg HP>=75%, >=10 turns left, boss not lethal) so we sweep ALL guards
+  // dominates (ours >= enemies, <=8 foes left, healthy HP, >=10 turns left, boss not lethal) so we sweep ALL guards
   // AND roll into full-clock FARM_CLOCK instead of ending 15-28 turns early!
   const allEnemiesPassiveNow =
     bs.enemies.length > 0 &&
@@ -1229,6 +1262,8 @@ export function evaluateDirectiveTransition(
       const eu = ai.units[e.slot];
       return eu && (eu.mode === 2 || eu.mode === 3);
     });
+  const minBossRelockHpPct =
+    hasBandOrSupply && bs.ours.length >= 4 && bs.ours.length >= bs.enemies.length * 2 ? 55 : 75;
   if (
     !intel?.routVictoryOnly &&
     !bossNotSpawnedYet &&
@@ -1242,7 +1277,7 @@ export function evaluateDirectiveTransition(
     bs.enemies.length >= 2 &&
     bs.enemies.length <= 8 &&
     (bs.ours.length >= bs.enemies.length || (allEnemiesPassiveNow && bs.ours.length >= 4)) &&
-    avgAllyHpPct >= 75 &&
+    avgAllyHpPct >= minBossRelockHpPct &&
     (hasBandOrSupply || hasZeroDmgCaster || openRecCount > 0) &&
     !isChargingBossDangerous(bs, ai, intel, bossSlot, dir.winMethod)
   ) {
@@ -1292,12 +1327,14 @@ export function evaluateDirectiveTransition(
     const sbHarmless = sbO.cls === CLASS_BAND || sbO.cls === CLASS_SUPPLY || sbO.cls === 17;
     const sbOnRec = onRecoveryTerrain(ai, sbU.x, sbU.y);
     const sbPassive = sbU.mode === 2 || sbU.mode === 3;
+    const sbDyingMobile = !sbPassive && !sbOnRec && !sbHarmless && sbO.hp < Math.min(200, maxHp(sbO) * 0.25);
     const sbSafeToFarm =
-      sbHarmless ||
-      sbOnRec ||
-      sbPassive ||
-      (openRecCount > 0 && avgAllyHpPct >= 60 && (sbO.force < 92 || sbO.level + 4 <= maxAllyLv)) ||
-      (hasBandOrSupply && avgAllyHpPct >= 65 && (sbO.force < 92 || sbO.level + 4 <= maxAllyLv));
+      !sbDyingMobile &&
+      (sbHarmless ||
+        sbOnRec ||
+        sbPassive ||
+        (openRecCount > 0 && avgAllyHpPct >= 60 && (sbO.force < 92 || sbO.level + 4 <= maxAllyLv)) ||
+        (hasBandOrSupply && avgAllyHpPct >= 60 && (sbO.force < 92 || sbO.level + 4 <= maxAllyLv)));
     if (sbSafeToFarm) {
       const nextPhase: BattlePhaseMode =
         sbOnRec || sbHarmless || hasBandOrSupply || openRecCount === 0 || (sbPassive && hasZeroDmgCaster)
@@ -1323,10 +1360,9 @@ export function evaluateDirectiveTransition(
             focusTargets: [],
             keepAliveSlots: keepList,
             forbidEarlyEnd: true,
-            closeoutTurn: safeClose,
             summary:
               nextPhase === 'FARM_CLOCK'
-                ? `Auto-farm sandbag s${sb.slot} with Band/support battery until T${safeClose}`
+                ? `Auto-farm sandbag s${sb.slot} with Band/support battery (dynamic clock)`
                 : `Auto-herd sandbag s${sb.slot} onto recovery tile for full-clock EXP`,
           },
           remainingQueue: [],
@@ -1336,8 +1372,17 @@ export function evaluateDirectiveTransition(
     }
   }
 
-  // 2) CLEAR_THREATS completed: all focus targets eliminated!
-  if (dir.phase === 'CLEAR_THREATS' && dir.focusTargets.length === 0) {
+  // 2) CLEAR_THREATS completed: all focus targets eliminated (OR only a safe farmable boss remains in focusTargets)!
+  const onlySafeBossFocused =
+    !intel?.routVictoryOnly &&
+    !bossNotSpawnedYet &&
+    bossSlot !== NONE &&
+    bs.enemies.length === 1 &&
+    bs.enemies[0].slot === bossSlot &&
+    dir.focusTargets.length === 1 &&
+    dir.focusTargets[0] === bossSlot &&
+    !isChargingBossDangerous(bs, ai, intel, bossSlot, dir.winMethod);
+  if (dir.phase === 'CLEAR_THREATS' && (dir.focusTargets.length === 0 || onlySafeBossFocused)) {
     // Check if there's a next pre-planned phase directive in the queue!
     while (remQueue.length > 0) {
       const next = remQueue.shift()!;
@@ -1350,6 +1395,7 @@ export function evaluateDirectiveTransition(
               ...next,
               phase: 'FARM_CLOCK',
               sandbagSlot: null,
+              focusTargets: [],
               keepAliveSlots: !intel?.routVictoryOnly ? [bossSlot] : [],
               forbidEarlyEnd: hasExits || !intel?.routVictoryOnly,
               summary: `Auto-pivot to HOLD-boss shuttle farm (${remTurns} turns left)`,
@@ -1368,19 +1414,80 @@ export function evaluateDirectiveTransition(
     }
 
     // No queued next phase: check if remaining non-boss enemies exist -> wake LLM or auto-farm!
-    const nonBossAlive = bs.enemies.filter((e) => e.slot !== bossSlot);
-    if (!bossNotSpawnedYet && nonBossAlive.length === 1 && dir.sandbagSlot === nonBossAlive[0].slot && remTurns >= 5) {
+    const nonBossAlive = bs.enemies.filter((e) => Boolean(intel?.routVictoryOnly) || e.slot !== bossSlot);
+    if (
+      !bossNotSpawnedYet &&
+      nonBossAlive.length === 1 &&
+      dir.sandbagSlot === nonBossAlive[0].slot &&
+      remTurns >= 5 &&
+      !routDeadlineUrgent &&
+      !bossDeadlineUrgent
+    ) {
       const sbU = ai.units[dir.sandbagSlot];
       const onRec = onRecoveryTerrain(ai, sbU.x, sbU.y);
       const nextPhase: BattlePhaseMode = onRec || hasBandOrSupply ? 'FARM_CLOCK' : 'HERD_SANDBAG';
+      const nextKeep = dir.keepAliveSlots.includes(dir.sandbagSlot)
+        ? dir.keepAliveSlots
+        : [...dir.keepAliveSlots, dir.sandbagSlot];
       return {
         directive: {
           ...dir,
           phase: nextPhase,
-          summary: nextPhase === 'FARM_CLOCK' ? `Auto-farm sandbag s${dir.sandbagSlot} on recovery/battery` : `Auto-herd sandbag s${dir.sandbagSlot} to recovery tile`,
+          focusTargets: [],
+          keepAliveSlots: nextKeep,
+          forbidEarlyEnd: true,
+          summary:
+            nextPhase === 'FARM_CLOCK'
+              ? `Auto-farm sandbag s${dir.sandbagSlot} on recovery/battery`
+              : `Auto-herd sandbag s${dir.sandbagSlot} to recovery tile`,
         },
         remainingQueue: [],
         autoAdvancedNote: `all threats cleared -> auto ${nextPhase} on s${dir.sandbagSlot}`,
+      };
+    }
+    if (Boolean(intel?.routVictoryOnly) && bs.enemies.length === 1) {
+      const lastSlot = bs.enemies[0].slot;
+      const lu = ai.units[lastSlot];
+      const lo = ai.officers[lu.officer];
+      const lastPassive = lu.mode === 2 || lu.mode === 3;
+      const lastOnRec = onRecoveryTerrain(ai, lu.x, lu.y);
+      const lastDying = !lastPassive && !lastOnRec && lo.hp < Math.min(200, maxHp(lo) * 0.25);
+      const canFarmRoutLast =
+        !bossNotSpawnedYet &&
+        dir.winMethod === 'rout' &&
+        remTurns >= 7 &&
+        !routDeadlineUrgent &&
+        !lastDying &&
+        bs.ours.length >= 2 &&
+        (hasBandOrSupply || hasZeroDmgCaster || openRecCount > 0) &&
+        (lastPassive || avgAllyHpPct >= 55);
+      if (canFarmRoutLast && nextTurnNum < dir.closeoutTurn) {
+        return {
+          directive: {
+            ...dir,
+            phase: 'FARM_CLOCK',
+            sandbagSlot: lastSlot,
+            sandbagRecTile: lastOnRec ? [lu.x, lu.y] : dir.sandbagRecTile,
+            focusTargets: [],
+            keepAliveSlots: [lastSlot],
+            forbidEarlyEnd: true,
+            summary: `Auto-farm final rout sandbag s${lastSlot} with Band/support battery (dynamic clock)`,
+          },
+          remainingQueue: [],
+          autoAdvancedNote: `1 foe left on rout map -> auto FARM_CLOCK on s${lastSlot}`,
+        };
+      }
+      return {
+        directive: {
+          ...dir,
+          phase: 'CLOSEOUT',
+          focusTargets: [lastSlot],
+          keepAliveSlots: [],
+          forbidEarlyEnd: false,
+          summary: `Auto-closeout remaining foe s${lastSlot} (${dir.winMethod})`,
+        },
+        remainingQueue: [],
+        autoAdvancedNote: `only final rout foe remains -> auto CLOSEOUT`,
       };
     }
     if (nonBossAlive.length === 0 && bs.enemies.length === 1 && bs.enemies[0].slot === bossSlot) {
@@ -1391,6 +1498,7 @@ export function evaluateDirectiveTransition(
         dir.winMethod === 'boss' &&
         !intel?.routVictoryOnly &&
         remTurns >= 7 &&
+        !bossDeadlineUrgent &&
         bs.ours.length >= 2 &&
         (hasBandOrSupply || hasZeroDmgCaster || openRecCount > 0) &&
         (bossPassive || avgAllyHpPct >= 62);
@@ -1407,13 +1515,13 @@ export function evaluateDirectiveTransition(
             ...dir,
             phase: 'FARM_CLOCK',
             sandbagSlot: null,
+            focusTargets: [],
             keepAliveSlots: !intel?.routVictoryOnly ? [bossSlot] : [],
             forbidEarlyEnd: hasExits || !intel?.routVictoryOnly,
-            closeoutTurn: safeBossClose,
-            summary: `Auto-farm remaining boss s${bossSlot} with Band/shuttle battery until T${safeBossClose}`,
+            summary: `Auto-farm remaining boss s${bossSlot} with Band/shuttle battery (dynamic clock)`,
           },
           remainingQueue: [],
-          autoAdvancedNote: `only boss remains -> auto FARM_CLOCK until T${safeBossClose}`,
+          autoAdvancedNote: `only boss remains -> auto FARM_CLOCK (dynamic clock)`,
         };
       }
       return {
@@ -2505,8 +2613,11 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       } else {
         const curHp = simFoeHp.get(m.action.target) ?? 0;
         const dmg = m.action.kind === DirectKind.Attack ? estimateActionDmg(ai, slot, m.action, curHp) : parseDmgFromDesc(m.desc) || 240;
-        // Keep >= 42 HP safety buffer on protected sandbags/bosses!
-        if (curHp - dmg < 42) return false;
+        const isSoleRoutFarm = Boolean(intel?.routVictoryOnly) && bs.enemies.length === 1 && directive.phase === 'FARM_CLOCK';
+        const effDmg = isSoleRoutFarm && m.action.kind === DirectKind.Attack ? Math.ceil(dmg * 1.55) : dmg;
+        const minSafeHp = isSoleRoutFarm ? 60 : 42;
+        // Keep >= 42 HP safety buffer (or crit-safe 1.55x + 60 HP on sole routVictoryOnly FARM_CLOCK foe)!
+        if (curHp - effDmg < minSafeHp) return false;
       }
     }
 
@@ -3585,12 +3696,13 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         const tMax = maxHp(to);
         const tOnRec = onRecoveryTerrain(ai, tu.x, tu.y);
         const dmg = estimateActionDmg(ai, slot, m.action, tHp);
+        const effDmg = Boolean(intel?.routVictoryOnly) && bs.enemies.length === 1 ? Math.ceil(dmg * 1.55) : dmg;
         const margin = protectedSet.has(tSlot)
           ? tOnRec
             ? Math.max(150, Math.floor(tMax * 0.22))
             : Math.max(220, Math.floor(tMax * 0.32))
           : 1;
-        if (tHp - dmg < margin) return false;
+        if (tHp - effDmg < margin) return false;
         const risk = parseThreatFromDesc(m.desc) + parseCounterFromDesc(m.desc) + sbWakeThreatAt(slot, m.action.destX, m.action.destY);
         return risk < o.hp * (hasLiveHpHealer ? 0.36 : 0.28);
       });
@@ -4920,12 +5032,14 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       survivalFallbacks.push({ cand, ver });
       continue;
     }
-    // Exit deadline check
+    // Exit deadline check: VIP must strictly reduce exit MP AND keep exit mathematically reachable next turn!
     if (exitDeadlineUrgent && directive.winMethod === 'exit' && vipCur && exitCoords.length > 0 && !ver.triggeredExit) {
       const vipAct = cand.actions.find((a) => a.slot === vipSlot);
       if (vipAct) {
         const nextMp = computeExitMp(ai, vipAct.destX, vipAct.destY, ai.officers[ai.units[vipSlot].officer].cls, exitCoords);
-        if (nextMp >= vipCurExitMp) {
+        const breaksReachability =
+          remTurns >= 2 && vipTurnsToExitNow <= remTurns && nextMp < 500 && Math.ceil(nextMp / vipMovNow) > remTurns - 1;
+        if (nextMp >= vipCurExitMp || breaksReachability) {
           rejectSummaries.push(`${cand.name}:exitStall`);
           continue;
         }
@@ -5539,6 +5653,19 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       if (remTurns <= 1 && f.ver.vipDeaths === 0 && (f.ver.triggeredExit || f.ver.triggeredEndingDuel || f.ver.bossKilledInSim)) {
         fsc += 20000;
       }
+      const fbKillsExitBossEarly =
+        directive.winMethod === 'exit' &&
+        !intel?.routVictoryOnly &&
+        exitBonus > combatBonus &&
+        remTurns >= 3 &&
+        (f.ver.bossKilledInSim || f.ver.triggeredEndingDuel);
+      const fbKillsBossEarly =
+        !fbKillsExitBossEarly &&
+        forbidBossEndNow &&
+        remTurns >= 6 &&
+        (f.ver.bossKilledInSim || f.ver.triggeredEndingDuel);
+      if (fbKillsExitBossEarly) fsc -= 10000;
+      else if (fbKillsBossEarly) fsc -= 9000;
       if (f.ver.vipWorstHpPct < 35) fsc -= (35 - f.ver.vipWorstHpPct) * 45;
       if (r5) {
         fsc -= (r5.vipDeadPct / 100) * 12000 + r5.allyDeathsAvg * 2000;

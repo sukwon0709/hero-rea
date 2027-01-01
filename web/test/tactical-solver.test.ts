@@ -2955,6 +2955,408 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
     expect(trans.directive.focusTargets).toContain(16);
     expect(trans.directive.keepAliveSlots).toContain(15); // Still protects exit-bonus boss s15!
   });
+
+  it('isChargingBossDangerous keeps non-lethal charging boss protected for healthy >=5-unit squad with healer, and releases if hurt or lethal', () => {
+    const { bs, ai } = makeFixture();
+    // Upgrade to a healthy 5-unit mid-game squad including a Supply healer (cls=18) facing 8 charging foes + non-lethal charging boss
+    ai.officers[0] = makeOfficer(15, 1100, 75, 70, 80, 1);
+    ai.officers[1] = makeOfficer(20, 1400, 96, 75, 92, 7);
+    ai.officers[2] = makeOfficer(18, 1300, 95, 50, 88, 7);
+    ai.officers.push(makeOfficer(14, 900, 55, 80, 75, 18)); // officer 6 = Supply healer
+    ai.officers.push(makeOfficer(14, 950, 60, 75, 70, 12)); // officer 7 = Band
+    ai.units[3] = { ...ai.units[0], officer: 6, status: Status.Field, x: 1, y: 2 };
+    ai.units[4] = { ...ai.units[0], officer: 7, status: Status.Field, x: 1, y: 3 };
+    // Non-lethal charging boss s15 (Lv17, force 72, cls=0 -> low bossAtk relative to 1130 avg maxHp) at distance 11
+    ai.officers[3] = makeOfficer(17, 1300, 72, 65, 75, 0);
+    ai.units[15].mode = AiMode.AttackNearest;
+    ai.units[15].x = 7;
+    ai.units[15].y = 5;
+    // Add 6 more charging guards (total 8 charging foes)
+    for (let s = 18; s <= 23; s++) {
+      ai.units[s] = { ...ai.units[17], officer: 5, status: Status.Field, x: 6, y: 3, mode: AiMode.AttackNearest };
+    }
+    const bigBs = {
+      ...bs,
+      ours: [0, 1, 2, 3, 4].map((slot) => {
+        const u = ai.units[slot];
+        const o = ai.officers[u.officer];
+        return {
+          slot,
+          officer: u.officer,
+          name: `a${slot}`,
+          cls: o.cls,
+          level: o.level,
+          exp: 0,
+          troops: o.hp,
+          maxTroops: maxHp(o),
+          x: u.x,
+          y: u.y,
+          acted: false,
+          morale: 100,
+          status: Status.Field,
+          side: 'ally' as const,
+        };
+      }),
+      enemies: [15, 16, 17, 18, 19, 20, 21, 22, 23].map((slot) => {
+        const u = ai.units[slot];
+        const o = ai.officers[u.officer];
+        return {
+          slot,
+          officer: u.officer,
+          name: `e${slot}`,
+          cls: o.cls,
+          level: o.level,
+          exp: 0,
+          troops: o.hp,
+          maxTroops: maxHp(o),
+          x: u.x,
+          y: u.y,
+          acted: false,
+          morale: 100,
+          status: Status.Field,
+          side: 'enemy' as const,
+        };
+      }),
+    } as unknown as BattleState;
+
+    // Healthy 5-unit squad with healer keeps non-lethal charging boss protected!
+    expect(isChargingBossDangerous(bigBs, ai, null, 15, 'boss')).toBe(false);
+
+    // If squad gets heavily damaged (avgHpPct < 76%), immediately release boss protection!
+    const hurtBs = {
+      ...bigBs,
+      ours: bigBs.ours.map((u) => ({ ...u, troops: Math.floor(u.maxTroops * 0.55) })),
+    } as unknown as BattleState;
+    expect(isChargingBossDangerous(hurtBs, ai, null, 15, 'boss')).toBe(true);
+  });
+
+  it('routVictoryOnly transitions 2-foe dominating healer squad at 58% HP into sandbag lock, then enters FARM_CLOCK (not CLOSEOUT) when only s15 remains', () => {
+    const { bs, ai } = makeFixture();
+    // 4-unit squad including Supply healer (cls=18) at 58% avg HP vs 2 enemies (s15 + s16) on a routVictoryOnly map
+    ai.officers.push(makeOfficer(12, 600, 50, 75, 70, 18)); // officer 6 = Supply
+    ai.units[3] = { ...ai.units[0], officer: 6, status: Status.Field, x: 1, y: 2 };
+    ai.units[17].status = Status.Absent;
+    rebuildUnitMap(ai);
+
+    const intel = {
+      duels: [],
+      exits: [],
+      treasures: [],
+      ambushes: [],
+      adjacencyEvents: [],
+      routVictoryOnly: true,
+      victoryOfficer: null,
+      defeatOfficer: 0,
+      combatBonusExp: 0,
+    };
+    const mkAlly = (slot: number, hpRatio: number) => {
+      const u = ai.units[slot];
+      const o = ai.officers[u.officer];
+      const m = maxHp(o);
+      o.hp = Math.floor(m * hpRatio);
+      return {
+        slot,
+        officer: u.officer,
+        name: `a${slot}`,
+        cls: o.cls,
+        level: o.level,
+        exp: 0,
+        troops: o.hp,
+        maxTroops: m,
+        x: u.x,
+        y: u.y,
+        acted: false,
+        morale: 100,
+        status: Status.Field,
+        side: 'ally' as const,
+      };
+    };
+    const twoFoeBs = {
+      ...bs,
+      turn: 16,
+      turnLimit: 30,
+      ours: [mkAlly(0, 0.58), mkAlly(1, 0.58), mkAlly(2, 0.58), mkAlly(3, 0.58)],
+      enemies: bs.enemies.filter((e) => e.slot === 15 || e.slot === 16),
+    } as unknown as BattleState;
+
+    const startDir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Rout map clear',
+      focusTargets: [15, 16],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [1, 2, 0, 3],
+      forbidEarlyEnd: false,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'rout',
+      closeoutTurn: 29,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+
+    // Step 1: 1B-pre locks s15 (HOLD) and focuses s16 even at 58% avg HP because 4 allies >= 2x foes with Supply healer!
+    const transPre = evaluateDirectiveTransition(startDir, [], twoFoeBs, ai, intel, 15, 0, 0, false);
+    expect(transPre.directive.sandbagSlot).toBe(15);
+    expect(transPre.directive.keepAliveSlots).toEqual([15]);
+    expect(transPre.directive.focusTargets).toEqual([16]);
+
+    // Step 2: s16 dies leaving ONLY s15 (bossSlot!) at T17/30 -> MUST enter FARM_CLOCK (NOT premature CLOSEOUT!)
+    ai.units[16].status = Status.Absent;
+    rebuildUnitMap(ai);
+    const oneFoeBs = {
+      ...twoFoeBs,
+      turn: 17,
+      enemies: twoFoeBs.enemies.filter((e) => e.slot === 15),
+    } as unknown as BattleState;
+    const transFarm = evaluateDirectiveTransition(transPre.directive, [], oneFoeBs, ai, intel, 15, 0, 0, false);
+    expect(transFarm.directive.phase).toBe('FARM_CLOCK');
+    expect(transFarm.directive.keepAliveSlots).toContain(15);
+    expect(transFarm.directive.forbidEarlyEnd).toBe(true);
+    // closeoutTurn must NOT be frozen to a stale early turn — stays at 29 while dynamic routDeadlineUrgent triggers near clock!
+    expect(transFarm.directive.closeoutTurn).toBe(29);
+  });
+
+  it('bestSurvivalFallback prefers a 0-death non-boss-killing vipDrop fallback over early exitBossKilled when remTurns >= 3', () => {
+    const { bs, ai } = makeFixture();
+    const midBs = { ...bs, turn: 15, turnLimit: 30 } as unknown as BattleState;
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Protect exit-bonus boss s15',
+      focusTargets: [16, 17],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [1, 2, 0],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'exit',
+      closeoutTurn: 27,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [0, [{ id: 's0_w', action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,2) thr=0', tags: [], scoreHint: 10 }]],
+      [1, [{ id: 's1_w', action: { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (3,2) thr=0', tags: [], scoreHint: 10 }]],
+      [2, [{ id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 }]],
+    ]);
+    const rustKillBoss: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 5, destY: 1, kind: DirectKind.Attack, id: 0, target: 15, text: '화웅 공격' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+
+    const res = solveDirectiveTurn({
+      bs: midBs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: { routVictoryOnly: false, exits: [{ x1: 0, y1: 0, x2: 0, y2: 0, officer: 0x400 }], duels: [], treasures: [], ambushes: [] } as never,
+      rustActions: rustKillBoss,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [[0, 0]],
+      exitBonus: 50,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 6,
+      verifyFn: (acts) => {
+        const killsBoss = acts.some((a) => a.target === 15);
+        return mockVerifyOk({
+          bossKilledInSim: killsBoss,
+          vipDeaths: 0,
+          totalAllyDeaths: 0,
+          vipWorstHp: killsBoss ? 500 : 95,
+          vipWorstHpPct: killsBoss ? 100 : 19, // Non-boss-killing plan triggers vipDrop(19%), 0 deaths!
+          killedEnemySlots: killsBoss ? [15] : [],
+          expAvg: killsBoss ? 40 : 10,
+        });
+      },
+      evalRolloutBatchFn: (cands) =>
+        cands.map((acts): FiveTurnRolloutMetrics => {
+          const killsBoss = acts.some((a) => a.target === 15);
+          return {
+            vipDeadPct: 0,
+            wonPct: killsBoss ? 100 : 0,
+            wonByExitPct: 0,
+            duelPct: 0,
+            vipMinHpPct: killsBoss ? 100 : 25,
+            allyHpPct: killsBoss ? 100 : 75,
+            finalEscapeDist: 6,
+            allyDeathsAvg: 0,
+            expGainAvg: killsBoss ? 40 : 35,
+            killsAvg: killsBoss ? 1 : 0,
+            enemyHpRatioAvg: killsBoss ? 0 : 0.7,
+          };
+        }),
+    });
+
+    expect(res.solved).toBe(false);
+    expect(res.bestSurvivalFallback).toBeDefined();
+    // MUST choose the 0-death boss-preserving vipDrop plan, NOT the early exitBossKilled plan!
+    expect(res.bestSurvivalFallback!.ver.bossKilledInSim).toBe(false);
+    expect(res.bestSurvivalFallback!.ver.totalAllyDeaths).toBe(0);
+  });
+
+  it('exitStall rejects a tiny 1-MP urgent exit step that breaks next-turn reachability and picks full-stride sprint', () => {
+    const { bs, ai } = makeFixture();
+    // remTurns = 4 (turn=26/30), VIP mov=4 at (2,2) with curExitMp=14 (4t needed -> exact zero-slack budget!)
+    // Tiny step (2,1) reduces exitMp 14 -> 13, STILL ceil(13/4)=4 > remTurns-1(3) -> MUST be rejected as exitStall!
+    // Full sprint (0,2) reduces exitMp 14 -> 10, ceil(10/4)=3 <= 3 -> MUST be selected!
+    const urgentBs = { ...bs, turn: 26, turnLimit: 30 } as unknown as BattleState;
+    const dir: StrategicDirective = {
+      phase: 'CLOSEOUT',
+      summary: 'Urgent exit closeout',
+      focusTargets: [],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [1, 2, 0],
+      forbidEarlyEnd: false,
+      allowAmbush: true,
+      collectTreasures: false,
+      saveConsumables: false,
+      winMethod: 'exit',
+      closeoutTurn: 26,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [
+        0,
+        [
+          { id: 's0_tiny', action: { slot: 0, destX: 2, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '1칸 이동' }, desc: 'MOVE (2,1) thr=0', tags: [], scoreHint: 100 },
+          { id: 's0_sprint', action: { slot: 0, destX: 0, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '전력 질주' }, desc: 'MOVE (0,2) thr=0', tags: [], scoreHint: 10 },
+        ],
+      ],
+      [1, [{ id: 's1_w', action: { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (3,2) thr=0', tags: [], scoreHint: 10 }]],
+      [2, [{ id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 }]],
+    ]);
+    // Rust suggests the tiny 1-MP step (2,1), while CLOSEOUT-FINISH sprints to (0,2)
+    const rustTinyStep: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '1칸 이동' },
+      { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+    const res = solveDirectiveTurn({
+      bs: urgentBs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: { routVictoryOnly: false, exits: [{ x1: 0, y1: 0, x2: 0, y2: 0, officer: 0x400 }], duels: [], treasures: [], ambushes: [] } as never,
+      rustActions: rustTinyStep,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [[0, 0]],
+      exitBonus: 50,
+      combatBonus: 0,
+      exitDeadlineUrgent: true,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: (_ai, x, y) => (x === 0 && y === 2 ? 10 : x === 2 && y === 1 ? 13 : 14),
+      verifyFn: (acts) => {
+        const tiny = acts.some((a) => a.slot === 0 && a.destX === 2 && a.destY === 1);
+        return mockVerifyOk({ expAvg: tiny ? 40 : 0 });
+      },
+    });
+
+    expect(res.solved).toBe(true);
+    const vipAct = res.actions.find((a) => a.slot === 0)!;
+    // MUST pick full-stride sprint (0,2) keeping ceil(10/4)=3 <= 3, NOT the 1-MP stall (2,1)!
+    expect(vipAct.destX).toBe(0);
+    expect(vipAct.destY).toBe(2);
+  });
+
+  it('CLEAR_THREATS enters FARM_CLOCK when only a safe non-lethal boss remains even if bossSlot was in focusTargets', () => {
+    const { bs, ai } = makeFixture();
+    // 5-unit healthy squad vs isolated non-lethal boss s15 still listed in focusTargets (after earlier release)
+    ai.officers[0] = makeOfficer(16, 1100, 75, 70, 80, 1);
+    ai.officers[1] = makeOfficer(20, 1400, 95, 70, 90, 7);
+    ai.officers[2] = makeOfficer(18, 1300, 92, 50, 85, 7);
+    ai.officers.push(makeOfficer(15, 950, 55, 80, 75, 18)); // Supply
+    ai.officers.push(makeOfficer(15, 950, 60, 75, 70, 12)); // Band
+    ai.units[3] = { ...ai.units[0], officer: 6, status: Status.Field, x: 1, y: 2 };
+    ai.units[4] = { ...ai.units[0], officer: 7, status: Status.Field, x: 1, y: 3 };
+    ai.officers[3] = makeOfficer(12, 1100, 65, 60, 70, 0);
+    ai.units[15].mode = AiMode.AttackNearest;
+    ai.units[15].x = 7;
+    ai.units[15].y = 5;
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    rebuildUnitMap(ai);
+
+    const soleBossBs = {
+      ...bs,
+      turn: 12,
+      turnLimit: 30,
+      ours: [0, 1, 2, 3, 4].map((slot) => {
+        const u = ai.units[slot];
+        const o = ai.officers[u.officer];
+        return {
+          slot,
+          officer: u.officer,
+          name: `a${slot}`,
+          cls: o.cls,
+          level: o.level,
+          exp: 0,
+          troops: o.hp,
+          maxTroops: maxHp(o),
+          x: u.x,
+          y: u.y,
+          acted: false,
+          morale: 100,
+          status: Status.Field,
+          side: 'ally' as const,
+        };
+      }),
+      enemies: [bs.enemies[0]],
+    } as unknown as BattleState;
+    const intel = {
+      duels: [],
+      exits: [],
+      treasures: [],
+      ambushes: [],
+      adjacencyEvents: [],
+      routVictoryOnly: false,
+      victoryOfficer: bs.enemies[0].officer,
+      defeatOfficer: 0,
+      combatBonusExp: 0,
+    };
+    const focusedDir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Boss previously released into focusTargets',
+      focusTargets: [15],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [1, 2, 0, 3, 4],
+      forbidEarlyEnd: false,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 29,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const trans = evaluateDirectiveTransition(focusedDir, [], soleBossBs, ai, intel, 15, 0, 0, false);
+    expect(trans.directive.phase).toBe('FARM_CLOCK');
+    expect(trans.directive.focusTargets).toEqual([]);
+    expect(trans.directive.keepAliveSlots).toEqual([15]);
+    expect(trans.directive.forbidEarlyEnd).toBe(true);
+  });
 });
 
 

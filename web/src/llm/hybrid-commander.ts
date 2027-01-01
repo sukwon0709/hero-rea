@@ -3777,12 +3777,24 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
           solverFallback.ver.triggeredEndingDuel ||
           solverFallback.ver.bossKilledInSim) &&
         !(rustVer.triggeredExit || rustVer.triggeredEndingDuel || rustVer.bossKilledInSim);
+      const solverFbPreservesExitBoss =
+        !intel?.routVictoryOnly &&
+        exitBonus > combatBonus &&
+        remTurns >= 3 &&
+        (rustVer.bossKilledInSim || rustVer.triggeredEndingDuel) &&
+        solverFallback !== null &&
+        solverFallback.ver.vipDeaths === 0 &&
+        solverFallback.ver.totalAllyDeaths === 0 &&
+        !solverFallback.ver.bossKilledInSim &&
+        !solverFallback.ver.triggeredEndingDuel &&
+        (!solverFallback.rollout || solverFallback.rollout.vipDeadPct === 0);
       const useSolverFb =
         solverFallback !== null &&
         solverFallback.ver.vipDeaths === 0 &&
         (!solverFallback.rollout || solverFallback.rollout.vipDeadPct === 0) &&
         (rustVer.vipDeaths > 0 ||
           solverFbFinalTurnWin ||
+          solverFbPreservesExitBoss ||
           ((!solverFallback.rollout || solverFallback.rollout.allyDeathsAvg < 3.0) &&
             ((rustVer.vipWorstHpPct < 35 && solverFallback.ver.vipWorstHpPct >= Math.max(45, rustVer.vipWorstHpPct + 15)) ||
               solverFallback.ver.totalAllyDeaths < rustVer.totalAllyDeaths ||
