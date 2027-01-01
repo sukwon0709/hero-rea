@@ -437,10 +437,16 @@ export class BattleScene {
   private async playerPhase() {
     const b = this.b;
     const any = this.units.slice(0, PLAYER_SLOTS).some((u) => this.playerControllable(u));
+    if (any) {
+      if (b.info.turn === 0) await this.victoryWindow(true);
+      await this.say(S.playerPhase);
+    }
+    // 1cb6:458b..45a8: tryCure ALWAYS runs on player slots 0..14 (even in 자동전투 / autoPlay!)
+    for (let i = 0; i < PLAYER_SLOTS; i++) {
+      const u = this.units[i];
+      tryCure(b.rng, u, u.officer === 0xffff ? 0 : this.b.officerOf(u).lead);
+    }
     if (!any) return;
-    if (b.info.turn === 0) await this.victoryWindow(true);
-    await this.say(S.playerPhase);
-    for (const u of this.units) tryCure(b.rng, u, u.officer === 0xffff ? 0 : this.b.officerOf(u).lead);
     await this.redraw();
     for (;;) {
       if (b.info.result) return;
@@ -1129,8 +1135,11 @@ export class BattleScene {
         if (u.status !== Status.Field) continue;
         await this.aiUnit(slot);
         if (b.info.result) return;
-        if (this.units[slot].status === Status.Field) await this.unitEvents(slot);
-        await this.victoryCheck();
+        // 1cb6:d0b6..d0d8: unitEvents (8ad2) & victoryCheck (4abc) only run if Acted (0x80) or Moved (0x40).
+        if (this.units[slot].flags & (UnitFlag.Acted | UnitFlag.Moved)) {
+          if (this.units[slot].status === Status.Field) await this.unitEvents(slot);
+          await this.victoryCheck();
+        }
       }
     }
   }

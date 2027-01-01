@@ -14,12 +14,14 @@ import {
   type UnitState,
 } from '../src/engine/battle/types';
 import {
+  buildDefaultDirective,
   computeDuelClock,
   computeTerrainBfsDist,
   evaluateDirectiveTransition,
   isChargingBossDangerous,
   parseStrategicDirective,
   solveDirectiveTurn,
+  upgradePlanFreeCasts,
   type FiveTurnRolloutMetrics,
   type SolverMenuEntry,
   type SolverVerifySummary,
@@ -1548,10 +1550,16 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
       advanceAnchor: null,
     };
     const trans = evaluateDirectiveTransition(cur, [], bs, ai, intel, 15, 50, 0, false);
-    expect(trans.directive.phase).toBe('CLOSEOUT');
+    expect(trans.directive.phase).toBe('FARM_CLOCK');
     expect(trans.directive.winMethod).toBe('exit');
     expect(trans.directive.keepAliveSlots).toEqual([15]);
     expect(trans.directive.focusTargets).toEqual([]);
+    // Once exitDeadlineUrgent fires, immediately switch to CLOSEOUT still preserving [15] for +50xN exit bonus!
+    const transClose = evaluateDirectiveTransition(trans.directive, [], bs, ai, intel, 15, 50, 0, true);
+    expect(transClose.directive.phase).toBe('CLOSEOUT');
+    expect(transClose.directive.winMethod).toBe('exit');
+    expect(transClose.directive.keepAliveSlots).toEqual([15]);
+    expect(transClose.directive.focusTargets).toEqual([]);
   });
 
   it('solveDirectiveTurn blocks premature castle exit on rout+exit map while VIP is healthy, even with 5T rollout at 65% VIP HP', () => {
@@ -1701,4 +1709,599 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
     expect(res.ver?.triggeredExit).toBe(false);
     expect(res.actions.some((a) => a.slot === 0 && a.destX === 0 && a.destY === 2)).toBe(false);
   });
+
+  it('buildDefaultDirective preserves priorityOfficers order and demotes Lv.99 officers to the back', () => {
+    const { bs, ai } = makeFixture();
+    // Officer 0 (slot 0) = Lv.99 maxed; Officer 1 (slot 1) = Lv.70; Officer 2 (slot 2) = Lv.55
+    bs.ours[0].level = 99;
+    ai.officers[bs.ours[0].officer].level = 99;
+    bs.ours[1].level = 70;
+    ai.officers[bs.ours[1].officer].level = 70;
+    bs.ours[2].level = 55;
+    ai.officers[bs.ours[2].officer].level = 55;
+    // Pass ordered priorityOfficers: [1, 2, 0] -> must keep slot 1 FIRST (higher level climber!), then slot 2, then maxed slot 0 LAST!
+    const dir = buildDefaultDirective(bs, ai, null, 15, 0, 0, 0, [1, 2, 0]);
+    expect(dir.killPrioritySlots).toEqual([1, 2, 0]);
+  });
+
+  it('evaluateDirectiveTransition enters FARM_CLOCK on winMethod=boss when only boss remains with ample turns and closes out near clock', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 10;
+    bs.turnLimit = 30;
+    // Only HOLD boss s15 remains alive
+    bs.enemies = [bs.enemies[0]];
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    ai.units[15].mode = 2; // HOLD
+    const intel = {
+      duels: [],
+      exits: [],
+      treasures: [],
+      ambushes: [],
+      adjacencyEvents: [],
+      routVictoryOnly: false,
+      victoryOfficer: bs.enemies[0].officer,
+      defeatOfficer: 0,
+      combatBonusExp: 0,
+    };
+    const cur: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Clear mobile enemies first',
+      focusTargets: [],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [1, 2, 0],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 28,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const transFarm = evaluateDirectiveTransition(cur, [], bs, ai, intel, 15, 0, 0, false);
+    expect(transFarm.directive.phase).toBe('FARM_CLOCK');
+    expect(transFarm.directive.keepAliveSlots).toEqual([15]);
+    expect(transFarm.directive.forbidEarlyEnd).toBe(true);
+
+    // Near end of clock (T27/30, remTurns=3), must auto-switch to CLOSEOUT and unprotect boss s15!
+    bs.turn = 27;
+    const transClose = evaluateDirectiveTransition(transFarm.directive, [], bs, ai, intel, 15, 0, 0, false);
+    expect(transClose.directive.phase).toBe('CLOSEOUT');
+    expect(transClose.directive.keepAliveSlots).toEqual([]);
+    expect(transClose.directive.focusTargets).toContain(15);
+  });
+
+  it('solveDirectiveTurn allows 0-damage debuff #15 on low-HP protected sandbag in FARM-BATTERY', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 14;
+    bs.turnLimit = 30;
+    bs.enemies = [bs.enemies[0]];
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    // Low-HP (90 HP) protected sandbag: physical attacks would be rejected, but 0-dmg #15 (견제) is 100% legal & +8 EXP!
+    bs.enemies[0].troops = 90;
+    ai.officers[ai.units[15].officer].hp = 90;
+    const dir: StrategicDirective = {
+      phase: 'FARM_CLOCK',
+      summary: 'Farm protected sandbag s15 with 0-dmg tactics',
+      focusTargets: [],
+      keepAliveSlots: [15],
+      sandbagSlot: 15,
+      sandbagRecTile: [6, 3],
+      killPrioritySlots: [0, 1, 2],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 27,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [
+        0,
+        [
+          {
+            id: 's0_debuff',
+            action: { slot: 0, destX: 2, destY: 3, kind: DirectKind.Tactic, id: 15, target: 15, text: '견제#15 → 적' },
+            desc: 'TACTIC 견제#15(mp4) -> s15 from (2,3) exp=+8, thr=0',
+            tags: ['TACTIC', 'ZERO-DMG-EXP'],
+            scoreHint: 144,
+          },
+          {
+            id: 's0_wait',
+            action: { slot: 0, destX: 1, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+            desc: 'thr=0',
+            tags: [],
+            scoreHint: 20,
+          },
+        ],
+      ],
+      [
+        1,
+        [
+          {
+            id: 's1_wait',
+            action: { slot: 1, destX: 2, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+            desc: 'thr=0',
+            tags: [],
+            scoreHint: 20,
+          },
+        ],
+      ],
+      [
+        2,
+        [
+          {
+            id: 's2_wait',
+            action: { slot: 2, destX: 1, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+            desc: 'thr=0',
+            tags: [],
+            scoreHint: 20,
+          },
+        ],
+      ],
+    ]);
+    const res = solveDirectiveTurn({
+      directive: dir,
+      bs,
+      ai,
+      activeSlots: [0, 1, 2],
+      menus,
+      intel: null,
+      rustActions: [],
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      priorityOfficers: [0, 1, 2],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: (acts) => {
+        const castDebuff = acts.some((a) => a.slot === 0 && a.kind === DirectKind.Tactic && a.id === 15);
+        return mockVerifyOk({ expAvg: castDebuff ? 8 : 0 });
+      },
+    });
+    expect(res.solved).toBe(true);
+    expect(res.actions.some((a) => a.slot === 0 && a.kind === DirectKind.Tactic && a.id === 15)).toBe(true);
+  });
+
+  it('pivots overwhelmed winMethod=boss battle on exit-capable map to CLOSEOUT exit instead of timing out', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 36;
+    bs.turnLimit = 50;
+    // Simulate 4 allies vs 11 enemies (e.g. Xu Zhou Cao Cao overwhelming army with exit tile)
+    const extraFoes = Array.from({ length: 8 }, (_, i) => ({
+      ...bs.enemies[1],
+      slot: 18 + i,
+      officer: 30 + i,
+      name: `적병${i}`,
+    }));
+    bs.enemies = [...bs.enemies, ...extraFoes];
+    const extraAlly = { ...bs.ours[2], slot: 3, officer: 3, name: '미축' };
+    bs.ours = [...bs.ours, extraAlly];
+    const intel = {
+      duels: [],
+      exits: [{ x1: 9, y1: 9, x2: 9, y2: 9, anyAlly: false, bonusExp: 0 }],
+      treasures: [],
+      ambushes: [],
+      adjacencyEvents: [],
+      routVictoryOnly: false,
+      victoryOfficer: 20,
+      defeatOfficer: 0,
+      combatBonusExp: 0,
+    };
+    const cur: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Hold against wave',
+      focusTargets: bs.enemies.map((e) => e.slot),
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 1, 2, 3],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 49,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const trans = evaluateDirectiveTransition(cur, [], bs, ai, intel, 15, 0, 0, false);
+    expect(trans.directive.phase).toBe('CLOSEOUT');
+    expect(trans.directive.winMethod).toBe('exit');
+  });
+
+  it('never locks last Phase-1 enemy as sandbag when victoryOfficer has not spawned yet (bossSlot=NONE)', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 14;
+    bs.turnLimit = 50;
+    bs.enemies = [bs.enemies[0]];
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    const intel = {
+      duels: [],
+      exits: [],
+      treasures: [],
+      ambushes: [],
+      adjacencyEvents: [],
+      routVictoryOnly: false,
+      victoryOfficer: 8, // Phase-2 boss (e.g. Cao Cao) not spawned yet -> bossSlot === NONE
+      defeatOfficer: 0,
+      combatBonusExp: 0,
+    };
+    const cur: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Clear Phase 1',
+      focusTargets: [15],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 1, 2],
+      forbidEarlyEnd: false,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 49,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const trans = evaluateDirectiveTransition(cur, [], bs, ai, intel, NONE, 0, 0, false);
+    expect(trans.directive.phase).toBe('CLEAR_THREATS');
+    expect(trans.directive.sandbagSlot).toBeNull();
+  });
+
+  it('FARM-BATTERY deduplicates single-target #21 morale heals via HealTracker so second caster casts #30/#15 instead of wasting 0 EXP', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 14;
+    bs.turnLimit = 30;
+    bs.enemies = [bs.enemies[0]];
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    // Ally s0 has morale 85 (1 single #21 cast tops s0 to 100!); s1 and s2 can both cast #21 -> s0, AND s2 can cast #15 -> s15!
+    ai.units[0].morale = 85;
+    bs.ours[0].morale = 85;
+    ai.units[1].morale = 100;
+    ai.units[2].morale = 100;
+    const dir: StrategicDirective = {
+      phase: 'FARM_CLOCK',
+      summary: 'Farm with no duplicate single-target heals',
+      focusTargets: [],
+      keepAliveSlots: [15],
+      sandbagSlot: 15,
+      sandbagRecTile: [6, 3],
+      killPrioritySlots: [1, 2, 0],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 27,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [
+        0,
+        [
+          {
+            id: 's0_wait',
+            action: { slot: 0, destX: 1, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+            desc: 'thr=0',
+            tags: [],
+            scoreHint: 20,
+          },
+        ],
+      ],
+      [
+        1,
+        [
+          {
+            id: 's1_heal0',
+            action: { slot: 1, destX: 2, destY: 3, kind: DirectKind.Tactic, id: 21, target: 0, text: '고무#21 → 유비' },
+            desc: 'TACTIC 고무#21(mp4) -> s0 from (2,3) exp=+8, thr=0',
+            tags: ['HEAL', 'SUPPORT'],
+            scoreHint: 160,
+          },
+          {
+            id: 's1_wait',
+            action: { slot: 1, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+            desc: 'thr=0',
+            tags: [],
+            scoreHint: 20,
+          },
+        ],
+      ],
+      [
+        2,
+        [
+          {
+            id: 's2_heal0',
+            action: { slot: 2, destX: 2, destY: 4, kind: DirectKind.Tactic, id: 21, target: 0, text: '고무#21 → 유비' },
+            desc: 'TACTIC 고무#21(mp4) -> s0 from (2,4) exp=+8, thr=0',
+            tags: ['HEAL', 'SUPPORT'],
+            scoreHint: 160,
+          },
+          {
+            id: 's2_debuff',
+            action: { slot: 2, destX: 3, destY: 4, kind: DirectKind.Tactic, id: 15, target: 15, text: '견제#15 → 적' },
+            desc: 'TACTIC 견제#15(mp8) -> s15 from (3,4) exp=+8, thr=0',
+            tags: ['TACTIC', 'ZERO-DMG-EXP'],
+            scoreHint: 150,
+          },
+        ],
+      ],
+    ]);
+    const res = solveDirectiveTurn({
+      directive: dir,
+      bs,
+      ai,
+      activeSlots: [0, 1, 2],
+      menus,
+      intel: null,
+      rustActions: [],
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      priorityOfficers: [1, 2, 0],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: (acts) => {
+        const heals0 = acts.filter((a) => a.kind === DirectKind.Tactic && a.id === 21 && a.target === 0).length;
+        const debuffs = acts.filter((a) => a.kind === DirectKind.Tactic && a.id === 15).length;
+        // Simulate exact MAIN.EXE behavior: only the 1st #21 on s0 succeeds (+8), duplicate gets 0!
+        return mockVerifyOk({ expAvg: Math.min(1, heals0) * 8 + debuffs * 8 });
+      },
+    });
+    expect(res.solved).toBe(true);
+    expect(res.actions.filter((a) => a.kind === DirectKind.Tactic && a.id === 21 && a.target === 0).length).toBe(1);
+    expect(res.actions.some((a) => a.slot === 2 && a.kind === DirectKind.Tactic && a.id === 15)).toBe(true);
+  });
+
+  it('auto-converts dead/vanished duel winMethod to boss so bossDeadlineUrgent triggers CLOSEOUT with allowAmbush=true', () => {
+    const { bs, ai } = makeFixture();
+    // Duel target s16 is dead/gone while castle boss s15 remains with 4 turns left!
+    bs.turn = 26;
+    bs.turnLimit = 30;
+    bs.enemies = [bs.enemies[0]];
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    const cur: StrategicDirective = {
+      phase: 'FARM_CLOCK',
+      summary: 'Farm until duel closeout',
+      focusTargets: [],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [1, 2, 0],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'duel',
+      closeoutTurn: 29,
+      duelActorSlot: 1,
+      duelTargetSlot: 16, // Dead!
+      advanceAnchor: null,
+    };
+    const trans = evaluateDirectiveTransition(cur, [], bs, ai, null, 15, 0, 0, false);
+    expect(trans.directive.winMethod).toBe('boss');
+    expect(trans.directive.phase).toBe('CLOSEOUT');
+    expect(trans.directive.allowAmbush).toBe(true);
+    expect(trans.directive.duelTargetSlot).toBeNull();
+  });
+
+  it('FARM-BATTERY strictly prefers cheapest-MP tactic tiers (#30 16MP over #32 32MP, #18 4MP over #20 16MP)', () => {
+    const { bs, ai } = makeFixture();
+    bs.turn = 14;
+    bs.turnLimit = 35;
+    bs.enemies = [bs.enemies[0]];
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    // Make s1 a CLASS_BAND (cls 12) and s2 a cavalry caster with #18/#20
+    ai.officers[ai.units[1].officer].cls = 12;
+    bs.ours[1].cls = 12;
+    ai.units[1].mp = 80;
+    ai.units[2].mp = 60;
+    const dir: StrategicDirective = {
+      phase: 'FARM_CLOCK',
+      summary: 'Cheapest-MP Band battery farm',
+      focusTargets: [],
+      keepAliveSlots: [15],
+      sandbagSlot: 15,
+      sandbagRecTile: [6, 3],
+      killPrioritySlots: [1, 2, 0],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: true,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 31,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [
+        0,
+        [
+          {
+            id: 's0_w',
+            action: { slot: 0, destX: 1, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+            desc: 'thr=0',
+            tags: [],
+            scoreHint: 20,
+          },
+        ],
+      ],
+      [
+        1,
+        [
+          {
+            id: 's1_t32',
+            action: { slot: 1, destX: 2, destY: 3, kind: DirectKind.Tactic, id: 32, target: NONE, text: '광역#32' },
+            desc: 'TACTIC 광역#32(mp32) from (2,3) -> ALL(3), exp=+8, thr=0',
+            tags: ['HEAL', 'SUPPORT', 'AREA-SUPPORT', 'TACTIC'],
+            scoreHint: 190,
+          },
+          {
+            id: 's1_t30',
+            action: { slot: 1, destX: 2, destY: 3, kind: DirectKind.Tactic, id: 30, target: NONE, text: '광역#30' },
+            desc: 'TACTIC 광역#30(mp16) from (2,3) -> ALL(2), exp=+8, thr=0',
+            tags: ['HEAL', 'SUPPORT', 'AREA-SUPPORT', 'TACTIC'],
+            scoreHint: 220,
+          },
+        ],
+      ],
+      [
+        2,
+        [
+          {
+            id: 's2_t20',
+            action: { slot: 2, destX: 2, destY: 4, kind: DirectKind.Tactic, id: 20, target: 15, text: '혼란#20 → 적' },
+            desc: 'TACTIC 혼란#20(mp16) -> s15 from (2,4) exp=+8, thr=0',
+            tags: ['TACTIC', 'MORALE-DROP'],
+            scoreHint: 150,
+          },
+          {
+            id: 's2_t18',
+            action: { slot: 2, destX: 2, destY: 4, kind: DirectKind.Tactic, id: 18, target: 15, text: '혼란#18 → 적' },
+            desc: 'TACTIC 혼란#18(mp4) -> s15 from (2,4) exp=+8, thr=0',
+            tags: ['TACTIC', 'MORALE-DROP'],
+            scoreHint: 180,
+          },
+        ],
+      ],
+    ]);
+    const res = solveDirectiveTurn({
+      directive: dir,
+      bs,
+      ai,
+      activeSlots: [0, 1, 2],
+      menus,
+      intel: null,
+      rustActions: [],
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      priorityOfficers: [1, 2, 0],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: () => mockVerifyOk({ expAvg: 16 }),
+    });
+    expect(res.solved).toBe(true);
+    expect(res.actions.find((a) => a.slot === 1)?.id).toBe(30);
+    expect(res.actions.find((a) => a.slot === 2)?.id).toBe(18);
+  });
+
+  it('upgradePlanFreeCasts upgrades Wait to cheapest-MP #21/#24 and respects preserveHealMp reserve on #30/#33', () => {
+    const { ai } = makeFixture();
+    for (let s = 0; s < UNIT_SLOTS; s++) ai.units[s].slot = s;
+    // Configure real learn table entries for Band (cls=12: #21@1, #30@24) & Supply (cls=18: #24@1, #33@24)
+    ai.learn = new Uint8Array(36 * 19).fill(99);
+    ai.learn[21 * 19 + 12] = 1;
+    ai.learn[30 * 19 + 12] = 24;
+    ai.learn[24 * 19 + 18] = 1;
+    ai.learn[33 * 19 + 18] = 24;
+
+    // s0: scratched ally (hp<max, morale<100) at (2,2); s1: Lv.30 Band at (3,2) with 20 MP; s2: Lv.30 Supply at (2,3) with 28 MP
+    ai.officers[0].hp = 400;
+    ai.units[0].morale = 85;
+    ai.officers[1] = makeOfficer(30, 800, 50, 80, 60, 12);
+    ai.units[1].mp = 20;
+    ai.officers[2] = makeOfficer(30, 800, 50, 80, 60, 18);
+    ai.units[2].mp = 28;
+
+    const baseActions: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+      { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+    ];
+    const up = upgradePlanFreeCasts(ai, baseActions, { allowBandSnap: false, allowReorder: false });
+    expect(up.upgradedCount).toBe(2);
+    // Band must pick 4-MP #21 (+12 EXP) over 16-MP #30 (+8 EXP); Supply must pick 6-MP #24 (+12 EXP) over 24-MP #33!
+    expect(up.actions.find((a) => a.slot === 1)?.id).toBe(21);
+    expect(up.actions.find((a) => a.slot === 2)?.id).toBe(24);
+
+    // At 100% HP/morale with low MP (20 MP Band, 28 MP Supply) and preserveHealMp=true, must NOT burn MP on #30/#33!
+    ai.officers[0].hp = maxHp(ai.officers[0]);
+    ai.units[0].morale = 100;
+    const upRes = upgradePlanFreeCasts(ai, baseActions, {
+      allowBandSnap: false,
+      allowReorder: false,
+      preserveHealMp: true,
+    });
+    expect(upRes.upgradedCount).toBe(0);
+    // Without preserveHealMp (calm FARM_CLOCK), both cast #30 / #33 freely!
+    const upFarm = upgradePlanFreeCasts(ai, baseActions, {
+      allowBandSnap: false,
+      allowReorder: false,
+      preserveHealMp: false,
+    });
+    expect(upFarm.upgradedCount).toBe(2);
+    expect(upFarm.actions.find((a) => a.slot === 1)?.id).toBe(30);
+    expect(upFarm.actions.find((a) => a.slot === 2)?.id).toBe(33);
+  });
+
+  it('upgradePlanFreeCasts respects forbidConfuseSlots and skipPassiveEnemies', () => {
+    const { ai } = makeFixture();
+    for (let s = 0; s < UNIT_SLOTS; s++) ai.units[s].slot = s;
+    ai.learn = new Uint8Array(36 * 19).fill(99);
+    ai.learn[15 * 19 + 0] = 12; // Infantry #15 confuse at Lv.12
+    ai.officers[0] = makeOfficer(20, 600, 75, 80, 80, 0);
+    ai.units[0].mp = 40;
+    // Place enemy s17 at (3,2) right next to s0@(2,2) as a passive Hold unit (mode=2)
+    ai.units[1].status = Status.Absent;
+    ai.units[2].status = Status.Absent;
+    ai.units[17].x = 3;
+    ai.units[17].y = 2;
+    ai.units[17].mode = AiMode.Hold;
+    rebuildUnitMap(ai);
+
+    const acts: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+    ];
+    // skipPassiveEnemies=true must NOT cast #15 on passive mode=2 enemy
+    const resSkip = upgradePlanFreeCasts(ai, acts, { allowBandSnap: false, skipPassiveEnemies: true });
+    expect(resSkip.upgradedCount).toBe(0);
+
+    // forbidConfuseSlots must NOT cast #15 on protected sink slot 17 even when active
+    ai.units[17].mode = AiMode.Charge;
+    const resForbid = upgradePlanFreeCasts(ai, acts, {
+      allowBandSnap: false,
+      forbidConfuseSlots: new Set([17]),
+    });
+    expect(resForbid.upgradedCount).toBe(0);
+
+    // Without restrictions, s0 upgrades Wait -> #15 on s17!
+    const resAllow = upgradePlanFreeCasts(ai, acts, { allowBandSnap: false });
+    expect(resAllow.upgradedCount).toBe(1);
+    expect(resAllow.actions[0].kind).toBe(DirectKind.Tactic);
+    expect(resAllow.actions[0].id).toBe(15);
+    expect(resAllow.actions[0].target).toBe(17);
+  });
 });
+
+

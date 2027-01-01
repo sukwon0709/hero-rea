@@ -630,6 +630,7 @@ export function parityStepWasm(
   actions: readonly DirectAction[],
   seed: number,
   options: DirectPlanOptions = {},
+  fullTurn = false,
 ): {
   seed: number;
   units: { x: number; y: number; status: number; flags: number; morale: number; mp: number }[];
@@ -639,7 +640,7 @@ export function parityStepWasm(
   if (!exp) return null;
   const { bytes } = encodePlannerInput(bs, mapTerrain, options, seed);
   const actBuf = new Uint8Array(1 + actions.length * 6);
-  actBuf[0] = actions.length;
+  actBuf[0] = (actions.length & 0x7f) | (fullTurn ? 0x80 : 0);
   for (let i = 0; i < actions.length; i++) {
     const o = 1 + i * 6;
     actBuf[o] = actions[i].slot;

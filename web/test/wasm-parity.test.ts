@@ -3,9 +3,10 @@ import { DirectKind, executeDirectUnit, type DirectAction } from '../src/direct'
 import { actionOrder, aiTakeTurn, createAiState } from '../src/engine/battle/ai';
 import { unitLeaves, type CombatState } from '../src/engine/battle/combat';
 import { rebuildUnitMap, type Field } from '../src/engine/battle/hex';
-import { Rng, maxHp } from '../src/engine/battle/rules';
+import { Rng, maxHp, maxMp, nextWeather, regenerate, setMorale, tryCure } from '../src/engine/battle/rules';
 import {
   AiMode,
+  CLASS_BAND,
   CLASS_COUNT,
   NONE,
   PLAYER_SLOTS,
@@ -16,6 +17,7 @@ import {
   type Officer,
   type Unit,
 } from '../src/engine/battle/types';
+import { neighbour, terrainAt, unitAt } from '../src/engine/battle/hex';
 import type { BattleState } from '../src/commander';
 import { DEFAULT_ITEM_LOOKUP } from '../src/planner/types';
 import { evalCandidatesRolloutWasm, extractNnueFeaturesWasm, parityStepWasm, planDirectTurnWasm } from '../src/wasmplanner';
@@ -121,6 +123,7 @@ function runTsParityStep(
   terrain: Uint8Array,
   actions: readonly DirectAction[],
   seed: number,
+  fullTurn = false,
 ) {
   const units: Unit[] = Array.from({ length: UNIT_SLOTS }, (_, slot) => ({
     officer: 0,
@@ -139,17 +142,17 @@ function runTsParityStep(
   }));
   const officers: Officer[] = [];
   const officerIds: number[] = [];
-  for (const u of [...bs.ours, ...bs.enemies]) {
+  for (const u of bs.bySlot.values()) {
     const oid = officers.length;
     officers.push({
-      lead: u.lead,
-      force: u.force,
+      lead: u.lead!,
+      force: u.force!,
       intel: u.intel,
       hp: u.troops,
       cls: u.cls,
       level: u.level,
       exp: u.exp,
-      items: u.items.slice(0, 8),
+      items: u.items!.slice(0, 8),
     });
     officerIds.push(u.officer);
     units[u.slot] = {
@@ -181,8 +184,49 @@ function runTsParityStep(
   const ai = createAiState(field, rng, DEFAULT_ITEM_LOOKUP, bs.learnTable!, bs.weather ?? 0);
   const cs: CombatState = { ...field, rng, items: DEFAULT_ITEM_LOOKUP, weather: bs.weather ?? 0, closeup: true, officerIds };
 
+  const applyRegenSlot = (s: number) => {
+    const u = ai.units[s];
+    if (u.status !== Status.Field || u.officer >= ai.officers.length) {
+      rng.rand(11);
+      rng.rand(5);
+      return;
+    }
+    const o = ai.officers[u.officer];
+    const terr = terrainAt(ai, u.x, u.y);
+    const r = regenerate(rng, o, u.morale, true, terr, o.cls === CLASS_BAND ? o.level : undefined);
+    o.hp = r.hp;
+    if (r.morale !== null) setMorale(rng, u, o.lead, r.morale);
+    if (r.bandMp) {
+      for (let d = 0; d < 4; d++) {
+        const n = neighbour(ai, u.x, u.y, d);
+        if (!n) continue;
+        const v = unitAt(ai, n[0], n[1]);
+        if (v === NONE || ai.units[v].status !== Status.Field) continue;
+        const vu = ai.units[v];
+        vu.mp = Math.min(vu.mp + r.bandMp, maxMp(ai.officers[vu.officer])) & 0xff;
+      }
+    }
+  };
+
+  const handled = new Set<number>();
   for (const a of actions) {
-    executeDirectUnit(ai, cs, a, (ls) => unitLeaves(ai, ls));
+    if (executeDirectUnit(ai, cs, a, (ls) => unitLeaves(ai, ls))) handled.add(a.slot);
+  }
+  // Pass 0 unlisted allied NPCs in ascending slot order (aiblob.asm .fill_rest)
+  for (let s = 0; s < PLAYER_SLOTS; s++) {
+    if (handled.has(s)) continue;
+    const u = ai.units[s];
+    if (u.status !== Status.Field || u.mode === AiMode.Player || (u.flags & (UnitFlag.Acted | UnitFlag.Confused))) continue;
+    const res = aiTakeTurn(Object.assign(ai, { closeup: cs.closeup, officerIds: cs.officerIds }), u);
+    if (res?.hit) for (const ls of res.hit.left) unitLeaves(ai, ls);
+    if (res?.cast) for (const ls of res.cast.left) unitLeaves(ai, ls);
+  }
+  // Pass 1 Prep (1cb6:3f5c..3f7d): exact 30-slot enemy regen + tryCure
+  for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
+    applyRegenSlot(s);
+    const u = ai.units[s];
+    const lead = u.officer < ai.officers.length ? ai.officers[u.officer].lead : 0;
+    tryCure(rng, u, lead);
   }
   const order = actionOrder(ai, false);
   for (const s of order) {
@@ -190,6 +234,19 @@ function runTsParityStep(
     const res = aiTakeTurn(Object.assign(ai, { closeup: cs.closeup, officerIds: cs.officerIds }), ai.units[s]);
     if (res?.hit) for (const ls of res.hit.left) unitLeaves(ai, ls);
     if (res?.cast) for (const ls of res.cast.left) unitLeaves(ai, ls);
+  }
+  if (fullTurn) {
+    ai.weather = nextWeather(rng, ai.weather);
+    cs.weather = ai.weather;
+    for (let s = 0; s < UNIT_SLOTS; s++) {
+      ai.units[s].flags &= ~(UnitFlag.Moved | UnitFlag.Acted);
+      if (s < PLAYER_SLOTS) applyRegenSlot(s);
+    }
+    for (let s = 0; s < PLAYER_SLOTS; s++) {
+      const u = ai.units[s];
+      const lead = u.officer < ai.officers.length ? ai.officers[u.officer].lead : 0;
+      tryCure(rng, u, lead);
+    }
   }
   return {
     seed: rng.seed >>> 0,
@@ -223,11 +280,14 @@ describe('Rust/WASM MAIN.EXE Bit-Exact Parity & Planner', () => {
       { slot: 2, officer: 2, cls: 3, level: 9, force: 82, intel: 65, lead: 80, x: 2, y: 5 }, // archer (volley RNG!)
       { slot: 3, officer: 3, cls: 15, level: 10, force: 55, intel: 95, lead: 72, x: 3, y: 6, mp: 40 }, // sorcerer
       { slot: 4, officer: 4, cls: 12, level: 9, force: 50, intel: 80, lead: 65, x: 2, y: 6, mp: 40 }, // band
+      { slot: 5, officer: 12, cls: 6, level: 8, force: 85, intel: 65, lead: 80, x: 4, y: 7, mode: AiMode.AttackNearest }, // allied NPC!
       { slot: 15, officer: 100, cls: 14, level: 10, force: 88, intel: 60, lead: 85, x: 5, y: 5, mode: AiMode.AttackNearest }, // counterattack martial artist!
       { slot: 16, officer: 101, cls: 15, level: 9, force: 50, intel: 90, lead: 70, x: 6, y: 5, mp: 40, mode: AiMode.AttackNearest }, // enemy sorcerer!
       { slot: 17, officer: 102, cls: 6, level: 8, force: 85, intel: 55, lead: 80, x: 6, y: 6, mode: AiMode.AttackNearest },
       { slot: 18, officer: 103, cls: 3, level: 8, force: 78, intel: 60, lead: 75, x: 7, y: 5, mode: AiMode.Wait },
     ]);
+    // Remove slot 5 from controllable ours (like 공손찬 allied NPC in 사수관)
+    bs.ours = bs.ours.filter((u) => u.slot !== 5);
 
     const actions: DirectAction[] = [
       { slot: 1, destX: 5, destY: 4, kind: DirectKind.Attack, id: 0, target: 15, text: '공격' },
@@ -239,12 +299,14 @@ describe('Rust/WASM MAIN.EXE Bit-Exact Parity & Planner', () => {
 
     for (let i = 0; i < 25; i++) {
       const seed = (12345 + i * 7919) >>> 0;
-      const tsRes = runTsParityStep(bs, terrain, actions, seed);
-      const wasmRes = parityStepWasm(bs, terrain, actions, seed);
-      expect(wasmRes).not.toBeNull();
-      expect(wasmRes!.seed).toBe(tsRes.seed);
-      expect(wasmRes!.units).toEqual(tsRes.units);
-      expect(wasmRes!.officers).toEqual(tsRes.officers);
+      for (const fullTurn of [false, true]) {
+        const tsRes = runTsParityStep(bs, terrain, actions, seed, fullTurn);
+        const wasmRes = parityStepWasm(bs, terrain, actions, seed, {}, fullTurn);
+        expect(wasmRes).not.toBeNull();
+        expect(wasmRes!.seed).toBe(tsRes.seed);
+        expect(wasmRes!.units).toEqual(tsRes.units);
+        expect(wasmRes!.officers).toEqual(tsRes.officers);
+      }
     }
   });
 

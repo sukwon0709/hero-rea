@@ -1464,6 +1464,78 @@ describe('DirectAction v3 protocol & executor', () => {
     );
     expect(midW.get(0)!).toBeGreaterThan(midW.get(1)!);
   });
+
+  it('useTacticBookItem routes through fight(kind=3): sets Visible, calls setMorale (confusion + RNG), and checks mustLeave (Fix #4)', async () => {
+    const { useTacticBookItem } = await import('../src/engine/battle/combat');
+    const { UnitFlag } = await import('../src/engine/battle/types');
+    // Search for a seed where morale drop below 30 confuses the target (rand(5) < 3)
+    let confusedObserved = false;
+    for (let seed = 1; seed <= 30; seed++) {
+      const caster = makeOfficer(0, 5, 70, 60, 70, [0x28]); // 초열서 (fire, power 0)
+      const enemy = makeOfficer(0, 5, 70, 40, 60);
+      enemy.hp = 600;
+      const { ai, cs } = makeField([
+        { slot: 0, x: 4, y: 5, o: caster },
+        { slot: PLAYER_SLOTS, x: 5, y: 5, o: enemy, morale: 30 },
+      ]);
+      ai.units[0].flags = 0; // start hidden to verify UnitFlag.Visible gets set
+      cs.rng = new Rng(seed);
+      ai.rng = cs.rng;
+      // Compute expected seed after tacticDamage (2 draws) + setMorale confusion roll (1 draw)
+      const refRng = new Rng(seed);
+      const res = useTacticBookItem(cs, 0, 0, PLAYER_SLOTS, false);
+      expect(res.ok).toBe(true);
+      expect(ai.units[0].flags & UnitFlag.Visible).toBe(UnitFlag.Visible);
+      expect(ai.units[PLAYER_SLOTS].morale).toBeLessThan(30);
+      // Verify 3rd RNG draw (setMorale < 30 roll) actually happened!
+      refRng.next();
+      refRng.next();
+      const after2 = refRng.seed;
+      refRng.next();
+      const after3 = refRng.seed;
+      expect(cs.rng.seed).not.toBe(after2);
+      expect(cs.rng.seed).toBe(after3);
+      if (ai.units[PLAYER_SLOTS].flags & UnitFlag.Confused) {
+        confusedObserved = true;
+        break;
+      }
+    }
+    expect(confusedObserved).toBe(true);
+
+    // Also verify mustLeave triggers when confused target hits 0 morale even with HP > 0
+    const caster2 = makeOfficer(0, 5, 70, 60, 70, [0x28]);
+    const enemy2 = makeOfficer(0, 10, 70, 40, 60);
+    enemy2.hp = 1000;
+    const { ai: ai2, cs: cs2 } = makeField([
+      { slot: 0, x: 4, y: 5, o: caster2 },
+      { slot: PLAYER_SLOTS, x: 5, y: 5, o: enemy2, morale: 1 },
+    ]);
+    ai2.units[PLAYER_SLOTS].flags = UnitFlag.Visible | UnitFlag.Confused;
+    const res2 = useTacticBookItem(cs2, 0, 0, PLAYER_SLOTS, false);
+    expect(res2.ok).toBe(true);
+    expect(enemy2.hp).toBeGreaterThan(0);
+    expect(ai2.units[PLAYER_SLOTS].morale).toBe(0);
+    expect(res2.left).toEqual([PLAYER_SLOTS]);
+  });
+
+  it('applySideRegen draws 2 RNG rolls even on empty slots matching MAIN.EXE 1cb6:7cc8 (Fix #5)', async () => {
+    const { applySideRegen } = await import('../src/planner/context');
+    const { ai } = makeField([
+      { slot: 0, x: 4, y: 5, o: makeOfficer(0, 5) },
+      { slot: PLAYER_SLOTS, x: 8, y: 8, o: makeOfficer(0, 5) },
+    ]);
+    const startSeed = 0x12345678;
+    ai.rng = new Rng(startSeed);
+    const ref = new Rng(startSeed);
+    // 15 player slots * 2 draws (rand(11) + rand(5)) = 30 draws unconditionally
+    for (let s = 0; s < PLAYER_SLOTS; s++) {
+      ref.rand(11);
+      ref.rand(5);
+    }
+    applySideRegen(ai, true);
+    expect(ai.rng.seed).toBe(ref.seed);
+  });
 });
+
 
 

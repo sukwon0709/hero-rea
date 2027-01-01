@@ -493,8 +493,20 @@ pub fn use_tactic_book_item(
     if !tactic_terrain_ok(element, terr) {
         return (false, left);
     }
+    if !non_lethal_only {
+        // Bit-exact MAIN.EXE 1cb6:e91a (kind=3) -> 1cb6:ec82: sets Visible, calls setMorale (confusion + RNG), computes mustLeave.
+        let h_left = fight(st, sim, user_slot, target_slot, 3, (element << 4) | power);
+        left.extend_from(&h_left);
+        sim.officer_of_mut(user_slot).items[item_idx as usize] = NONE;
+        sim.units[user_slot as usize].flags |= unit_flag::ACTED;
+        return (true, left);
+    }
+
     let ot_snap = *sim.officer_of(target_slot);
     let hp_before = ot_snap.hp;
+    if hp_before <= 1 {
+        return (false, left);
+    }
     let dmg_raw = tactic_damage(
         &mut sim.rng,
         3,
@@ -506,33 +518,23 @@ pub fn use_tactic_book_item(
         sim.weather,
         hp_before,
     );
-    let dmg = if non_lethal_only {
-        dmg_raw.min(hp_before.saturating_sub(1))
-    } else {
-        dmg_raw
-    };
-    if non_lethal_only && hp_before <= 1 {
-        return (false, left);
-    }
+    let dmg = dmg_raw.min(hp_before.saturating_sub(1));
     let m_loss_raw = morale_loss(3, dmg, hp_before, ot_snap.level, tu.morale);
-    let m_loss = if non_lethal_only {
-        m_loss_raw.min(tu.morale.saturating_sub(1))
-    } else {
-        m_loss_raw
-    };
-    let killed = !non_lethal_only && dmg == hp_before;
-    let gained = combat_exp(side_of(user_slot), o_snap.level, ot_snap.level, killed, target_slot);
+    let m_loss = m_loss_raw.min(tu.morale.saturating_sub(1));
+    let gained = combat_exp(side_of(user_slot), o_snap.level, ot_snap.level, false, target_slot);
 
-    let min_v = if non_lethal_only { 1 } else { 0 };
-    sim.officer_of_mut(target_slot).hp = hp_before.saturating_sub(dmg).max(min_v);
+    if (sim.units[user_slot as usize].flags & unit_flag::VISIBLE) == 0 {
+        sim.units[user_slot as usize].flags |= unit_flag::VISIBLE;
+    }
+    sim.officer_of_mut(target_slot).hp = hp_before.saturating_sub(dmg).max(1);
     if m_loss > 0 {
-        sim.units[target_slot as usize].morale = tu.morale.saturating_sub(m_loss).max(min_v as u8);
+        let mut du = sim.units[target_slot as usize];
+        let target_m = (du.morale.saturating_sub(m_loss)).max(1) as i32;
+        set_morale(&mut sim.rng, &mut du, ot_snap.lead, target_m);
+        sim.units[target_slot as usize] = du;
     }
     add_exp(st, sim, user_slot, gained);
     sim.officer_of_mut(user_slot).items[item_idx as usize] = NONE;
     sim.units[user_slot as usize].flags |= unit_flag::ACTED;
-    if !non_lethal_only && must_leave(sim.officer_of(target_slot), &sim.units[target_slot as usize]) {
-        left.push(target_slot);
-    }
     (true, left)
 }
