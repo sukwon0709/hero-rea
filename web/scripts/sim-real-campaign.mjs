@@ -229,6 +229,7 @@ try {
       /강하로 간다/, // 박망파 루트 진입 체크
       /계양을 공격한다|영릉을 공격한다/, // 계양/영릉 (+50 보너스 & 일기토 양립)
       /마초에게 맡기지 않는다/, // 성도 전투 출진 (+4500 EXP)
+      /정군산에 간다/, // 정군산 우선 진입 -> 청랑서(수송대) 조기 확보 + 천탕산
       /신야로 가게한다/, // 신야2 (10턴 제한 없는 풀파밍)
       /별동대를 파견한다/, // 진창 -> 장안
       /실은 이것은 조조의 책모입니다/, // 서주/하비 안전 선택
@@ -362,10 +363,28 @@ try {
         }
       }
     }
+    // 1b) If visiting a Tier-3 promo town (e.g. selling 근위개 0x18), reserve 1 spare 0x18 for absent/sub-30 Core Trio cavalry (e.g. 관우 while defending Jingzhou)!
+    if (allowShop && visitedShopStock.has(0x18)) {
+      const coreNeedCav3 = [1, 2].filter((idx) => {
+        const co = state.officers[idx];
+        return co && (co.dyn.cls === 6 || co.dyn.cls === 7);
+      }).length;
+      const ownedCav3 = roster.reduce((s, o) => s + o.dyn.items.filter((id) => id === 0x18).length, 0);
+      if (coreNeedCav3 > ownedCav3 && state.progress.money >= buyPrice(0x18)) {
+        const carrier = roster.find((o) => o.dyn.items.includes(0xff));
+        if (carrier) {
+          const free = carrier.dyn.items.indexOf(0xff);
+          carrier.dyn.items[free] = 0x18;
+          state.progress.money -= buyPrice(0x18);
+          totalGoldSpent += buyPrice(0x18);
+          totalItemsBought++;
+        }
+      }
+    }
     // 2) Convert up to 3 군악대 using legally owned 고취구 (0x02) so 9-12+ slot battles always field a Dual-Band MP battery!
     while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 3) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.index !== 169 && o.index !== 202 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || a.strength - b.strength)[0];
       if (!candidate || !consumeOwnedItem(0x02)) break;
       candidate.dyn.cls = m.CLASS_BAND;
@@ -375,17 +394,17 @@ try {
     const maxSupsConv = topSupLvNow >= 85 ? 3 : 2;
     while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < maxSupsConv) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.index !== 169 && o.index !== 202 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || a.strength - b.strength)[0];
       if (!candidate || !consumeOwnedItem(0x01)) break;
       candidate.dyn.cls = m.CLASS_SUPPLY;
     }
-    // 2c) Convert extra 요술사 (cls 15) ONLY after #1 Sorcerer (제갈량) reaches Lv.85+ so Sorcerer EXP isn't split!
+    // 2c) Convert extra 요술사 (cls 15) ONLY after #1 Sorcerer (제갈량) reaches Lv.85+ so Sorcerer EXP & Double-Band pockets concentrate -> Lv.99!
     const topSorcLvNow = Math.max(0, ...roster.filter((o) => o.dyn.cls === 15).map((o) => o.dyn.level));
-    const maxSorcsConv = topSorcLvNow >= 85 ? 3 : 1;
+    const maxSorcsConv = topSorcLvNow >= 85 ? 2 : 1;
     while (roster.filter((o) => o.dyn.cls === 15).length < maxSorcsConv) {
       const candidate = roster
-        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intelligence >= 65 && o.strength < 90 && o.dyn.level < 90)
+        .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.index !== 169 && o.index !== 202 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intelligence >= 65 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || b.intelligence - a.intelligence)[0];
       if (!candidate || !consumeOwnedItem(0x00)) break;
       candidate.dyn.cls = 15;
@@ -517,18 +536,21 @@ try {
     visitedShopStock.clear();
   }
 
+  /** Script-doomed officers who permanently vanish at 허창2 (황충 id=169, 엄안 id=202): never funnel Lv.99 seats/EXP into them. */
+  const doomedOfficers = new Set([169, 202]);
+
   /** Dynamic Lv.99 cohort selector: focused 6-officer rolling wave (Core Trio + #1 Band + #1 Supply + #1 Sorcerer, rotating next closest climber in immediately on Lv.99!). */
   function selectLv99Cohort(state) {
     const roster = m.rosterOfficers(state);
     const coreTrio = new Set([0, 1, 2]);
     const topBand = roster
-      .filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level < 99)
+      .filter((o) => !doomedOfficers.has(o.index) && o.dyn.cls === m.CLASS_BAND && o.dyn.level < 99)
       .sort((a, b) => b.dyn.level - a.dyn.level || a.index - b.index)[0];
     const topSupply = roster
-      .filter((o) => o.dyn.cls === m.CLASS_SUPPLY && o.dyn.level < 99)
+      .filter((o) => !doomedOfficers.has(o.index) && o.dyn.cls === m.CLASS_SUPPLY && o.dyn.level < 99)
       .sort((a, b) => b.dyn.level - a.dyn.level || a.index - b.index)[0];
     const topSorc = roster
-      .filter((o) => o.dyn.cls === 15 && o.dyn.level < 99)
+      .filter((o) => !doomedOfficers.has(o.index) && o.dyn.cls === 15 && o.dyn.level < 99)
       .sort((a, b) => b.dyn.level - a.dyn.level || a.index - b.index)[0];
     const cohort = new Set();
     for (const cid of [0, 1, 2]) {
@@ -539,7 +561,7 @@ try {
     if (topSupply) cohort.add(topSupply.index);
     if (topSorc) cohort.add(topSorc.index);
     const eligible = roster
-      .filter((o) => !cohort.has(o.index) && o.dyn.level < 99 && !(o.intelligence === 94 && o.dyn.level >= 98))
+      .filter((o) => !cohort.has(o.index) && !doomedOfficers.has(o.index) && o.dyn.level < 99 && !(o.intelligence === 94 && o.dyn.level >= 98))
       .sort((a, b) => {
         const score = (o) =>
           o.dyn.level * 2.5 +
@@ -590,12 +612,12 @@ try {
         const allRoster = m.rosterOfficers(g.state);
         const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_BAND).length;
         const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_SUPPLY).length;
-        const maxBands = totalSlots >= 12 ? 3 : totalSlots >= 8 && needPicks >= 3 ? 2 : 1;
-        const maxSupplies = totalSlots >= 12 ? 2 : 1;
+        const maxBands = totalSlots >= 10 ? 2 : 1;
+        const maxSupplies = 1;
         const pool = allRoster.filter((o) => !fixedSet.has(o.index));
         const activeCohort = selectLv99Cohort(g.state);
         const bestArcher = pool
-          .filter((o) => o.dyn.cls >= 3 && o.dyn.cls <= 5 && o.dyn.level < 99)
+          .filter((o) => !doomedOfficers.has(o.index) && o.dyn.cls >= 3 && o.dyn.cls <= 5 && o.dyn.level < 99)
           .sort(
             (a, b) =>
               (b.dyn.level + (b.dyn.exp ?? 0) / 100) * 1.6 +
@@ -609,14 +631,28 @@ try {
           if (aCap !== bCap) return aCap - bCap;
           const scoreOf = (o) =>
             (o.dyn.level + (o.dyn.exp ?? 0) / 100) * 2.5 +
+            (doomedOfficers.has(o.index) ? -140 : 0) +
             (coreTrio.has(o.index) ? 140 : 0) +
-            (activeCohort.has(o.index) ? 55 : 0) +
-            (o.dyn.cls === 14 ? 3.8 : o.dyn.cls >= 3 && o.dyn.cls <= 5 ? (bestArcher && o.index === bestArcher.index ? 4.2 : 0.4) : 0) +
+            (activeCohort.has(o.index) ? 65 : 0) +
+            (o.dyn.cls === 15
+              ? o.dyn.level >= 18
+                ? 42
+                : 18
+              : o.dyn.cls === 2 || o.dyn.cls === 8
+                ? 8.5
+                : o.dyn.cls === 13
+                  ? 5.0
+                  : o.dyn.cls >= 3 && o.dyn.cls <= 5
+                    ? bestArcher && o.index === bestArcher.index
+                      ? 3.2
+                      : 0.2
+                    : o.dyn.cls === 14
+                      ? -2.5
+                      : 0) +
             (o.strength + o.leadership >= 155 ? 2.4 : 0) +
-            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 32 : 0) +
-            (o.dyn.level >= 35 ? (o.dyn.level - 34) * 2.5 : 0) +
-            (o.dyn.level >= 55 ? (o.dyn.level - 54) * 5.0 : 0) +
-            (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
+            (o.dyn.level >= 35 ? (o.dyn.level - 34) * 3.0 : 0) +
+            (o.dyn.level >= 50 ? (o.dyn.level - 49) * 5.5 : 0) +
+            (o.dyn.level >= 70 ? (o.dyn.level - 69) * 9.0 : 0);
           const diff = scoreOf(b) - scoreOf(a);
           if (diff !== 0) return diff;
           return (b.strength + b.intelligence) - (a.strength + a.intelligence) || a.index - b.index;
@@ -917,16 +953,23 @@ try {
         const topSorcOff = bs.ours
           .filter((u) => u.cls === 15 && u.level < 99)
           .sort((a, b) => b.level - a.level || b.exp - a.exp || a.slot - b.slot)[0]?.officer;
+        const pre24SuppSet = new Set(
+          bs.ours
+            .filter((u) => (u.cls === m.CLASS_BAND || u.cls === m.CLASS_SUPPLY) && u.level < 24)
+            .map((u) => u.officer),
+        );
         const priorityOfficers = bs.ours
-          .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98))
+          .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98) && !doomedOfficers.has(u.officer))
           .sort((a, b) => {
             const rankOf = (u) => {
               const c = coreOrder.get(u.officer);
               if (c !== undefined) return c;
-              if (u.officer === topBandOff) return 3;
-              if (u.officer === topSupOff) return 2;
-              if (u.officer === topSorcOff) return 1;
-              if (cohortOfficers?.has(u.officer)) return 0.5;
+              if (pre24SuppSet.has(u.officer)) return 3.8;
+              if (u.officer === topBandOff) return 3.5;
+              if (u.officer === topSupOff) return 3.2;
+              if (u.officer === topSorcOff) return 2.8;
+              if (u.cls === m.CLASS_BAND || u.cls === m.CLASS_SUPPLY || u.cls === 15) return 2.2;
+              if (cohortOfficers?.has(u.officer)) return 1.5;
               return 0;
             };
             const ra = rankOf(a);
@@ -1006,10 +1049,14 @@ try {
           live.captureScreen(g.screen, true);
           pushLiveSnapshot();
         }
-        const dPlan = m.planDirectTurn(bs, sc.b.map.terrain, planOpts);
-        let chosenActions = dPlan.actions;
-        let ph = dPlan.phase;
-        let turnSummary = dPlan.summary;
+        let dPlan = null;
+        const getDirectPlan = () => {
+          if (!dPlan) dPlan = m.planDirectTurn(bs, sc.b.map.terrain, planOpts);
+          return dPlan;
+        };
+        let chosenActions = [];
+        let ph = 'DIRECT';
+        let turnSummary = '';
         let shouldCheckpoint = false;
         if (llmCmd && curBattleIdx >= llmFromBattle) {
           try {
@@ -1019,7 +1066,7 @@ try {
               sc.b.s,
               sc.b.map.terrain,
               intel,
-              dPlan,
+              llmCachePath ? getDirectPlan : getDirectPlan(),
               planOpts,
               `#${curBattleIdx} ${rec.name}`,
             );
@@ -1032,7 +1079,16 @@ try {
             }
           } catch (err) {
             console.error('[LLM-HYBRID ERROR]', err);
+            const fallbackP = getDirectPlan();
+            chosenActions = fallbackP.actions;
+            ph = fallbackP.phase;
+            turnSummary = fallbackP.summary;
           }
+        } else {
+          const directP = getDirectPlan();
+          chosenActions = directP.actions;
+          ph = directP.phase;
+          turnSummary = directP.summary;
         }
         phaseCounts[ph] = (phaseCounts[ph] ?? 0) + 1;
 

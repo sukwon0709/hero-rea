@@ -67,6 +67,7 @@ import {
   buildDefaultDirective,
   computeDuelClock,
   computeTerrainBfsDist,
+  effectiveTurnLimit,
   evaluateDirectiveTransition,
   findOpenRecoveryTiles,
   isChargingBossDangerous,
@@ -2575,7 +2576,7 @@ Return strict JSON:
     _cs: CombatState,
     mapTerrain: Uint8Array | null,
     intel: StageIntel | null,
-    rustPlan: DirectPlanResult,
+    rustPlanOrFn: DirectPlanResult | (() => DirectPlanResult),
     planOpts: DirectPlanOptions,
     battleName: string,
   ): Promise<{ actions: DirectAction[]; source: 'LLM' | 'LLM-RUST' | 'FALLBACK'; reasoning: string; ms: number; fromCache?: boolean; tier?: string }> {
@@ -2586,9 +2587,9 @@ Return strict JSON:
 
     const brief = buildBattleBriefing(bs, ai, intel, battleName, planOpts.priorityOfficers);
     const { exitCoords, exitBonus, combatBonus, anyAllyExit, bossSlot, vipSlot } = brief;
-    const remTurns = Math.max(1, bs.turnLimit - bs.turn);
+    const remTurns = Math.max(1, effectiveTurnLimit(bs, intel) - bs.turn);
 
-    // Check deterministic state-fingerprinted replay cache BEFORE hitting Gemini API!
+    // Check deterministic state-fingerprinted replay cache BEFORE hitting Gemini API or running Rust search!
     const modeTag = adaptive ? `dirA:${plannerModel}:${fastModel}` : `${turnModel}:${turnThinkingLevel}`;
     const turnKey = `turn|${battleName}|${modeTag}|${stateFingerprint(bs, ai, triggeredAmbushes)}`;
     const cachedTurn = cache?.get(turnKey) as
@@ -2626,6 +2627,8 @@ Return strict JSON:
         tier: cachedTurn.tier ?? 'CACHED',
       };
     }
+
+    const rustPlan = typeof rustPlanOrFn === 'function' ? rustPlanOrFn() : rustPlanOrFn;
 
     if (!apiKey && !adaptive) {
       fallbacks++;
@@ -3200,7 +3203,16 @@ Return strict JSON:
             : 999;
 
         const bossBefore = bossSlot !== NONE && ai.units[bossSlot]?.status === Status.Field ? ai.units[bossSlot] : null;
-        const bossWasPassive = Boolean(bossBefore && (bossBefore.mode === AiMode.Hold || bossBefore.mode === AiMode.Wait));
+        const bossAtWaypoint = Boolean(
+          bossBefore &&
+            bossBefore.mode === AiMode.MoveTo &&
+            bossBefore.target === NONE &&
+            bossBefore.x === bossBefore.tx &&
+            bossBefore.y === bossBefore.ty,
+        );
+        const bossWasPassive = Boolean(
+          bossBefore && (bossBefore.mode === AiMode.Hold || bossBefore.mode === AiMode.Wait || bossAtWaypoint),
+        );
         const topPrioAlly = dirRef.killPrioritySlots[0];
         const protectedBefore = new Set<number>(dirRef.keepAliveSlots);
         if (sbSlot2 !== null) protectedBefore.add(sbSlot2);
@@ -3240,7 +3252,7 @@ Return strict JSON:
               buAfter.x !== bossBefore.x ||
               buAfter.y !== bossBefore.y ||
               buAfter.mode === AiMode.AttackNearest ||
-              buAfter.mode === AiMode.MoveTo
+              (!bossAtWaypoint && buAfter.mode === AiMode.MoveTo)
             ) {
               wokeProtectedBoss = true;
             }
@@ -3956,18 +3968,23 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
         }
       }
       // Strictly verified in-place Wait-to-Cast free EXP upgrade (zero position/order change, zero regression!)
-      // Skip only on extreme outnumbered survival escapes so healers keep full MP and escape paths stay untouched.
-      const fbHeavyCrisis = bs.enemies.length >= bs.ours.length + 7;
-      const fbUp = fbHeavyCrisis
-        ? { actions: fbActions, upgradedCount: 0, bandSnaps: 0 }
-        : upgradePlanFreeCasts(ai, fbActions, {
-            allowBandSnap: false,
-            allowReorder: false,
-            remTurns: Math.max(1, bs.turnLimit - bs.turn),
-            preserveHealMp: true,
-            skipPassiveEnemies: !activeDirective?.allowAmbush,
-          });
-      if (fbUp.upgradedCount > 0) {
+      // Always verified on 5 seeds via verifyTurnWithWasm so it never increases VIP/ally risk.
+      const fbProtSlots = new Set<number>(activeDirective?.keepAliveSlots ?? []);
+      if (activeDirective?.sandbagSlot !== null && activeDirective?.sandbagSlot !== undefined) {
+        fbProtSlots.add(activeDirective.sandbagSlot);
+      }
+      const fbUp =
+        bs.ours.length <= 2
+          ? { actions: fbActions, upgradedCount: 0, bandSnaps: 0, mpSaved: 0 }
+          : upgradePlanFreeCasts(ai, fbActions, {
+              protectedSlots: fbProtSlots,
+              allowBandSnap: false,
+              allowReorder: false,
+              remTurns: Math.max(1, effectiveTurnLimit(bs, intel) - bs.turn),
+              preserveHealMp: true,
+              skipPassiveEnemies: !activeDirective?.allowAmbush,
+            });
+      if (fbUp.upgradedCount > 0 || fbUp.mpSaved > 0) {
         const upVer = verifyTurnWithWasm(
           bs,
           ai,
@@ -3989,7 +4006,7 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
           upVer.totalAllyDeaths <= fbVer.totalAllyDeaths &&
           upVer.vipWorstHpPct + 3 >= fbVer.vipWorstHpPct &&
           (!upVer.triggeredAmbush || fbVer.triggeredAmbush) &&
-          upVer.expAvg > fbVer.expAvg
+          (upVer.expAvg > fbVer.expAvg || (fbUp.mpSaved > 0 && upVer.expAvg >= fbVer.expAvg))
         ) {
           fbActions = fbUp.actions;
           fbVer = upVer;

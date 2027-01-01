@@ -14,7 +14,18 @@ import { computeReachGrid, DirectKind, executeDirectUnit, type DirectAction } fr
 import { onRecoveryTerrain, rebuildUnitMap, type AiState } from '../engine/battle/ai';
 import { healUseful, type CombatState } from '../engine/battle/combat';
 import { terrainAt, unitAt, unitsInRange } from '../engine/battle/hex';
-import { attackPower, castableTactics, defencePower, healKind, maxHp, maxMp, movePoints, physicalDamage, Rng } from '../engine/battle/rules';
+import {
+  attackPower,
+  castableTactics,
+  defencePower,
+  healKind,
+  maxHp,
+  maxMp,
+  moraleDrop,
+  movePoints,
+  physicalDamage,
+  Rng,
+} from '../engine/battle/rules';
 import {
   CLASS_ATTACK_TYPE,
   CLASS_BAND,
@@ -30,6 +41,7 @@ import {
   terrainDefence,
   UNIT_SLOTS,
   UnitFlag,
+  type Officer,
 } from '../engine/battle/types';
 import type { StageIntel } from '../stageintel';
 
@@ -177,6 +189,7 @@ export function computeTerrainBfsDist(
   goals: readonly [number, number][],
   cls: number,
   blockedTiles?: ReadonlySet<number>,
+  tileExtraCost?: Uint8Array,
 ): Int32Array {
   const w = ai.width;
   const h = ai.height;
@@ -216,9 +229,10 @@ export function computeTerrainBfsDist(
     const cy = Math.trunc(cur / w);
 
     const rawCurCost = moveCost(moveType, terrainAt(ai, cx, cy));
-    // Cost of stepping FROM neighbor (nx,ny) INTO (cx,cy) is moveCost(moveType, terrain(cx,cy)).
+    // Cost of stepping FROM neighbor (nx,ny) INTO (cx,cy) is moveCost(moveType, terrain(cx,cy)) + extra danger cost.
     // If a goal tile itself is impassable (e.g. enemy on mountain/wall), allow stepping out of it at cost 1.
-    const stepCost = Math.max(1, rawCurCost < 99 ? rawCurCost : 1);
+    const extra = tileExtraCost ? tileExtraCost[cur] : 0;
+    const stepCost = Math.max(1, (rawCurCost < 99 ? rawCurCost : 1) + extra);
 
     for (const [dx, dy] of DIRS) {
       const nx = cx + dx;
@@ -236,6 +250,92 @@ export function computeTerrainBfsDist(
     }
   }
   return dist;
+}
+
+/**
+ * Enemy-aware Dijkstra distance field from exit tiles for VIP escape routing.
+ * Treats enemy-occupied tiles as impassable and adds detour penalties across lethal/ZOC threat zones
+ * so VIP automatically routes around enemy bottlenecks instead of oscillating in a static-BFS dead end.
+ */
+export function computeSafeExitDistMap(
+  ai: AiState,
+  vipSlot: number,
+  exitCoords: readonly [number, number][],
+): Int32Array | null {
+  const w = ai.width;
+  const h = ai.height;
+  const vu = ai.units[vipSlot];
+  if (!vu || vu.status !== Status.Field || exitCoords.length === 0) return null;
+  if (!exitCoords.every(([ex, ey]) => ex >= 0 && ey >= 0 && ex < w && ey < h)) return null;
+  const vo = ai.officers[vu.officer];
+  if (!vo) return null;
+  const vipDef = defencePower(vo, vu.morale, ai.items);
+  const vipHp = Math.max(1, vo.hp);
+  const exitSet = new Set<number>(exitCoords.map(([ex, ey]) => ey * w + ex));
+  const blocked = new Set<number>();
+  const extra = new Uint8Array(w * h);
+  const seenStamp = new Uint16Array(w * h);
+  let stamp = 0;
+
+  for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
+    const eu = ai.units[s];
+    if (!eu || eu.status !== Status.Field) continue;
+    const eIdx = eu.y * w + eu.x;
+    if (!exitSet.has(eIdx)) blocked.add(eIdx);
+    const eo = ai.officers[eu.officer];
+    if (!eo || eo.hp <= 0) continue;
+    const estDmg = physicalDamage({
+      attack: attackPower(eo, eu.morale, ai.items),
+      defence: vipDef,
+      attackerClass: eo.cls,
+      defenderClass: vo.cls,
+      defenderTerrain: 0,
+      defenderHp: vipHp,
+      counter: false,
+    });
+    if (estDmg < vipHp * 0.22) continue;
+    // A single hit >= 42% HP can crit-kill VIP on 5-seed verification; penalize heavily so Dijkstra detours around!
+    const isCritLethal = estDmg >= vipHp * 0.42;
+    const isHeavy = estDmg >= vipHp * 0.30;
+    const atkType = CLASS_ATTACK_TYPE[eo.cls] ?? 0;
+    const minAtk = atkType === 1 ? 2 : 1;
+    const maxAtk = atkType === 2 ? 3 : atkType === 1 ? 2 : 1;
+    const pen = isCritLethal ? 38 : isHeavy ? 18 : 7;
+
+    stamp++;
+    const reachGrid = computeReachGrid(ai, s);
+    for (let ry = 0; ry < h; ry++) {
+      for (let rx = 0; rx < w; rx++) {
+        if (reachGrid[ry * w + rx] === NONE) continue;
+        for (let dy = -maxAtk; dy <= maxAtk; dy++) {
+          const ty = ry + dy;
+          if (ty < 0 || ty >= h) continue;
+          const rem = maxAtk - Math.abs(dy);
+          for (let dx = -rem; dx <= rem; dx++) {
+            const dist = Math.abs(dx) + Math.abs(dy);
+            if (dist < minAtk || dist > maxAtk) continue;
+            const tx = rx + dx;
+            if (tx < 0 || tx >= w) continue;
+            const idx = ty * w + tx;
+            if (exitSet.has(idx) || seenStamp[idx] === stamp) continue;
+            seenStamp[idx] = stamp;
+            extra[idx] = Math.min(240, extra[idx] + pen);
+          }
+        }
+      }
+    }
+    // Immediate ZOC ring around the enemy stops movement cold
+    for (const [dx, dy] of DIRS) {
+      const tx = eu.x + dx;
+      const ty = eu.y + dy;
+      if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
+      const idx = ty * w + tx;
+      if (!exitSet.has(idx)) {
+        extra[idx] = Math.min(240, extra[idx] + (isCritLethal ? 18 : 10));
+      }
+    }
+  }
+  return computeTerrainBfsDist(ai, exitCoords, vo.cls, blocked, extra);
 }
 
 export interface DuelClockInfo {
@@ -401,6 +501,8 @@ export function isChargingBossDangerous(
   if (bossSlot === NONE || intel?.routVictoryOnly || winMethod === 'exit') return false;
   const bu = ai.units[bossSlot];
   if (!bu || bu.status !== Status.Field) return false;
+  // Confused boss deals 0 damage and cannot act — NEVER unprotect & kill a confused boss early!
+  if ((bu.flags & UnitFlag.Confused) !== 0) return false;
   // Only actively charging bosses (AiMode.MoveTo=0 or AiMode.AttackNearest=1; NEVER passive HOLD=2 or Wait=3!)
   if (bu.mode !== 0 && bu.mode !== 1) return false;
   const bo = ai.officers[bu.officer];
@@ -428,17 +530,38 @@ export function isChargingBossDangerous(
     const eu = ai.units[e.slot];
     return eu && eu.status === Status.Field && (eu.mode === 0 || eu.mode === 1);
   }).length;
-  // During active multi-enemy combat (>=3 foes): release charging boss immediately unless our squad is clearly dominating
-  // against a non-lethal boss (so healthy dominating battles clear guards first instead of ending 20+ turns early!).
+  // During active multi-enemy combat (>=3 foes): keep charging boss protected when our >=5-ally healer squad
+  // is healthy and boss's exact mitigated physicalDamage is non-lethal, so we clear guards & farm full clocks
+  // instead of killing the boss on T6-T16 and forfeiting 15-34 turns!
   if (bs.enemies.length >= 3) {
     const vipU = bs.ours.find((u) => u.slot === bs.leader);
     const vipHpPct = vipU ? (vipU.troops * 100) / Math.max(1, vipU.maxTroops) : avgHpPct;
     const bossThreatCap = hasHealer ? Math.max(460, refAllyHp * 0.74) : Math.max(410, refAllyHp * 0.65);
+    let mitigatedNonLethal = false;
+    const notSwarmed = chargingFoes <= bs.ours.length + (bs.ours.length >= 8 ? 4 : 2);
+    if (bo.level >= 25 && bs.ours.length >= 6 && hasHealer && avgHpPct >= 76 && vipHpPct >= 68 && notSwarmed) {
+      const dmgs = bs.ours.map((u) => {
+        const au = ai.units[u.slot];
+        const ao = ai.officers[au.officer];
+        return physicalDamage({
+          attack: bossAtk,
+          defence: defencePower(ao, au.morale, ai.items),
+          attackerClass: bo.cls,
+          defenderClass: ao.cls,
+          defenderTerrain: 0,
+          defenderHp: u.maxTroops,
+          counter: false,
+        });
+      });
+      dmgs.sort((a, b) => a - b);
+      const medianDmg = dmgs[Math.floor(dmgs.length / 2)] ?? bossAtk;
+      mitigatedNonLethal = medianDmg < refAllyHp * 0.45 && minAllyHpPct >= 46;
+    }
     const healthyFullSquad =
       bs.ours.length >= 5 &&
       avgHpPct >= 76 &&
       vipHpPct >= 66 &&
-      bossAtk < bossThreatCap &&
+      (bossAtk < bossThreatCap || mitigatedNonLethal) &&
       (minDist > bossMov + 1 || (hasHealer && avgHpPct >= 80 && minAllyHpPct >= 45));
     const dominatingNonLethal =
       healthyFullSquad ||
@@ -451,12 +574,37 @@ export function isChargingBossDangerous(
     if (dominatingNonLethal) return false;
     return minDist <= bossMov + 6 || (chargingFoes >= 8 && minDist <= bossMov + 14);
   }
-  // Isolated boss (1-2 foes remaining): ONLY unprotect if boss is genuinely lethal or our squad is small/hurt!
+  // Isolated boss (1-2 foes remaining): ONLY unprotect if boss is genuinely lethal (mitigated damage!) or our squad is small/hurt!
   if (minDist <= bossMov + 3) {
     if (bs.ours.length <= 3 || avgHpPct < 62) return true;
-    if (bossAtk >= Math.max(420, refAllyHp * 0.72)) return true;
+    let isolatedMitigatedSafe = false;
+    if (bo.level >= 25 && bs.ours.length >= 5 && hasHealer && avgHpPct >= 72) {
+      const dmgs = bs.ours.map((u) => {
+        const ao = ai.officers[u.officer];
+        const au = ai.units[u.slot];
+        return physicalDamage({
+          attack: bossAtk,
+          defence: defencePower(ao, au.morale, ai.items),
+          attackerClass: bo.cls,
+          defenderClass: ao.cls,
+          defenderTerrain: terrainAt(ai, au.x, au.y),
+          defenderHp: ao.hp,
+          counter: false,
+        });
+      });
+      dmgs.sort((a, b) => a - b);
+      const medDmg = dmgs[Math.floor(dmgs.length / 2)] ?? bossAtk;
+      isolatedMitigatedSafe = medDmg < refAllyHp * 0.42;
+    }
+    if (!isolatedMitigatedSafe && bossAtk >= Math.max(420, refAllyHp * 0.72)) return true;
   }
   return false;
+}
+
+/** Effective battle turn limit honoring any scripted early GAME_OVER turn event (e.g. fire spread on turn N). */
+export function effectiveTurnLimit(bs: Pick<BattleState, 'turnLimit'>, intel: StageIntel | null): number {
+  const raw = bs.turnLimit > 0 ? bs.turnLimit : 99;
+  return intel?.scriptDeadline && intel.scriptDeadline > 1 ? Math.min(raw, intel.scriptDeadline - 1) : raw;
 }
 
 /**
@@ -472,6 +620,7 @@ export function buildDefaultDirective(
   combatBonus: number,
   priorityOfficers?: readonly number[],
 ): StrategicDirective {
+  const effLimit = effectiveTurnLimit(bs, intel);
   const prioRank = new Map<number, number>();
   (priorityOfficers ?? []).forEach((oid, idx) => {
     if (!prioRank.has(oid)) prioRank.set(oid, idx);
@@ -574,13 +723,13 @@ export function buildDefaultDirective(
     sandbagRecTile: null,
     killPrioritySlots,
     forbidEarlyEnd:
-      (hasExits && bs.turnLimit - bs.turn >= 5) ||
-      (!intel?.routVictoryOnly && !chargingBossThreat && (winMethod === 'exit' || bs.turnLimit - bs.turn >= 5)),
+      (hasExits && effLimit - bs.turn >= 5) ||
+      (!intel?.routVictoryOnly && !chargingBossThreat && (winMethod === 'exit' || effLimit - bs.turn >= 5)),
     allowAmbush: false,
     collectTreasures: true,
     saveConsumables: true,
     winMethod,
-    closeoutTurn: Math.max(2, bs.turnLimit - (winMethod === 'exit' ? 3 : 1)),
+    closeoutTurn: Math.max(2, effLimit - (winMethod === 'exit' ? 3 : 1)),
     duelActorSlot,
     duelTargetSlot,
     advanceAnchor: null,
@@ -603,6 +752,7 @@ export function parseStrategicDirective(
 ): StrategicDirective | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
+  const effLimit = effectiveTurnLimit(bs, intel);
   const def = buildDefaultDirective(bs, ai, intel, bossSlot, vipSlot, exitBonus, combatBonus, priorityOfficers);
 
   const enemySet = new Set(bs.enemies.map((e) => e.slot));
@@ -645,7 +795,7 @@ export function parseStrategicDirective(
   const closeRaw = Number(obj.closeout_turn ?? obj.closeoutTurn ?? obj.target_end_turn);
   let closeoutTurn =
     Number.isFinite(closeRaw) && closeRaw >= 2
-      ? Math.max(2, Math.min(bs.turnLimit, Math.round(closeRaw)))
+      ? Math.max(2, Math.min(effLimit, Math.round(closeRaw)))
       : def.closeoutTurn;
 
   // Guard against overly-timid Turn 1-2 LLM Master Plans rushing VIP straight into a castle/exit
@@ -655,13 +805,13 @@ export function parseStrategicDirective(
     bs.turn <= 1 &&
     bs.ours.length >= 3 &&
     bs.enemies.length >= 3 &&
-    bs.turnLimit - bs.turn >= 10;
+    effLimit - bs.turn >= 10;
   if (earlyExitClampEligible && winMethod === 'exit') {
     if (phase === 'CLOSEOUT') {
       phase = 'CLEAR_THREATS';
       if (focusTargets.length === 0) focusTargets = def.focusTargets;
     }
-    const minExitCloseout = Math.max(4, Math.min(bs.turnLimit - 2, Math.floor(bs.turnLimit * 0.65)));
+    const minExitCloseout = Math.max(4, Math.min(effLimit - 2, Math.floor(effLimit * 0.65)));
     if (closeoutTurn < minExitCloseout) closeoutTurn = minExitCloseout;
   }
 
@@ -743,7 +893,8 @@ export function evaluateDirectiveTransition(
   exitUnreachable = false,
 ): DirectiveTransitionResult {
   const aliveEnemies = new Set(bs.enemies.map((e) => e.slot));
-  const remTurns = Math.max(1, bs.turnLimit - bs.turn);
+  const effLimit = effectiveTurnLimit(bs, intel);
+  const remTurns = Math.max(1, effLimit - bs.turn);
   const nextTurnNum = bs.turn + 1;
 
   // Prune dead slots from active directive & auto-convert stale winMethod='duel' once duel actor/target is gone!
@@ -952,8 +1103,9 @@ export function evaluateDirectiveTransition(
   ) {
     const bu = ai.units[bossSlot];
     const bo = ai.officers[bu.officer];
+    const bossOnRec = onRecoveryTerrain(ai, bu.x, bu.y);
     const openBossAdj =
-      bs.enemies.length <= 2 && onRecoveryTerrain(ai, bu.x, bu.y) ? passableAdjTiles(ai, bu.x, bu.y, 0).length : 4;
+      bs.enemies.length <= 2 && bossOnRec ? passableAdjTiles(ai, bu.x, bu.y, 0).length : 4;
     const baseKillBuf =
       bs.enemies.length === 1 && openBossAdj >= 3
         ? bs.ours.length >= 5
@@ -965,14 +1117,24 @@ export function evaluateDirectiveTransition(
             : bo && bo.hp >= 1200
               ? 3
               : 2
-        : bo && bo.hp >= 2200
-          ? 5
-          : bo && bo.hp >= 1200
-            ? 4
-            : 3;
+        : bs.enemies.length === 2 && bs.ours.length >= 6 && openBossAdj >= 3
+          ? bo && bo.hp >= 2200
+            ? 3
+            : 2
+          : bo && bo.hp >= 2200
+            ? 5
+            : bo && bo.hp >= 1200
+              ? 4
+              : 3;
     const chokeBuf = openBossAdj <= 1 ? 6 : openBossAdj <= 2 ? 4 : 0;
-    const guardBuf = bs.enemies.length >= 2 ? Math.min(6, (bs.enemies.length - 1) * 2) : 0;
-    bossKillBuffer = baseKillBuf + chokeBuf + guardBuf;
+    const recBossBuf = bossOnRec ? (openBossAdj <= 2 || bs.ours.length <= 3 ? 3 : 2) : 0;
+    const guardBuf =
+      bs.enemies.length === 2 && bs.ours.length >= 6
+        ? 1
+        : bs.enemies.length >= 2
+          ? Math.min(6, (bs.enemies.length - 1) * 2)
+          : 0;
+    bossKillBuffer = baseKillBuf + chokeBuf + recBossBuf + guardBuf;
     const turnsList: number[] = [];
     for (const ally of bs.ours) {
       const au = ai.units[ally.slot];
@@ -992,8 +1154,17 @@ export function evaluateDirectiveTransition(
       const effBossBuf =
         dir.phase === 'CLEAR_THREATS' && bs.enemies.length >= 3
           ? baseKillBuf + chokeBuf + Math.min(2, bs.enemies.length - 1)
-          : bossKillBuffer;
+          : dir.phase === 'FARM_CLOCK' && bs.enemies.length >= 2
+            ? bossKillBuffer + (bs.enemies.length - 1) * 2
+            : bossKillBuffer;
       if (remTurns <= bossApproachTurns + effBossBuf) {
+        bossDeadlineUrgent = true;
+      }
+    } else {
+      // Boss adjacent tiles are currently blocked by castle guards/gates: fall back to Manhattan estimate so CLOSEOUT breaks through in time!
+      const minManh = Math.min(...bs.ours.map((u) => manhattan(u.x, u.y, bu.x, bu.y)));
+      bossApproachTurns = Math.ceil(minManh / 3) + 2;
+      if (remTurns <= bossApproachTurns + Math.min(8, baseKillBuf + Math.min(4, bs.enemies.length))) {
         bossDeadlineUrgent = true;
       }
     }
@@ -1178,8 +1349,8 @@ export function evaluateDirectiveTransition(
     intel &&
     (intel.ambushes?.length ?? 0) > 0 &&
     bs.enemies.length > 0 &&
-    bs.enemies.length <= 6 &&
-    bs.turn >= 8 &&
+    bs.enemies.length <= 12 &&
+    bs.turn >= 6 &&
     bs.ours.length >= 4 &&
     avgAllyHpPct >= 74 &&
     bs.enemies.every((e) => {
@@ -1254,7 +1425,7 @@ export function evaluateDirectiveTransition(
 
   // 1B-boss) Re-Lock Safe Boss after dominating early clash OR when all remaining foes are passive HOLD/Wait:
   // If boss protection was lifted during an early multi-enemy rush, re-protect the boss as soon as our squad
-  // dominates (ours >= enemies, <=8 foes left, healthy HP, >=10 turns left, boss not lethal) so we sweep ALL guards
+  // dominates (ours >= enemies, <=10 foes left, healthy HP, >=10 turns left, boss not lethal) so we sweep ALL guards
   // AND roll into full-clock FARM_CLOCK instead of ending 15-28 turns early!
   const allEnemiesPassiveNow =
     bs.enemies.length > 0 &&
@@ -1275,8 +1446,10 @@ export function evaluateDirectiveTransition(
     !exitDeadlineUrgent &&
     nextTurnNum < dir.closeoutTurn &&
     bs.enemies.length >= 2 &&
-    bs.enemies.length <= 8 &&
-    (bs.ours.length >= bs.enemies.length || (allEnemiesPassiveNow && bs.ours.length >= 4)) &&
+    bs.enemies.length <= 12 &&
+    (bs.ours.length >= bs.enemies.length ||
+      (bs.ours.length >= 6 && hasBandOrSupply && avgAllyHpPct >= 70) ||
+      (allEnemiesPassiveNow && bs.ours.length >= 4)) &&
     avgAllyHpPct >= minBossRelockHpPct &&
     (hasBandOrSupply || hasZeroDmgCaster || openRecCount > 0) &&
     !isChargingBossDangerous(bs, ai, intel, bossSlot, dir.winMethod)
@@ -1346,9 +1519,9 @@ export function evaluateDirectiveTransition(
       }
       const safeClose =
         dir.winMethod === 'boss' && bossSlot !== NONE && aliveEnemies.has(bossSlot)
-          ? Math.min(dir.closeoutTurn, bs.turnLimit - Math.max(3, bossApproachTurns + bossKillBuffer))
+          ? Math.min(dir.closeoutTurn, effLimit - Math.max(3, bossApproachTurns + bossKillBuffer))
           : dir.winMethod === 'rout'
-            ? Math.min(dir.closeoutTurn, bs.turnLimit - Math.max(3, routApproachTurns + routKillBuffer))
+            ? Math.min(dir.closeoutTurn, effLimit - Math.max(3, routApproachTurns + routKillBuffer))
             : dir.closeoutTurn;
       if (nextTurnNum < safeClose) {
         return {
@@ -1369,6 +1542,81 @@ export function evaluateDirectiveTransition(
           autoAdvancedNote: `1 non-boss foe left -> auto-locked sandbag s${sb.slot} (${nextPhase})`,
         };
       }
+    }
+  }
+
+  // 1B-passive) Passive-Garrison Battery Farm (100% general): once ALL charging enemies are wiped out and ONLY
+  // passive castle guards + passive boss (mode=2/3) remain, enter FARM_CLOCK immediately when our healthy
+  // battery squad (>=1 Band + >=2 Band/Supply/Sorcerer who ACTUALLY KNOW unconditional #30/#33 AoE) has
+  // ample clock margin above boss closeout and NO AI-controlled allied NPCs can kill-steal the garrison!
+  const ourSlotSetPassive = new Set(bs.ours.map((u) => u.slot));
+  let hasAlliedNpcsPassive = false;
+  for (let s = 0; s < PLAYER_SLOTS; s++) {
+    if (!ourSlotSetPassive.has(s) && ai.units[s]?.status === Status.Field) {
+      hasAlliedNpcsPassive = true;
+      break;
+    }
+  }
+  const hasLiveBandPassive = bs.ours.some((u) => u.cls === CLASS_BAND);
+  const uncondAoeBatteryCount = bs.ours.filter((u) => {
+    const o = ai.officers[ai.units[u.slot].officer];
+    if (!o || (o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY && o.cls !== 15)) return false;
+    const kn = castableTactics(o, 255, ai.learn);
+    return kn.includes(30) || kn.includes(33);
+  }).length;
+  const maxPassiveGarrison = 3;
+  const ambushesSafeForFarm = (intel?.ambushes?.length ?? 0) === 0 || dir.allowAmbush;
+  if (
+    !bossNotSpawnedYet &&
+    !intel?.routVictoryOnly &&
+    !hasAlliedNpcsPassive &&
+    dir.phase === 'CLEAR_THREATS' &&
+    dir.sandbagSlot === null &&
+    remQueue.length === 0 &&
+    allEnemiesPassiveNow &&
+    ambushesSafeForFarm &&
+    bs.enemies.length >= 2 &&
+    bs.enemies.length <= maxPassiveGarrison &&
+    bs.ours.length >= 5 &&
+    avgAllyHpPct >= 75 &&
+    hasLiveBandPassive &&
+    uncondAoeBatteryCount >= 2 &&
+    bossSlot !== NONE &&
+    aliveEnemies.has(bossSlot) &&
+    !bossDeadlineUrgent &&
+    !exitDeadlineUrgent &&
+    !duelDeadlineUrgent
+  ) {
+    const safePassiveCloseBuf = Math.max(bossKillBuffer, 9) + bossApproachTurns + bs.enemies.length * 2;
+    if (
+      bossApproachTurns <= 6 &&
+      remTurns >= safePassiveCloseBuf + 5 &&
+      nextTurnNum < effLimit - safePassiveCloseBuf
+    ) {
+      const avgAx = Math.round(bs.ours.reduce((s, u) => s + u.x, 0) / bs.ours.length);
+      const avgAy = Math.round(bs.ours.reduce((s, u) => s + u.y, 0) / bs.ours.length);
+      const guardPool = nonBossAliveNow.length > 0 ? nonBossAliveNow : bs.enemies;
+      const nearestGuard = [...guardPool].sort(
+        (a, b) => manhattan(a.x, a.y, avgAx, avgAy) - manhattan(b.x, b.y, avgAx, avgAy) || a.slot - b.slot,
+      )[0];
+      const keepList = [bossSlot];
+      if (!keepList.includes(nearestGuard.slot)) keepList.push(nearestGuard.slot);
+      return {
+        directive: {
+          ...dir,
+          phase: 'FARM_CLOCK',
+          sandbagSlot: nearestGuard.slot,
+          sandbagRecTile: onRecoveryTerrain(ai, nearestGuard.x, nearestGuard.y)
+            ? [nearestGuard.x, nearestGuard.y]
+            : null,
+          focusTargets: [],
+          keepAliveSlots: keepList,
+          forbidEarlyEnd: true,
+          summary: `Passive garrison (${bs.enemies.length} HOLD foes) -> Band/support FARM-POD battery until closeout`,
+        },
+        remainingQueue: [],
+        autoAdvancedNote: `all ${bs.enemies.length} foes passive (${remTurns}t left, closeBuf=${safePassiveCloseBuf}) -> FARM_CLOCK battery`,
+      };
     }
   }
 
@@ -1504,7 +1752,7 @@ export function evaluateDirectiveTransition(
         (bossPassive || avgAllyHpPct >= 62);
       const safeBossClose =
         dir.winMethod === 'boss'
-          ? Math.min(dir.closeoutTurn, bs.turnLimit - Math.max(3, bossApproachTurns + bossKillBuffer))
+          ? Math.min(dir.closeoutTurn, effLimit - Math.max(3, bossApproachTurns + bossKillBuffer))
           : dir.closeoutTurn;
       if (
         (!bossNotSpawnedYet && remTurns >= 6 && (dir.winMethod === 'exit' || dir.winMethod === 'duel')) ||
@@ -1583,15 +1831,59 @@ export function evaluateDirectiveTransition(
     }
   }
 
-  // 4) FARM_CLOCK sanity: if sandbag died while other non-boss mobile foes exist, wake LLM
-  if (dir.phase === 'FARM_CLOCK' && dir.sandbagSlot === null) {
-    const nonBossAlive = bs.enemies.filter((e) => e.slot !== bossSlot);
-    if (nonBossAlive.length > 0 && exitBonus <= combatBonus) {
+  // 4) FARM_CLOCK sanity: if >=2 non-sandbag enemies wake up and charge, immediately exit FARM_CLOCK -> CLEAR_THREATS!
+  // If sandbag died while other passive guards remain, cleanly rebind to the nearest passive guard; else wake LLM.
+  if (dir.phase === 'FARM_CLOCK') {
+    const wokenChargers = bs.enemies.filter((e) => {
+      const eu = ai.units[e.slot];
+      return eu && eu.status === Status.Field && (eu.mode === 0 || eu.mode === 1) && e.slot !== dir.sandbagSlot;
+    });
+    if (wokenChargers.length >= 2) {
+      const focusNow = bs.enemies
+        .map((e) => e.slot)
+        .filter((s) => Boolean(intel?.routVictoryOnly) || s !== bossSlot);
       return {
-        directive: dir,
-        remainingQueue: remQueue,
-        needsLlmRefresh: `no active sandbag in FARM_CLOCK with ${nonBossAlive.length} non-boss foes`,
+        directive: {
+          ...dir,
+          phase: 'CLEAR_THREATS',
+          sandbagSlot: null,
+          focusTargets: focusNow.length > 0 ? focusNow : bs.enemies.map((e) => e.slot),
+          keepAliveSlots: !intel?.routVictoryOnly && bossSlot !== NONE && aliveEnemies.has(bossSlot) ? [bossSlot] : [],
+          summary: `Passive garrison woke up (${wokenChargers.length} chargers) -> resume CLEAR_THREATS`,
+        },
+        remainingQueue: [],
+        autoAdvancedNote: `${wokenChargers.length} woken chargers in FARM_CLOCK -> resume CLEAR_THREATS`,
       };
+    }
+    if (dir.sandbagSlot === null) {
+      const nonBossAlive = bs.enemies.filter((e) => e.slot !== bossSlot);
+      if (nonBossAlive.length > 0 && allEnemiesPassiveNow && remTurns >= bossApproachTurns + Math.max(bossKillBuffer, 8) + 4) {
+        const avgAx = Math.round(bs.ours.reduce((s, u) => s + u.x, 0) / Math.max(1, bs.ours.length));
+        const avgAy = Math.round(bs.ours.reduce((s, u) => s + u.y, 0) / Math.max(1, bs.ours.length));
+        const nextGuard = [...nonBossAlive].sort(
+          (a, b) => manhattan(a.x, a.y, avgAx, avgAy) - manhattan(b.x, b.y, avgAx, avgAy) || a.slot - b.slot,
+        )[0];
+        const keepList = !intel?.routVictoryOnly && bossSlot !== NONE && aliveEnemies.has(bossSlot) ? [bossSlot] : [];
+        if (!keepList.includes(nextGuard.slot)) keepList.push(nextGuard.slot);
+        return {
+          directive: {
+            ...dir,
+            sandbagSlot: nextGuard.slot,
+            sandbagRecTile: onRecoveryTerrain(ai, nextGuard.x, nextGuard.y) ? [nextGuard.x, nextGuard.y] : null,
+            keepAliveSlots: keepList,
+            summary: `Rebound FARM_CLOCK sandbag to passive guard s${nextGuard.slot}`,
+          },
+          remainingQueue: remQueue,
+          autoAdvancedNote: `rebound passive FARM_CLOCK sandbag -> s${nextGuard.slot}`,
+        };
+      }
+      if (nonBossAlive.length > 0 && exitBonus <= combatBonus) {
+        return {
+          directive: dir,
+          remainingQueue: remQueue,
+          needsLlmRefresh: `no active sandbag in FARM_CLOCK with ${nonBossAlive.length} non-boss foes`,
+        };
+      }
     }
   }
 
@@ -1676,6 +1968,7 @@ export interface FreeCastUpgradeOpts {
   reservedTileKey?: number;
   allowBandSnap?: boolean;
   allowBandMagnet?: boolean;
+  allowBandLinkup?: boolean;
   allowMoveToCast?: boolean;
   allowReorder?: boolean;
   remTurns?: number;
@@ -1716,30 +2009,384 @@ function cloneAiLightweight(ai: AiState): AiState & CombatState {
 }
 
 /**
+ * Exact MAIN.EXE setMorale/mustLeave safety rule for #18/#19/#20 morale-drop tactics on protected enemies:
+ * - Zombie unit (`morale === 0 && !(flags & Confused)`): `moraleDrop` returns 0, `setMorale(old=0, value=0)`
+ *   cannot trigger `old > value`, NEVER confuses, NEVER routs, and `tacticEffect` grants +8 EXP forever!
+ * - Otherwise require `morale - drop >= 30` so the `< 30` confusion roll (3/5) and `morale === 0` rout cannot fire.
+ */
+function isMoraleDebuffSafeOnProtected(
+  caster: Officer | undefined,
+  eu: AiState['units'][number],
+  eo: Officer | undefined,
+  power: number,
+): boolean {
+  if (eu.morale === 0 && (eu.flags & UnitFlag.Confused) === 0) return true;
+  const drop = caster && eo ? moraleDrop(caster, eo, power, eu.morale) : 30;
+  return eu.morale - drop >= 30;
+}
+
+/**
+ * Exact MAIN.EXE mustLeave guard for #15/#16/#17 Confuse tactics:
+ * Confusing any protected unit whose morale is already 0 triggers `mustLeave` (Confused && morale===0) and kills the
+ * sandbag/boss instantly! Also checks orthogonal splash targets for #17 (대혼란).
+ */
+function isConfuseUnsafeOnProtected(
+  ai: AiState,
+  tid: number,
+  targetSlot: number,
+  protectedSlots: ReadonlySet<number>,
+  forbidSet?: ReadonlySet<number>,
+): boolean {
+  const unsafeSlot = (s: number): boolean => {
+    if (forbidSet?.has(s)) return true;
+    if (!protectedSlots.has(s)) return false;
+    const u = ai.units[s];
+    return Boolean(u && u.status === Status.Field && u.morale === 0);
+  };
+  if (unsafeSlot(targetSlot)) return true;
+  if (tid === 17) {
+    const tu = ai.units[targetSlot];
+    if (tu && tu.status === Status.Field) {
+      for (const [dx, dy] of DIRS) {
+        const nx = tu.x + dx;
+        const ny = tu.y + dy;
+        if (nx < 0 || ny < 0 || nx >= ai.width || ny >= ai.height) continue;
+        const ns = unitAt(ai, nx, ny);
+        if (ns >= PLAYER_SLOTS && unsafeSlot(ns)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface SanitizeSupportOpts {
+  remTurns?: number;
+  allowSoloAoeDowngradeToWait?: boolean;
+  isEmergencyTurn?: boolean;
+}
+
+/**
+ * Universal MP-Economy Sanitizer (100% general, exact MAIN.EXE physics):
+ * Downgrades wasteful high-MP support tactics (#31/#32/#34/#35, Sorcerer #33, #22/#23/#25/#26/#28/#29)
+ * to the cheapest legal equivalent (#30/#33/#21/#24/#27) that yields identical (+8) or strictly HIGHER (+12
+ * for Band/Supply single-target!) EXP without sacrificing any urgent HP/morale heal.
+ * Optionally converts premature SOLO AoE burns during early CLEAR_THREATS into Wait to preserve MP until linked.
+ */
+export function sanitizeWastefulSupportCasts(
+  ai: AiState,
+  actions: readonly DirectAction[],
+  opts: SanitizeSupportOpts = {},
+): { actions: DirectAction[]; mpSaved: number; downgradedCount: number } {
+  if (actions.length === 0) return { actions: [], mpSaved: 0, downgradedCount: 0 };
+  const hasCandidateSupport = actions.some(
+    (a) => a.kind === DirectKind.Tactic && ((a.id >= 22 && a.id <= 35) || a.id === 20),
+  );
+  if (!hasCandidateSupport) {
+    return { actions: actions.map((a) => ({ ...a })), mpSaved: 0, downgradedCount: 0 };
+  }
+
+  const work: DirectAction[] = actions.map((a) => ({ ...a }));
+  const bandDests: { slot: number; x: number; y: number; mpGain: number }[] = [];
+  for (const a of work) {
+    const bu = ai.units[a.slot];
+    if (!bu || bu.status !== Status.Field) continue;
+    const bo = ai.officers[bu.officer];
+    if (bo?.cls === CLASS_BAND) {
+      bandDests.push({ slot: a.slot, x: a.destX, y: a.destY, mpGain: Math.floor(bo.level / 10) + 1 });
+    }
+  }
+
+  const sim = cloneAiLightweight(ai);
+  const remTurnsOpt = opts.remTurns ?? 0;
+  let mpSaved = 0;
+  let downgradedCount = 0;
+
+  for (let i = 0; i < work.length; i++) {
+    const act = work[i];
+    const u = sim.units[act.slot];
+    if (!u || u.status !== Status.Field || (u.flags & (UnitFlag.Acted | UnitFlag.Confused | UnitFlag.Scripted))) {
+      continue;
+    }
+    if (act.kind !== DirectKind.Tactic || act.id < 22 || act.id > 35) {
+      executeDirectUnit(sim, sim, act, () => {});
+      continue;
+    }
+    const o = sim.officers[u.officer];
+    const tid = act.id;
+    const origCost = TACTIC_MP[tid] ?? 0;
+    const tx = act.destX;
+    const ty = act.destY;
+    const origX = u.x;
+    const origY = u.y;
+    const moved = tx !== origX || ty !== origY;
+    if (moved) {
+      if (unitAt(sim, tx, ty) !== NONE) {
+        executeDirectUnit(sim, sim, act, () => {});
+        continue;
+      }
+      u.x = tx;
+      u.y = ty;
+      rebuildUnitMap(sim);
+    }
+
+    const castable = new Set(castableTactics(o, u.mp, sim.learn));
+    let newAct: DirectAction | null = null;
+
+    if (tid >= 22 && tid <= 29 && act.target >= 0 && act.target < PLAYER_SLOTS) {
+      const ts = act.target;
+      const tu = sim.units[ts];
+      if (tu && tu.status === Status.Field) {
+        const to = sim.officers[tu.officer];
+        const mhp = Math.max(1, maxHp(to));
+        const hpPct = (to.hp * 100) / mhp;
+        const hpMiss = Math.max(0, mhp - to.hp);
+        const conf = (tu.flags & UnitFlag.Confused) !== 0;
+        const in3x3 = unitsInRange(sim, u, 0 | 0x80, tx, ty, true).includes(ts);
+        const in5x5 = in3x3 || unitsInRange(sim, u, 1 | 0x80, tx, ty, true).includes(ts);
+
+        const tryDowngradeSingle = (candTid: number): boolean => {
+          if (candTid === tid || !castable.has(candTid)) return false;
+          if ((TACTIC_MP[candTid] ?? 99) >= origCost) return false;
+          const pw = TACTIC_POWER[candTid] ?? 0;
+          if (pw === 0 && !in3x3) return false;
+          if (pw === 1 && !in5x5) return false;
+          if (!healUseful(healKind(candTid), to, tu.morale, conf)) return false;
+          newAct = {
+            ...act,
+            id: candTid,
+            text: `책략#${candTid} → s${ts}`,
+          };
+          return true;
+        };
+
+        if (tid === 22 || tid === 23) {
+          // Morale single-target: prefer 4-MP #21 (3x3) or 8-MP #22 (5x5) whenever safe!
+          if ((tu.morale >= 48 || conf || !opts.isEmergencyTurn) && tryDowngradeSingle(21)) {
+            // downgraded to #21
+          } else if (tid === 23 && tu.morale >= 42 && tryDowngradeSingle(22)) {
+            // downgraded to #22
+          }
+        } else if (tid === 25 || tid === 26) {
+          // HP single-target: prefer 6-MP #24 (3x3) or 10-MP #25 (5x5) when target isn't critically low!
+          if ((hpPct >= 56 || hpMiss <= 240) && tryDowngradeSingle(24)) {
+            // downgraded to #24
+          } else if (tid === 26 && (hpPct >= 52 || hpMiss <= 360) && tryDowngradeSingle(25)) {
+            // downgraded to #25
+          }
+        } else if (tid === 27 || tid === 28 || tid === 29) {
+          // Combined HP+Morale: prefer 4-MP #21 / 6-MP #24 / 12-MP #27 / 16-MP #30 (Sorcerer!) / 20-MP #28 when safe!
+          if (hpPct >= 72 && tryDowngradeSingle(21)) {
+            // downgraded to #21
+          } else if (tu.morale >= 75 && !conf && (hpPct >= 56 || hpMiss <= 240) && tryDowngradeSingle(24)) {
+            // downgraded to #24
+          } else if (tid >= 28 && (hpPct >= 50 || hpMiss <= 360) && tryDowngradeSingle(27)) {
+            // downgraded to #27
+          } else if (
+            tid === 29 &&
+            hpPct >= 70 &&
+            !conf &&
+            castable.has(30) &&
+            unitsInRange(sim, u, 0 | 0x80, tx, ty, true).length > 0
+          ) {
+            // Sorcerer 28-MP #29 on a healthy target outside 3x3 -> 16-MP #30 saves 12 MP for identical +8 EXP!
+            newAct = { ...act, id: 30, target: NONE, text: '책략#30' };
+          } else if (tid === 29 && hpPct >= 46 && tryDowngradeSingle(28)) {
+            // downgraded to #28
+          }
+        }
+      }
+    } else if (tid >= 30 && tid <= 35) {
+      const sub = (tid - 30) % 3;
+      const isHpAoe = tid >= 33;
+      const origTargets = unitsInRange(sim, u, sub | 0x80, tx, ty, true);
+      const t3x3 = sub === 0 ? origTargets : unitsInRange(sim, u, 0 | 0x80, tx, ty, true);
+      const t3x3Set = new Set(t3x3);
+
+      let urgentHpCount = 0;
+      let urgentMorCount = 0;
+      let urgentHpOut3 = false;
+      let urgentMorOut3 = false;
+      for (const as of origTargets) {
+        const au = sim.units[as];
+        if (!au || au.status !== Status.Field) continue;
+        const ao = sim.officers[au.officer];
+        const mhp = Math.max(1, maxHp(ao));
+        const hpLow = ao.hp < mhp * 0.65;
+        const morLow = (au.flags & UnitFlag.Confused) !== 0 || au.morale < 55;
+        if (hpLow) {
+          urgentHpCount++;
+          if (!t3x3Set.has(as)) {
+            // Only force 40-MP #35 for an out-of-3x3 ally if critically hurt (<48%) OR no other healer is already nearby!
+            const critOut = ao.hp < mhp * 0.48;
+            let localHealerNear = false;
+            if (!critOut) {
+              for (let hs = 0; hs < PLAYER_SLOTS; hs++) {
+                if (hs === act.slot || hs === as) continue;
+                const hu = sim.units[hs];
+                if (!hu || hu.status !== Status.Field || hu.mp < 6) continue;
+                const ho = sim.officers[hu.officer];
+                if (
+                  (ho.cls === CLASS_SUPPLY || ho.cls === 15 || ho.cls === CLASS_BAND) &&
+                  Math.max(Math.abs(hu.x - au.x), Math.abs(hu.y - au.y)) <= 2
+                ) {
+                  localHealerNear = true;
+                  break;
+                }
+              }
+            }
+            if (critOut || !localHealerNear) urgentHpOut3 = true;
+          }
+        }
+        if (morLow) {
+          urgentMorCount++;
+          if (!t3x3Set.has(as)) urgentMorOut3 = true;
+        }
+      }
+      const anyUrgentOrig = isHpAoe ? urgentHpCount > 0 : urgentMorCount > 0;
+      const multiUrgentOrig = isHpAoe ? urgentHpCount >= 2 : urgentMorCount >= 2;
+      const isBandOrSup = o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY;
+
+      // Step 1: Upgrade Band/Supply AoE (+8 EXP, 16-40 MP) -> cheap 3x3 #21/#24 (+12 EXP, 4-6 MP!) when no multi-ally emergency!
+      if (
+        !multiUrgentOrig &&
+        !(isHpAoe && urgentHpOut3) &&
+        !(!isHpAoe && urgentMorOut3) &&
+        t3x3.length > 0 &&
+        (isBandOrSup || !anyUrgentOrig)
+      ) {
+        const singleOrder = isBandOrSup ? (isHpAoe ? [24, 21] : [21, 24]) : [21, 24, 27];
+        for (const candTid of singleOrder) {
+          if (!castable.has(candTid) || (TACTIC_MP[candTid] ?? 99) >= origCost) continue;
+          const hk = healKind(candTid);
+          // For HP AoE with 1 urgent ally inside 3x3, ensure our single-target pick heals HP (hk & 1)!
+          if (isHpAoe && urgentHpCount === 1 && (hk & 1) === 0) continue;
+          if (!isHpAoe && urgentMorCount === 1 && (hk & 2) === 0) continue;
+          let bestTs = NONE;
+          let bestKey = -1e9;
+          for (const as of t3x3) {
+            const au = sim.units[as];
+            if (!au || au.status !== Status.Field) continue;
+            const ao = sim.officers[au.officer];
+            const conf = (au.flags & UnitFlag.Confused) !== 0;
+            if (!healUseful(hk, ao, au.morale, conf)) continue;
+            const hpMiss = Math.max(0, maxHp(ao) - ao.hp);
+            const mMiss = Math.max(0, 100 - au.morale);
+            const key = (conf ? 5000 : 0) + (as === 0 ? 400 : 0) + hpMiss + mMiss * 15;
+            if (key > bestKey) {
+              bestKey = key;
+              bestTs = as;
+            }
+          }
+          if (bestTs !== NONE) {
+            newAct = {
+              ...act,
+              id: candTid,
+              target: bestTs,
+              text: `책략#${candTid} → s${bestTs}`,
+            };
+            break;
+          }
+        }
+      }
+
+      // Step 2: Downgrade expensive AoE (#31/#32/#34/#35 or Sorcerer #33) -> 16-MP #30 (else 24-MP #33) for identical +8 EXP!
+      if (!newAct && t3x3.length > 0) {
+        if (!isHpAoe && tid > 30 && castable.has(30) && !urgentMorOut3) {
+          newAct = { ...act, id: 30, target: NONE, text: '책략#30' };
+        } else if (isHpAoe) {
+          if (castable.has(30) && !anyUrgentOrig && 16 < origCost) {
+            newAct = { ...act, id: 30, target: NONE, text: '책략#30' };
+          } else if (tid >= 34 && castable.has(33) && !urgentHpOut3) {
+            newAct = { ...act, id: 33, target: NONE, text: '책략#33' };
+          }
+        }
+      }
+
+      // Step 3: Optional Solo-AoE MP-Conservation Guard (keep only a light maxMp-proportional #21/#24 buffer; NEVER lock mid-level Bands/Supplies!)
+      if (!newAct && opts.allowSoloAoeDowngradeToWait && remTurnsOpt > 12 && !anyUrgentOrig && isBandOrSup) {
+        let adjBandMp = 0;
+        for (const bd of bandDests) {
+          if (bd.slot !== act.slot && Math.abs(bd.x - tx) + Math.abs(bd.y - ty) === 1) {
+            adjBandMp += bd.mpGain;
+          }
+        }
+        if (adjBandMp === 0) {
+          const capMp = Math.max(24, maxMp(o));
+          const soloReserve =
+            o.cls === CLASS_BAND
+              ? Math.min(12, Math.floor(capMp * 0.22))
+              : Math.min(18, Math.floor(capMp * 0.26));
+          if (u.mp < origCost + soloReserve) {
+            newAct = {
+              slot: act.slot,
+              destX: tx,
+              destY: ty,
+              kind: DirectKind.Wait,
+              id: 0,
+              target: NONE,
+              text: tx === origX && ty === origY ? '현위치 대기' : `이동 (${tx},${ty})`,
+            };
+          }
+        }
+      }
+    }
+
+    if (moved) {
+      u.x = origX;
+      u.y = origY;
+      rebuildUnitMap(sim);
+    }
+
+    if (newAct) {
+      const newCost = newAct.kind === DirectKind.Tactic ? (TACTIC_MP[newAct.id] ?? 0) : 0;
+      mpSaved += Math.max(0, origCost - newCost);
+      downgradedCount++;
+      work[i] = newAct;
+      executeDirectUnit(sim, sim, newAct, () => {});
+    } else {
+      executeDirectUnit(sim, sim, act, () => {});
+    }
+  }
+
+  return { actions: work, mpSaved, downgradedCount };
+}
+
+/**
  * Zero-regression Lv.99 EXP post-pass (100% general, works automatically in Classic Mode):
- * 1) Safe 0-threat Band-to-Casters Magnet & Band-Pod Snap: moves Wait-ing CLASS_BANDs onto 0-threat
- *    tiles adjacent to multiple low-MP <Lv.99 casters and snaps low-MP casters adjacent to Bands.
+ * 0) Lossless MP-Economy Sanitizer: downgrades wasteful #31/#32/#34/#35/Sorc#33/#22/#23/#25/#26/#28/#29
+ *    casts to cheaper identical-or-higher EXP equivalents (#30/#33/#21/#24/#27) without endangering allies.
+ * 1) Safe 0-threat Band-Core Linkup (exact terrain-BFS!), Band-to-Casters Magnet & Band-Pod Snap: converges
+ *    Wait-ing Bands/Supplies/Sorcerers onto strictly 0-threat orthogonally adjacent tiles so mutual Band MP
+ *    regen (+5..+20 MP/turn) fuels continuous #30/#33/#21/#24 casts from Turn 1.
  * 2) Exact live-state Wait-to-Cast upgrade + Safe 0-Threat Move-to-Cast: runs attackers first (when
  *    non-blocking) so same-turn counterattack scratches immediately unlock 4-MP #21 (+12/+8 EXP) &
  *    6-MP #24 (+12/+8 EXP), upgrades in-place or via safe 0-threat local step, and conserves MP via
- *    the Golden MP Budget Reserve law so Bands/Supplies never run dry on Turns 1-8.
+ *    the exact Conservation-of-MP Law (strictly protecting solo #21/#24 MP while firing freely when linked!).
  */
 export function upgradePlanFreeCasts(
   ai: AiState,
   actions: readonly DirectAction[],
   opts: FreeCastUpgradeOpts = {},
-): { actions: DirectAction[]; upgradedCount: number; bandSnaps: number } {
-  if (actions.length === 0) return { actions: [], upgradedCount: 0, bandSnaps: 0 };
+): { actions: DirectAction[]; upgradedCount: number; bandSnaps: number; mpSaved: number } {
+  if (actions.length === 0) return { actions: [], upgradedCount: 0, bandSnaps: 0, mpSaved: 0 };
   const protectedSlots = opts.protectedSlots ?? new Set<number>();
   const exitSet = opts.exitSet ?? new Set<number>();
   const blockedTileSet = opts.blockedTileSet ?? new Set<number>();
   const reservedTileKey = opts.reservedTileKey ?? -1;
 
-  let work: DirectAction[] = actions.map((a) => ({ ...a }));
+  // Phase 0: Lossless MP-Economy Sanitizer on existing support casts
+  const sanitized0 = sanitizeWastefulSupportCasts(ai, actions, {
+    remTurns: opts.remTurns ?? 0,
+    allowSoloAoeDowngradeToWait: false,
+    isEmergencyTurn: Boolean(opts.preserveHealMp),
+  });
+  let work: DirectAction[] = sanitized0.actions;
+  const mpSaved = sanitized0.mpSaved;
   let bandSnaps = 0;
 
   const runBandSnap = opts.allowBandSnap !== false;
   const runBandMagnet = opts.allowBandMagnet ?? runBandSnap;
+  const runBandLinkup = Boolean(opts.allowBandLinkup);
   const runMoveToCast = Boolean(opts.allowMoveToCast);
   const fwdGoal = opts.forwardGoal;
   const fwdOk = (nx: number, ny: number, ox: number, oy: number): boolean => {
@@ -1750,7 +2397,7 @@ export function upgradePlanFreeCasts(
   };
 
   const aliveEnemies: { x: number; y: number; reach: number }[] = [];
-  if (runBandSnap || runBandMagnet || runMoveToCast) {
+  if (runBandSnap || runBandMagnet || runBandLinkup || runMoveToCast || opts.allowReorder !== false) {
     for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
       const eu = ai.units[s];
       if (!eu || eu.status !== Status.Field) continue;
@@ -1770,8 +2417,8 @@ export function upgradePlanFreeCasts(
   const destMap = new Map<number, number>();
   for (const a of work) destMap.set(a.destY * ai.width + a.destX, a.slot);
 
-  // Phase A: Safe 0-threat Band Recharge Magnet (Wait-ing Bands -> casters) & Band-Pod Snap (casters -> Bands)
-  if (runBandSnap || runBandMagnet) {
+  // Phase A: Safe 0-threat Band Recharge Magnet, Battery Core Linkup, & Band-Pod Snap
+  if (runBandSnap || runBandMagnet || runBandLinkup) {
     const bandEntries = work
       .filter((a) => {
         const u = ai.units[a.slot];
@@ -1799,15 +2446,19 @@ export function upgradePlanFreeCasts(
             const ao = ai.officers[au.officer];
             const mmp = maxMp(ao);
             if (mmp <= 0 || ao.level >= 99 || (ao.intel === 94 && ao.level >= 98)) continue;
-            const lowMp = au.mp < mmp * 0.88 || w.kind === DirectKind.Tactic;
+            const willBurnAoe =
+              (ao.cls === CLASS_BAND && ao.level >= 24) ||
+              (ao.cls === CLASS_SUPPLY && ao.level >= 24) ||
+              (ao.cls === 15 && ao.level >= 18);
+            const lowMp = au.mp < mmp * 0.92 || w.kind === DirectKind.Tactic || willBurnAoe;
             if (!lowMp) {
               sc += 35;
             } else if (ao.cls === CLASS_BAND) {
-              sc += 420;
+              sc += ao.level >= 24 ? 520 : 420;
             } else if (ao.cls === CLASS_SUPPLY) {
-              sc += 320;
+              sc += 360;
             } else if (ao.cls === 15) {
-              sc += 280;
+              sc += 310;
             } else if (au.officer === 0 || au.officer === 1 || au.officer === 2) {
               sc += 260;
             } else {
@@ -1865,36 +2516,52 @@ export function upgradePlanFreeCasts(
         }
       }
 
-      const snapCandidates = runBandSnap
-        ? work
-            .map((a, idx) => ({ a, idx }))
-            .filter(({ a }) => {
-              if (a.kind !== DirectKind.Wait) return false;
-              const u = ai.units[a.slot];
-              if (!u || u.status !== Status.Field) return false;
-              if (u.flags & (UnitFlag.Acted | UnitFlag.Confused | UnitFlag.Scripted)) return false;
-              const o = ai.officers[u.officer];
-              if (o.cls === CLASS_BAND) return bandEntries.length >= 2 && a.slot !== bandEntries[0].slot;
-              if (o.level >= 99 || (o.intel === 94 && o.level >= 98)) return false;
-              if (o.cls === CLASS_SUPPLY || o.cls === 15) return u.mp < maxMp(o) * 0.85;
-              return maxMp(o) > 0 && u.mp < maxMp(o) * 0.75;
-            })
-        : [];
+      const snapCandidates =
+        runBandSnap || runBandLinkup
+          ? work
+              .map((a, idx) => ({ a, idx }))
+              .filter(({ a }) => {
+                if (a.kind !== DirectKind.Wait) return false;
+                const u = ai.units[a.slot];
+                if (!u || u.status !== Status.Field) return false;
+                if (u.flags & (UnitFlag.Acted | UnitFlag.Confused | UnitFlag.Scripted)) return false;
+                const o = ai.officers[u.officer];
+                if (o.cls === CLASS_BAND) return bandEntries.length >= 2 && a.slot !== bandEntries[0].slot;
+                if (o.level >= 99 || (o.intel === 94 && o.level >= 98)) return false;
+                if (o.cls === CLASS_SUPPLY || o.cls === 15) {
+                  return u.mp < maxMp(o) * 0.96 || (o.cls === CLASS_SUPPLY && o.level >= 24) || (o.cls === 15 && o.level >= 18);
+                }
+                if (!runBandSnap) return false;
+                return maxMp(o) > 0 && u.mp < maxMp(o) * 0.85;
+              })
+          : [];
 
       for (const { a } of snapCandidates) {
         const u = ai.units[a.slot];
         const o = ai.officers[u.officer];
+        const isPureBattery = o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY || o.cls === 15;
         const otherBandPts: [number, number][] = [];
         for (const [bslot, pt] of bandCoords) {
           if (bslot !== a.slot) otherBandPts.push(pt);
         }
         if (otherBandPts.length === 0) continue;
+        const countAdjBandsAt = (tx: number, ty: number): number => {
+          let c = 0;
+          for (const [bx, by] of otherBandPts) {
+            if (Math.abs(tx - bx) + Math.abs(ty - by) === 1) c++;
+          }
+          return c;
+        };
+        const curAdjCnt = countAdjBandsAt(a.destX, a.destY);
         const curMinD = Math.min(...otherBandPts.map(([bx, by]) => Math.abs(a.destX - bx) + Math.abs(a.destY - by)));
-        if (curMinD === 1) continue; // Already orthogonally adjacent to a Band!
+        // Already adjacent to 2+ Bands (or to the only other Band): stay put!
+        if (curAdjCnt >= Math.min(2, otherBandPts.length)) continue;
+        if (curMinD === 1 && !isPureBattery) continue;
 
+        const bypassFwd = runBandLinkup && isPureBattery;
         const reach = computeReachGrid(ai, a.slot);
         let bestTile: [number, number] | null = null;
-        let bestKey = 1e9;
+        let bestScore = -1e9;
         for (const [bx, by] of otherBandPts) {
           for (const [dx, dy] of DIRS) {
             const nx = bx + dx;
@@ -1904,25 +2571,39 @@ export function upgradePlanFreeCasts(
             if (reach[nk] === NONE) continue;
             if (destMap.has(nk) || exitSet.has(nk) || blockedTileSet.has(nk) || nk === reservedTileKey) continue;
             if (!isZeroThreatTile(nx, ny)) continue;
-            if (!fwdOk(nx, ny, a.destX, a.destY)) continue;
+            if (!bypassFwd && !fwdOk(nx, ny, a.destX, a.destY)) continue;
+            const adjN = countAdjBandsAt(nx, ny);
+            if (adjN <= curAdjCnt) continue;
             const dOrig = Math.abs(nx - a.destX) + Math.abs(ny - a.destY);
-            if (dOrig < bestKey) {
-              bestKey = dOrig;
+            const sc = adjN * 1000 - dOrig;
+            if (sc > bestScore) {
+              bestScore = sc;
               bestTile = [nx, ny];
             }
           }
         }
-        // For Band #2+, if d=1 is out of 1-turn reach, allow a 0-threat step strictly closer to Band #1!
-        if (!bestTile && o.cls === CLASS_BAND && curMinD > 1 && curMinD <= 12) {
-          let bestDist = curMinD;
+        // If d=1 is out of 1-turn reach for Band #2+ (up to d<=24) or Supply/Sorcerer when linking up (d<=16),
+        // route via exact terrain-BFS (over bridges/around rivers & walls!) onto a strictly 0-threat step closer!
+        const maxSprintDist = o.cls === CLASS_BAND ? (runBandLinkup ? 24 : 12) : runBandLinkup && isPureBattery ? 16 : 0;
+        if (!bestTile && curMinD > 1 && curMinD <= maxSprintDist) {
+          const adjGoals: [number, number][] = [];
+          for (const [bx, by] of otherBandPts) {
+            for (const pt of passableAdjTiles(ai, bx, by, o.cls)) adjGoals.push(pt);
+          }
+          const bfsMap = adjGoals.length > 0 ? computeTerrainBfsDist(ai, adjGoals, o.cls) : null;
+          const curBfs = bfsMap ? bfsMap[a.destY * ai.width + a.destX] : 0x3fffffff;
+          const useBfs = Boolean(bfsMap && curBfs < 0x3fffffff);
+          let bestDist = useBfs ? curBfs : curMinD;
           for (let y = 0; y < ai.height; y++) {
             for (let x = 0; x < ai.width; x++) {
               const nk = y * ai.width + x;
               if (reach[nk] === NONE) continue;
               if (destMap.has(nk) || exitSet.has(nk) || blockedTileSet.has(nk) || nk === reservedTileKey) continue;
               if (!isZeroThreatTile(x, y)) continue;
-              if (!fwdOk(x, y, a.destX, a.destY)) continue;
-              const d = Math.min(...otherBandPts.map(([bx, by]) => Math.abs(x - bx) + Math.abs(y - by)));
+              if (!bypassFwd && !fwdOk(x, y, a.destX, a.destY)) continue;
+              const d = useBfs
+                ? bfsMap![nk]
+                : Math.min(...otherBandPts.map(([bx, by]) => Math.abs(x - bx) + Math.abs(y - by)));
               if (d < bestDist) {
                 bestDist = d;
                 bestTile = [x, y];
@@ -1949,6 +2630,206 @@ export function upgradePlanFreeCasts(
     }
   }
 
+  // Phase B0: Zero-Drop Target-Locked +12 EXP Band/Supply Swap (100% general):
+  // When a non-Band/non-Supply caster proposes a MILD scratch heal (>=78% HP, >=78 morale, !Confused)
+  // and a Wait-ing <Lv.99 Band (#21/#22, +12 EXP) or Supply (#24/#25, +12 EXP) strictly covers that
+  // EXACT target at BOTH its start and destination tiles (either from its planned tile OR via a reachable
+  // strictly 0-threat, unoccupied, non-blocking step preferring Band-adjacent d=1), directly lock the
+  // Band/Supply onto that EXACT target (0 dropped heals guaranteed!) and free the fighter to upgrade into #15/#18/#19/#30!
+  let handoverBonus = 0;
+  if (opts.allowReorder !== false) {
+    const destBySlot = new Map<number, [number, number]>();
+    for (let s = 0; s < PLAYER_SLOTS; s++) {
+      const pu = ai.units[s];
+      if (pu && pu.status === Status.Field) destBySlot.set(s, [pu.x, pu.y]);
+    }
+    for (const a of work) destBySlot.set(a.slot, [a.destX, a.destY]);
+
+    const usedHandoverSup = new Set<number>();
+    const lockedTargetSet = new Set<number>();
+    const lockedSupCast = new Map<number, { tid: number; target: number; destX: number; destY: number }>();
+    const demoteFighterIdx = new Set<number>();
+    const coversAt = (tid: number, sx: number, sy: number, px: number, py: number): boolean => {
+      const p = TACTIC_POWER[tid] ?? 0;
+      const cheb = Math.max(Math.abs(sx - px), Math.abs(sy - py));
+      const manhD = Math.abs(sx - px) + Math.abs(sy - py);
+      return p === 0 ? cheb <= 1 : manhD <= 2;
+    };
+    const countAdjBandPos = (skipSlot: number, x: number, y: number): number => {
+      let c = 0;
+      for (let wi = 0; wi < work.length; wi++) {
+        const w = work[wi];
+        if (w.slot === skipSlot) continue;
+        const wu = ai.units[w.slot];
+        if (!wu || wu.status !== Status.Field || ai.officers[wu.officer]?.cls !== CLASS_BAND) continue;
+        const [bx, by] = destBySlot.get(w.slot) ?? [w.destX, w.destY];
+        if (Math.abs(x - bx) + Math.abs(y - by) === 1) c++;
+      }
+      return c;
+    };
+    for (let idx = 0; idx < work.length; idx++) {
+      const act = work[idx];
+      if (act.kind !== DirectKind.Tactic || act.id < 21 || act.id > 29 || act.target === NONE) continue;
+      const cu = ai.units[act.slot];
+      if (!cu || cu.status !== Status.Field) continue;
+      const co = ai.officers[cu.officer];
+      if (!co || co.cls === CLASS_BAND || co.cls === CLASS_SUPPLY) continue;
+
+      const tu = ai.units[act.target];
+      if (!tu || tu.status !== Status.Field) continue;
+      const to = ai.officers[tu.officer];
+      if (!to) continue;
+      const hk = healKind(act.id);
+      const hpNeeds = (hk & 1) !== 0 && to.hp < maxHp(to);
+      const morNeeds = (hk & 2) !== 0 && (tu.morale < 100 || (tu.flags & UnitFlag.Confused) !== 0);
+      if (!hpNeeds && !morNeeds) continue;
+      // STRICT MILD-SCRATCH GUARD: NEVER touch any combat/emergency heal (<78% HP, <78 morale, or Confused)!
+      if (hpNeeds && to.hp < maxHp(to) * 0.78) continue;
+      if (morNeeds && ((tu.flags & UnitFlag.Confused) !== 0 || tu.morale < 78)) continue;
+
+      const [txDest, tyDest] = destBySlot.get(act.target) ?? [tu.x, tu.y];
+      let matchedSupIdx = -1;
+      let matchedTid = -1;
+      let matchedX = -1;
+      let matchedY = -1;
+      let matchedMoved = false;
+
+      // Pass 1: In-place 0-step match (zero movement disruption)
+      for (let j = 0; j < work.length; j++) {
+        if (j === idx || usedHandoverSup.has(j)) continue;
+        const sa = work[j];
+        if (sa.kind !== DirectKind.Wait) continue;
+        const su = ai.units[sa.slot];
+        if (!su || su.status !== Status.Field || (su.flags & (UnitFlag.Acted | UnitFlag.Confused | UnitFlag.Scripted))) {
+          continue;
+        }
+        const so = ai.officers[su.officer];
+        if (!so || so.level >= 99 || (so.intel === 94 && so.level >= 98)) continue;
+        const wantBand = morNeeds && !hpNeeds && so.cls === CLASS_BAND;
+        const wantSup = hpNeeds && !morNeeds && so.cls === CLASS_SUPPLY;
+        if (!wantBand && !wantSup) continue;
+        const candTids = so.cls === CLASS_BAND ? [21, 22] : [24, 25];
+        const castSet = new Set(castableTactics(so, su.mp, ai.learn));
+        const foundTid = candTids.find(
+          (tid) =>
+            castSet.has(tid) &&
+            coversAt(tid, sa.destX, sa.destY, tu.x, tu.y) &&
+            coversAt(tid, sa.destX, sa.destY, txDest, tyDest),
+        );
+        if (foundTid !== undefined) {
+          matchedSupIdx = j;
+          matchedTid = foundTid;
+          matchedX = sa.destX;
+          matchedY = sa.destY;
+          break;
+        }
+      }
+
+      // Pass 2: Reachable strictly 0-threat step (preferring Band-adjacent d=1 and 4-6MP #21/#24!)
+      if (matchedSupIdx < 0) {
+        let bestStepScore = -1e9;
+        for (let j = 0; j < work.length; j++) {
+          if (j === idx || usedHandoverSup.has(j)) continue;
+          const sa = work[j];
+          if (sa.kind !== DirectKind.Wait) continue;
+          if (lockedTargetSet.has(sa.slot)) continue;
+          const su = ai.units[sa.slot];
+          if (!su || su.status !== Status.Field || (su.flags & (UnitFlag.Acted | UnitFlag.Confused | UnitFlag.Scripted))) {
+            continue;
+          }
+          const so = ai.officers[su.officer];
+          if (!so || so.level >= 99 || (so.intel === 94 && so.level >= 98)) continue;
+          const wantBand = morNeeds && !hpNeeds && so.cls === CLASS_BAND;
+          const wantSup = hpNeeds && !morNeeds && so.cls === CLASS_SUPPLY;
+          if (!wantBand && !wantSup) continue;
+          const candTids = so.cls === CLASS_BAND ? [21, 22] : [24, 25];
+          const castSet = new Set(castableTactics(so, su.mp, ai.learn));
+          if (!candTids.some((tid) => castSet.has(tid))) continue;
+          const reach = computeReachGrid(ai, sa.slot);
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const nx = txDest + dx;
+              const ny = tyDest + dy;
+              if (nx < 0 || ny < 0 || nx >= ai.width || ny >= ai.height) continue;
+              const nk = ny * ai.width + nx;
+              if (reach[nk] === NONE) continue;
+              if (destMap.has(nk) || exitSet.has(nk) || blockedTileSet.has(nk) || nk === reservedTileKey) continue;
+              if (!isZeroThreatTile(nx, ny)) continue;
+              if (!fwdOk(nx, ny, sa.destX, sa.destY)) continue;
+              const foundTid = candTids.find(
+                (tid) =>
+                  castSet.has(tid) &&
+                  coversAt(tid, nx, ny, tu.x, tu.y) &&
+                  coversAt(tid, nx, ny, txDest, tyDest),
+              );
+              if (foundTid === undefined) continue;
+              const dOrig = Math.abs(nx - sa.destX) + Math.abs(ny - sa.destY);
+              const sc =
+                (foundTid === 21 || foundTid === 24 ? 500 : 0) +
+                countAdjBandPos(sa.slot, nx, ny) * 250 -
+                dOrig * 10;
+              if (sc <= bestStepScore) continue;
+              const trial = work.map((w, wi) => {
+                if (wi === j) return { ...w, destX: nx, destY: ny };
+                const lk = lockedSupCast.get(wi);
+                return lk ? { ...w, destX: lk.destX, destY: lk.destY } : w;
+              });
+              if (hasBlockingOrderOnAi(ai, trial)) continue;
+              bestStepScore = sc;
+              matchedSupIdx = j;
+              matchedTid = foundTid;
+              matchedX = nx;
+              matchedY = ny;
+              matchedMoved = true;
+            }
+          }
+        }
+      }
+
+      if (matchedSupIdx >= 0 && matchedTid >= 0) {
+        if (matchedMoved) {
+          const sa = work[matchedSupIdx];
+          destMap.delete(sa.destY * ai.width + sa.destX);
+          destMap.set(matchedY * ai.width + matchedX, sa.slot);
+          destBySlot.set(sa.slot, [matchedX, matchedY]);
+          bandSnaps++;
+        }
+        usedHandoverSup.add(matchedSupIdx);
+        lockedTargetSet.add(act.target);
+        lockedSupCast.set(matchedSupIdx, { tid: matchedTid, target: act.target, destX: matchedX, destY: matchedY });
+        demoteFighterIdx.add(idx);
+        handoverBonus++;
+      }
+    }
+    if (demoteFighterIdx.size > 0) {
+      work = work.map((a, i) => {
+        const locked = lockedSupCast.get(i);
+        if (locked) {
+          return {
+            ...a,
+            destX: locked.destX,
+            destY: locked.destY,
+            kind: DirectKind.Tactic,
+            id: locked.tid,
+            target: locked.target,
+            text: `책략#${locked.tid} → s${locked.target}`,
+          };
+        }
+        if (!demoteFighterIdx.has(i)) return a;
+        const u = ai.units[a.slot];
+        return {
+          slot: a.slot,
+          destX: a.destX,
+          destY: a.destY,
+          kind: DirectKind.Wait,
+          id: 0,
+          target: NONE,
+          text: u && a.destX === u.x && a.destY === u.y ? '현위치 대기' : `이동 (${a.destX},${a.destY})`,
+        };
+      });
+    }
+  }
+
   // Phase B: Non-blocking ordering trick — run Attack/Item/existing actions BEFORE upgradable Wait casters
   // so same-turn combat counterattack scratches immediately unlock 4-MP #21 (+12 EXP) & 6-MP #24 (+12 EXP)!
   const hasUpgradableWait = work.some((a) => {
@@ -1959,7 +2840,7 @@ export function upgradePlanFreeCasts(
     return o && o.level < 99 && !(o.intel === 94 && o.level >= 98);
   });
   if (!hasUpgradableWait) {
-    return { actions: work, upgradedCount: 0, bandSnaps };
+    return { actions: work, upgradedCount: handoverBonus, bandSnaps, mpSaved };
   }
 
   if (opts.allowReorder !== false) {
@@ -1969,7 +2850,7 @@ export function upgradePlanFreeCasts(
     }
     const nonWaits = work.filter((a) => a.kind !== DirectKind.Wait);
     const waits = work.filter((a) => a.kind === DirectKind.Wait);
-    if (nonWaits.length > 0 && waits.length > 0) {
+    if (waits.length >= 2 || (nonWaits.length > 0 && waits.length > 0)) {
       // Order <Lv.99 Band/Supply (highest level first for +12 EXP!) -> Core Trio & Sorcerer -> other climbers -> Lv.99 last!
       const orderedWaits = [...waits].sort((a, b) => {
         const ua = ai.units[a.slot];
@@ -1985,7 +2866,12 @@ export function upgradePlanFreeCasts(
         const ta = tier(ua, oa);
         const tb = tier(ub, ob);
         if (ta !== tb) return ta - tb;
-        if (ta === 0) return (ob?.level ?? 0) - (oa?.level ?? 0) || a.slot - b.slot;
+        if (ta === 0) {
+          const aPre24 = (oa?.level ?? 99) < 24 ? 0 : 1;
+          const bPre24 = (ob?.level ?? 99) < 24 ? 0 : 1;
+          if (aPre24 !== bPre24) return aPre24 - bPre24;
+          return (ob?.level ?? 0) - (oa?.level ?? 0) || a.slot - b.slot;
+        }
         const pa = prioMap.get(a.slot) ?? 99;
         const pb = prioMap.get(b.slot) ?? 99;
         if (pa !== pb) return pa - pb;
@@ -2091,10 +2977,13 @@ export function upgradePlanFreeCasts(
           const eu = sim.units[es];
           if (!eu || eu.status !== Status.Field) continue;
           if (skipPassiveEnemies && eu.mode === 2) continue;
-          if (isConfuse && forbidConfuseSlots?.has(es)) continue;
-          const minMorale = (eu.flags & UnitFlag.Confused) !== 0 ? 35 : 25;
-          if (checkMorale && protectedSlots.has(es) && eu.morale < minMorale) continue;
-          const key = eu.morale * 10 + (protectedSlots.has(es) ? -50 : 50);
+          if (isConfuse && isConfuseUnsafeOnProtected(sim, tid, es, protectedSlots, forbidConfuseSlots)) continue;
+          if (checkMorale && protectedSlots.has(es)) {
+            const eo = sim.officers[eu.officer];
+            if (!isMoraleDebuffSafeOnProtected(o, eu, eo, pw)) continue;
+          }
+          const isZombie = eu.morale === 0 && (eu.flags & UnitFlag.Confused) === 0;
+          const key = isZombie ? 1200 : eu.morale * 10 + (protectedSlots.has(es) ? -50 : 50);
           if (key > bestKey) {
             bestKey = key;
             bestS = es;
@@ -2122,7 +3011,7 @@ export function upgradePlanFreeCasts(
       };
 
       // Strict EXP/MP priority: 4-MP #21 (+12/+8) > 6-MP #24 (+12/+8) > 4-MP #18 (+8) > extended #22/#25/#23/#26 (+12 Band/Sup)
-      // > 8-MP #15 (0-dmg +8) > 8-MP #19 (+8) > 12-MP #27 (+8)
+      // > 8-MP #15 (0-dmg +8) > 8-MP #19 (5x5 +8) > 12-MP #27 (+8)
       tryA(21) ||
         tryA(24) ||
         tryE(18, true) ||
@@ -2148,12 +3037,17 @@ export function upgradePlanFreeCasts(
     }
 
     // Safe 0-Threat Move-to-Cast: if no in-place cheap cast (#21/#24/#18/#15/#19/#27) is in range,
-    // step onto a strictly 0-threat reachable tile (within d<=4 of planned dest) in 3x3 of a scratched ally or eligible enemy!
+    // step onto a strictly 0-threat reachable tile (within d<=4 of planned dest) in 3x3 (or 5x5 for #19/#16/#22/#25)
+    // of a scratched ally or eligible enemy!
     if (chosenTid < 0 && runMoveToCast && reachGrid) {
-      const wantsAllyHeal = canSpendMp(21) || canSpendMp(24) || canSpendMp(27) || (isBandOrSup && (canSpendMp(22) || canSpendMp(25)));
-      const wantsEnemyDebuff = canSpendMp(18) || canSpendMp(15) || canSpendMp(19);
+      const wantsAllyHeal3 = canSpendMp(21) || canSpendMp(24) || canSpendMp(27);
+      const wantsAllyHeal5 = isBandOrSup && (canSpendMp(22) || canSpendMp(25));
+      const wantsAllyHeal = wantsAllyHeal3 || wantsAllyHeal5;
+      const wantsEnemyDebuff3 = canSpendMp(18) || canSpendMp(15);
+      const wantsEnemyDebuff5 = canSpendMp(19) || canSpendMp(16);
+      const wantsEnemyDebuff = wantsEnemyDebuff3 || wantsEnemyDebuff5;
       if (wantsAllyHeal || wantsEnemyDebuff) {
-        const anchorCoords: [number, number][] = [];
+        const anchorSpecs: [number, number, number][] = [];
         if (wantsAllyHeal) {
           for (let as = 0; as < PLAYER_SLOTS; as++) {
             const au = sim.units[as];
@@ -2163,7 +3057,11 @@ export function upgradePlanFreeCasts(
             const needsMor =
               (canSpendMp(21) || canSpendMp(27) || (isBandOrSup && canSpendMp(22))) &&
               (au.morale < 100 || (au.flags & UnitFlag.Confused) !== 0);
-            if (needsHp || needsMor) anchorCoords.push([au.x, au.y]);
+            if (needsHp || needsMor) {
+              const rad =
+                (needsHp && isBandOrSup && canSpendMp(25)) || (needsMor && isBandOrSup && canSpendMp(22)) ? 2 : 1;
+              anchorSpecs.push([au.x, au.y, rad]);
+            }
           }
         }
         if (wantsEnemyDebuff) {
@@ -2171,15 +3069,16 @@ export function upgradePlanFreeCasts(
             const eu = sim.units[es];
             if (!eu || eu.status !== Status.Field) continue;
             if (skipPassiveEnemies && eu.mode === 2) continue;
-            anchorCoords.push([eu.x, eu.y]);
+            const rad = wantsEnemyDebuff5 ? 2 : 1;
+            anchorSpecs.push([eu.x, eu.y, rad]);
           }
         }
-        if (anchorCoords.length > 0) {
+        if (anchorSpecs.length > 0) {
           const candKeys = new Set<number>();
           const candTiles: { x: number; y: number; bandAdj: number; dOrig: number }[] = [];
-          for (const [ax, ay] of anchorCoords) {
-            for (let dy = -1; dy <= 1; dy++) {
-              for (let dx = -1; dx <= 1; dx++) {
+          for (const [ax, ay, rad] of anchorSpecs) {
+            for (let dy = -rad; dy <= rad; dy++) {
+              for (let dx = -rad; dx <= rad; dx++) {
                 const nx = ax + dx;
                 const ny = ay + dy;
                 if (nx < 0 || ny < 0 || nx >= sim.width || ny >= sim.height) continue;
@@ -2226,28 +3125,52 @@ export function upgradePlanFreeCasts(
       }
     }
 
-    // Golden MP Budget Reserve Law for expensive 16-MP #30 & 24-MP #33 idle AoE:
-    // In FARM_CLOCK (remTurnsOpt===0) or final <=10 turns -> burn freely; during early CLEAR_THREATS,
-    // preserve 58% MP (Band-adjacent) or 80% MP (solo) so Band/Supply arrive at combat with 15-20x +12 EXP #21/#24 casts!
+    // Exact Conservation-of-MP Law for 16-MP #30 & 24-MP #33 unconditional AoE:
+    // - In FARM_CLOCK (remTurnsOpt===0) or final <=10 turns -> burn freely!
+    // - When linked orthogonally to 1-2 Bands (adjBandMp = sum(floor(lv/10)+1) MP/turn!) -> fire continuously
+    //   using exact net MP drain so Dual/Triple-Band batteries cast #30/#33 every single turn without running dry!
+    // - When SOLO (0 MP regen) during early CLEAR_THREATS -> protect 3.0 EXP/MP #21 & 2.0 EXP/MP #24 heals
+    //   and only burn provable surplus MP above remTurnsOpt * cheapRate (up to 80% maxMp floor)!
     if (chosenTid < 0) {
-      const adjOtherBand = work.some((w) => {
-        if (w.slot === act.slot) return false;
+      let adjBandCount = 0;
+      let adjBandMp = 0;
+      for (const w of work) {
+        if (w.slot === act.slot) continue;
         const wu = ai.units[w.slot];
-        return (
-          wu &&
-          wu.status === Status.Field &&
-          ai.officers[wu.officer]?.cls === CLASS_BAND &&
-          Math.abs(w.destX - tx) + Math.abs(w.destY - ty) === 1
-        );
-      });
+        if (!wu || wu.status !== Status.Field) continue;
+        const wo = ai.officers[wu.officer];
+        if (wo?.cls === CLASS_BAND && Math.abs(w.destX - tx) + Math.abs(w.destY - ty) === 1) {
+          adjBandCount++;
+          adjBandMp += Math.floor(wo.level / 10) + 1;
+        }
+      }
+      const adjOtherBand = adjBandCount > 0;
       const aoeBudgetOk = (tid: number): boolean => {
         if (!castable.has(tid)) return false;
-        if (remTurnsOpt <= 10) return adjOtherBand || canSpendMp(tid);
-        if (!canSpendMp(tid)) return false;
         const cost = TACTIC_MP[tid] ?? 16;
-        const reserve = o.cls === CLASS_BAND ? 24 : o.cls === CLASS_SUPPLY ? 30 : 20;
-        const minPct = adjOtherBand ? 0.58 : 0.80;
-        return u.mp >= Math.max(cost + reserve, Math.floor(maxMp(o) * minPct));
+        if (remTurnsOpt <= 10) return adjOtherBand ? u.mp >= cost : canSpendMp(tid);
+        const capMp = Math.max(24, maxMp(o));
+        // Sorcerers (cls=15): NO +12 EXP single-target heal — #30/#16 (16 MP) IS their primary unconditional +8 EXP engine!
+        if (o.cls === 15) {
+          const sorcRes = adjOtherBand ? 0 : preserveHealMp ? 12 : 4;
+          return u.mp >= cost + sorcRes;
+        }
+        if (o.cls === CLASS_BAND) {
+          if (remTurnsOpt <= 12) return u.mp >= cost;
+          if (adjBandMp >= 10) return u.mp >= cost;
+          if (adjBandMp >= 4) return u.mp >= cost + 4;
+          const drain = Math.max(0, 4 - adjBandMp);
+          const soloRes = Math.min(Math.floor(capMp * 0.48), remTurnsOpt * drain + 4) + (preserveHealMp ? 4 : 0);
+          return u.mp >= cost + soloRes;
+        }
+        if (o.cls === CLASS_SUPPLY) {
+          if (adjBandMp >= 12) return u.mp >= cost;
+          if (adjBandMp >= 6) return u.mp >= cost + 6;
+          const drain = Math.max(0, 6 - adjBandMp);
+          const res = Math.min(Math.floor(capMp * 0.48), remTurnsOpt * drain + 6) + (preserveHealMp ? 6 : 0);
+          return u.mp >= cost + res;
+        }
+        return u.mp >= cost + (adjOtherBand ? 0 : preserveHealMp ? 16 : 8);
       };
       const moved = tx !== origX || ty !== origY;
       if (moved) {
@@ -2261,16 +3184,43 @@ export function upgradePlanFreeCasts(
       } else if (aoeBudgetOk(33) && unitsInRange(sim, u, 0 | 0x80, tx, ty, true).length > 0) {
         chosenTid = 33;
         chosenTarget = NONE;
-      } else if (canSpendMp(16)) {
-        const foes = unitsInRange(sim, u, (TACTIC_POWER[16] ?? 1) | 0x80, tx, ty, false);
+      } else if (aoeBudgetOk(16)) {
+        const foes = unitsInRange(sim, u, (TACTIC_POWER[16] ?? 2) | 0x80, tx, ty, false);
         const es = foes.find((s) => {
           const eu = sim.units[s];
-          return eu && eu.status === Status.Field && !(skipPassiveEnemies && eu.mode === 2) && !forbidConfuseSlots?.has(s);
+          return (
+            eu &&
+            eu.status === Status.Field &&
+            !(skipPassiveEnemies && eu.mode === 2) &&
+            !isConfuseUnsafeOnProtected(sim, 16, s, protectedSlots, forbidConfuseSlots)
+          );
         });
         if (es !== undefined) {
           chosenTid = 16;
           chosenTarget = es;
         }
+      } else if (aoeBudgetOk(20)) {
+        const foes = unitsInRange(sim, u, (TACTIC_POWER[20] ?? 2) | 0x80, tx, ty, false);
+        const es = foes.find((s) => {
+          const eu = sim.units[s];
+          if (!eu || eu.status !== Status.Field || (skipPassiveEnemies && eu.mode === 2)) return false;
+          if (protectedSlots.has(s)) {
+            const eo = sim.officers[eu.officer];
+            if (!isMoraleDebuffSafeOnProtected(o, eu, eo, TACTIC_POWER[20] ?? 2)) return false;
+          }
+          return true;
+        });
+        if (es !== undefined) {
+          chosenTid = 20;
+          chosenTarget = es;
+        }
+      } else if (
+        aoeBudgetOk(31) &&
+        (adjOtherBand || u.mp >= 48) &&
+        unitsInRange(sim, u, 1 | 0x80, tx, ty, true).length > 0
+      ) {
+        chosenTid = 31;
+        chosenTarget = NONE;
       }
       if (moved) {
         u.x = origX;
@@ -2297,7 +3247,7 @@ export function upgradePlanFreeCasts(
     }
   }
 
-  return { actions: work, upgradedCount, bandSnaps };
+  return { actions: work, upgradedCount: upgradedCount + handoverBonus, bandSnaps, mpSaved };
 }
 
 /**
@@ -2331,7 +3281,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     evalRolloutBatchFn,
   } = ctx;
 
-  const remTurns = Math.max(1, bs.turnLimit - bs.turn);
+  const effLimit = effectiveTurnLimit(bs, intel);
+  const remTurns = Math.max(1, effLimit - bs.turn);
   const duelClock = computeDuelClock(ai, directive, remTurns);
   const duelDeadlineUrgent = Boolean(duelClock?.urgent);
   const isCloseout = directive.phase === 'CLOSEOUT' || remTurns <= 2 || exitDeadlineUrgent || duelDeadlineUrgent;
@@ -2358,6 +3309,31 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     return eu && eu.status === Status.Field && (eu.mode === 0 || eu.mode === 1);
   }).length;
   const vipUnit = ai.units[vipSlot]?.status === Status.Field ? ai.units[vipSlot] : null;
+  const vipExitMpAtStart =
+    vipUnit && exitCoords.length > 0
+      ? computeExitMp(ai, vipUnit.x, vipUnit.y, ai.officers[vipUnit.officer].cls, exitCoords)
+      : 999;
+  const vipSafeExitDist =
+    vipUnit && exitCoords.length > 0 ? computeSafeExitDistMap(ai, vipSlot, exitCoords) : null;
+  const hasSafeExitField = Boolean(
+    vipSafeExitDist && vipUnit && vipSafeExitDist[vipUnit.y * ai.width + vipUnit.x] < 0x3fffffff,
+  );
+  const navExitMp = (x: number, y: number): number => {
+    if (hasSafeExitField && vipSafeExitDist && x >= 0 && y >= 0 && x < ai.width && y < ai.height) {
+      const d = vipSafeExitDist[y * ai.width + x];
+      if (d < 0x3fffffff) return d;
+    }
+    return computeExitMp(ai, x, y, vipUnit ? ai.officers[vipUnit.officer].cls : 0, exitCoords);
+  };
+  const vipNavExitMpAtStart = vipUnit && exitCoords.length > 0 ? navExitMp(vipUnit.x, vipUnit.y) : 999;
+  const vipMovAtStart = vipUnit ? Math.max(2, movePoints(ai.officers[vipUnit.officer], ai.items)) : 4;
+  const vipTurnsToExitAtStart = vipExitMpAtStart < 500 ? Math.ceil(vipExitMpAtStart / vipMovAtStart) : 99;
+  const exitCloseoutStrict = Boolean(
+    directive.winMethod === 'exit' &&
+      exitCoords.length > 0 &&
+      vipExitMpAtStart < 500 &&
+      (exitDeadlineUrgent || (isCloseout && vipTurnsToExitAtStart + 4 >= remTurns)),
+  );
   let sumX = 0;
   let sumY = 0;
   for (const u of bs.ours) {
@@ -2422,12 +3398,13 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     const rankScore = idx >= 0 ? (directive.killPrioritySlots.length - idx) * 60 : 0;
     const pRank = prioOrderMap.get(u.officer);
     const prioBonus = pRank !== undefined ? Math.max(40, 180 - pRank * 35) : prioOffSet.has(u.officer) ? 35 : 0;
-    // Fast-track Band/Supply <Lv.24 unlock + early-game low-level boost without flatlining Lv.40+ climbers!
+    // Fast-track Band/Supply <Lv.24 unlock + early-game low-level boost + high-level <Lv.99 climber concentration!
     const supUnlockBonus = (u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY) && u.level < 24 ? 140 : 0;
     const lowLvBonus = Math.max(0, 15 - u.level) * 10;
+    const climberProgressBonus = u.level >= 24 ? Math.min(180, Math.floor((u.level - 20) * 2.5)) : 0;
     // Lv X.88..X.98 threshold discipline: huge value to crossing boundary cleanly with a kill!
     const threshBonus = u.exp >= 88 ? 40 : 0;
-    allyPriorityWeight.set(u.slot, rankScore + prioBonus + supUnlockBonus + lowLvBonus + threshBonus);
+    allyPriorityWeight.set(u.slot, rankScore + prioBonus + supUnlockBonus + lowLvBonus + climberProgressBonus + threshBonus);
   }
 
   // Exact +250 HP sandbag recovery-tile wakeup check (MAIN.EXE rules.ts:358 heals +150..+250 HP!)
@@ -2606,10 +3583,15 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       const isZeroDmgDebuff = m.action.kind === DirectKind.Tactic && m.action.id >= 15 && m.action.id <= 17;
       const isMoraleDebuff = m.action.kind === DirectKind.Tactic && m.action.id >= 18 && m.action.id <= 20;
       if (isZeroDmgDebuff) {
-        // #15..#17 (견제/혼란/허보): 0 HP dmg & 0 morale drop — 100% safe infinite +8 EXP on protected targets!
+        // #15..#17 (견제/혼란/허보): 0 HP dmg, BUT confusing a protected morale=0 unit triggers mustLeave!
+        if (isConfuseUnsafeOnProtected(ai, m.action.id, m.action.target, protectedSet)) return false;
       } else if (isMoraleDebuff) {
         const eu = ai.units[m.action.target];
-        if (!eu || eu.morale < 30) return false;
+        if (!eu) return false;
+        const cu = ai.units[slot];
+        const co = cu ? ai.officers[cu.officer] : undefined;
+        const eo = ai.officers[eu.officer];
+        if (!isMoraleDebuffSafeOnProtected(co, eu, eo, TACTIC_POWER[m.action.id] ?? 0)) return false;
       } else {
         const curHp = simFoeHp.get(m.action.target) ?? 0;
         const dmg = m.action.kind === DirectKind.Attack ? estimateActionDmg(ai, slot, m.action, curHp) : parseDmgFromDesc(m.desc) || 240;
@@ -2727,33 +3709,48 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     const allowExitNow =
       (mode === 'closeout' || exitDeadlineUrgent) &&
       directive.winMethod === 'exit' &&
-      (remTurns <= 1 || exitDeadlineUrgent || bs.enemies.length === 0 || (bs.enemies.length === 1 && bs.enemies[0].slot === bossSlot && remTurns <= 2));
+      (remTurns <= 1 ||
+        exitDeadlineUrgent ||
+        !directive.forbidEarlyEnd ||
+        bs.enemies.length === 0 ||
+        (bs.enemies.length === 1 && bs.enemies[0].slot === bossSlot && remTurns <= 2));
     const allowDuelNow =
       (mode === 'closeout' || isCloseout || duelDeadlineUrgent) &&
       directive.winMethod === 'duel' &&
       (remTurns <= 2 || bs.turn + 1 >= directive.closeoutTurn || duelDeadlineUrgent || directive.phase === 'CLOSEOUT');
 
-    // 0) Urgent Exit Deadline: VIP sprints along exact terrain-MP to exit in ALL modes ONLY when the step is safe (or wins immediately!)
-    // so wounded non-VIP allies can heal/evade simultaneously without suiciding VIP into an unblocked ambush/guard!
-    if (exitDeadlineUrgent && directive.winMethod === 'exit' && exitCoords.length > 0 && slot === vipSlot) {
-      const curExMp = computeExitMp(ai, u.x, u.y, o.cls, exitCoords);
+    // 0) Urgent / Closeout Exit Sprint: VIP sprints along enemy-aware safe terrain-MP to exit when clock is tight
+    // (or in closeout mode after a survival pivot), automatically detouring around enemy blockades!
+    if (
+      (exitCloseoutStrict || (isCloseout && mode === 'closeout' && directive.winMethod === 'exit' && !directive.forbidEarlyEnd)) &&
+      exitCoords.length > 0 &&
+      slot === vipSlot
+    ) {
+      const curExMp = navExitMp(u.x, u.y);
+      const curPureExMp = computeExitMp(ai, u.x, u.y, o.cls, exitCoords);
       const exitMoves = list.filter(
         (m) =>
-          isEntryAllowed(slot, m, usedDest, simFoeHp, { allowExitNow: true }) &&
+          isEntryAllowed(slot, m, usedDest, simFoeHp, { allowExitNow }) &&
           m.action.kind === DirectKind.Wait &&
-          (exitSet.has(m.action.destY * ai.width + m.action.destX) ||
-            (computeExitMp(ai, m.action.destX, m.action.destY, o.cls, exitCoords) < curExMp &&
+          ((allowExitNow && exitSet.has(m.action.destY * ai.width + m.action.destX)) ||
+            ((navExitMp(m.action.destX, m.action.destY) < curExMp ||
+              computeExitMp(ai, m.action.destX, m.action.destY, o.cls, exitCoords) < curPureExMp) &&
               parseThreatFromDesc(m.desc) < o.hp * 0.55)),
       );
       if (exitMoves.length > 0) {
         exitMoves.sort((a, b) => {
-          const aEx = exitSet.has(a.action.destY * ai.width + a.action.destX) ? 0 : 1;
-          const bEx = exitSet.has(b.action.destY * ai.width + b.action.destX) ? 0 : 1;
+          const aEx = allowExitNow && exitSet.has(a.action.destY * ai.width + a.action.destX) ? 0 : 1;
+          const bEx = allowExitNow && exitSet.has(b.action.destY * ai.width + b.action.destX) ? 0 : 1;
           if (aEx !== bEx) return aEx - bEx;
-          const da = computeExitMp(ai, a.action.destX, a.action.destY, o.cls, exitCoords);
-          const db = computeExitMp(ai, b.action.destX, b.action.destY, o.cls, exitCoords);
+          const ta = parseThreatFromDesc(a.desc);
+          const tb = parseThreatFromDesc(b.desc);
+          const tierA = ta === 0 ? 0 : ta < o.hp * 0.38 ? 1 : 2;
+          const tierB = tb === 0 ? 0 : tb < o.hp * 0.38 ? 1 : 2;
+          if (tierA !== tierB) return tierA - tierB;
+          const da = navExitMp(a.action.destX, a.action.destY);
+          const db = navExitMp(b.action.destX, b.action.destY);
           if (da !== db) return da - db;
-          return parseThreatFromDesc(a.desc) - parseThreatFromDesc(b.desc);
+          return ta - tb;
         });
         return exitMoves[0].action;
       }
@@ -3018,8 +4015,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             const aEx = exitSet.has(a.action.destY * ai.width + a.action.destX) ? 0 : 1;
             const bEx = exitSet.has(b.action.destY * ai.width + b.action.destX) ? 0 : 1;
             if (allowExitNow && aEx !== bEx) return aEx - bEx;
-            const da = computeExitMp(ai, a.action.destX, a.action.destY, o.cls, exitCoords);
-            const db = computeExitMp(ai, b.action.destX, b.action.destY, o.cls, exitCoords);
+            const da = navExitMp(a.action.destX, a.action.destY);
+            const db = navExitMp(b.action.destX, b.action.destY);
             return da - db;
           });
           return exitMoves[0].action;
@@ -3207,8 +4204,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           const defB = terrainDefence(terrainAt(ai, b.action.destX, b.action.destY));
           const da = manhattan(a.action.destX, a.action.destY, anchorX, anchorY);
           const db = manhattan(b.action.destX, b.action.destY, anchorX, anchorY);
-          const exA = vipExitPull ? Math.min(80, computeExitMp(ai, a.action.destX, a.action.destY, o.cls, exitCoords)) * 14 : 0;
-          const exB = vipExitPull ? Math.min(80, computeExitMp(ai, b.action.destX, b.action.destY, o.cls, exitCoords)) * 14 : 0;
+          const exA = vipExitPull ? Math.min(120, navExitMp(a.action.destX, a.action.destY)) * 14 : 0;
+          const exB = vipExitPull ? Math.min(120, navExitMp(b.action.destX, b.action.destY)) * 14 : 0;
           const scoreA = ta * 6 + recA - defA * 2 + da * cohW + exA + cornerTrapPen(a.action.destX, a.action.destY);
           const scoreB = tb * 6 + recB - defB * 2 + db * cohW + exB + cornerTrapPen(b.action.destX, b.action.destY);
           return scoreA - scoreB;
@@ -3601,12 +4598,43 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
 
   // Shared no-confuse-sink set: ONLY forbid confusing (#15..#17) the sole farm enemy when we have a live HP healer
   // AND an unmaxed pre-Lv.24 Band/Supply (who lacks #30/#33 and needs scratches for #21/#24) with a healthy squad!
-  const farmSinkSlot =
-    directive.sandbagSlot !== null && ai.units[directive.sandbagSlot]?.status === Status.Field
-      ? directive.sandbagSlot
+  const farmSinkSlot = (() => {
+    const sbAlive =
+      directive.sandbagSlot !== null && ai.units[directive.sandbagSlot]?.status === Status.Field
+        ? ai.units[directive.sandbagSlot]
+        : null;
+    if (sbAlive && onRecoveryTerrain(ai, sbAlive.x, sbAlive.y)) {
+      return directive.sandbagSlot!;
+    }
+    if (directive.phase === 'FARM_CLOCK' && bs.enemies.length >= 2) {
+      const scored = bs.enemies
+        .map((e) => {
+          if (directive.winMethod === 'duel' && e.slot === directive.duelTargetSlot) return null;
+          const eu = ai.units[e.slot];
+          if (!eu || eu.status !== Status.Field) return null;
+          const eo = ai.officers[eu.officer];
+          const hpPct = (eo.hp * 100) / Math.max(1, maxHp(eo));
+          const healthy = eo.hp >= 400 && hpPct >= 42 ? 420 : eo.hp >= 220 ? 120 : -350;
+          const onRec = onRecoveryTerrain(ai, eu.x, eu.y) ? 220 : 0;
+          const pass = eu.mode === 2 || eu.mode === 3 ? 160 : 0;
+          const avgD =
+            bs.ours.length > 0
+              ? bs.ours.reduce((s, ou) => s + manhattan(ou.x, ou.y, eu.x, eu.y), 0) / bs.ours.length
+              : 0;
+          const morOk = eu.morale >= 45 ? 110 : 0;
+          const isSb = e.slot === directive.sandbagSlot ? 60 : 0;
+          return { slot: e.slot, sc: healthy + onRec + pass + morOk + isSb - avgD * 28 };
+        })
+        .filter((x): x is { slot: number; sc: number } => x !== null)
+        .sort((a, b) => b.sc - a.sc || a.slot - b.slot);
+      if (scored.length > 0) return scored[0].slot;
+    }
+    return sbAlive
+      ? directive.sandbagSlot!
       : bossSlot !== NONE && ai.units[bossSlot]?.status === Status.Field
         ? bossSlot
         : (bs.enemies[0]?.slot ?? NONE);
+  })();
   const avgSquadHpPctFarm =
     bs.ours.length > 0
       ? bs.ours.reduce((s, u) => s + (u.troops * 100) / Math.max(1, u.maxTroops), 0) / bs.ours.length
@@ -3617,10 +4645,10 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     if (!o || u.mp < 6) return false;
     return o.cls === CLASS_SUPPLY || castableTactics(o, u.mp, ai.learn).includes(24);
   });
-  const hasPre24BandOrSupply = activeSlots.some((s) => {
+  const hasUnmaxedBandOrSupply = activeSlots.some((s) => {
     const u = ai.units[s];
     const o = ai.officers[u.officer];
-    return o && (o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY) && o.level < 24 && u.mp >= 4;
+    return o && (o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY) && o.level < 99 && !(o.intel === 94 && o.level >= 98) && u.mp >= 4;
   });
   const unmaxedHealCasters = activeSlots.filter((s) => {
     const u = ai.units[s];
@@ -3631,12 +4659,27 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     return c.includes(21) || c.includes(24);
   });
   const farmNoConfuseSet = new Set<number>();
+  // NEVER confuse a protected enemy whose morale is already 0 (triggers MAIN.EXE mustLeave & kills the sandbag/boss!)
+  for (const es of protectedSet) {
+    const eu = ai.units[es];
+    if (eu && eu.status === Status.Field && eu.morale === 0) farmNoConfuseSet.add(es);
+  }
+  const sinkUnitNow = farmSinkSlot !== NONE ? ai.units[farmSinkSlot] : null;
+  const sinkAlreadyConfused = Boolean(sinkUnitNow && (sinkUnitNow.flags & UnitFlag.Confused) !== 0);
+  const initScratchedCount = bs.ours.filter(
+    (ou) =>
+      ou.troops < ou.maxTroops ||
+      ai.units[ou.slot].morale < 100 ||
+      (ai.units[ou.slot].flags & UnitFlag.Confused) !== 0,
+  ).length;
   if (
     (directive.phase === 'FARM_CLOCK' || directive.phase === 'HERD_SANDBAG') &&
     bs.enemies.length <= 2 &&
     farmSinkSlot !== NONE &&
+    !sinkAlreadyConfused &&
+    initScratchedCount < 2 &&
     hasLiveHpHealer &&
-    hasPre24BandOrSupply &&
+    hasUnmaxedBandOrSupply &&
     avgSquadHpPctFarm >= 75
   ) {
     farmNoConfuseSet.add(farmSinkSlot);
@@ -4253,7 +5296,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       allowBandSnap: false,
       allowMoveToCast: true,
       allowReorder: false,
-      remTurns,
+      remTurns: 0,
       prioritySlots: directive.killPrioritySlots,
       forbidConfuseSlots: farmNoConfuseSet,
     });
@@ -4268,7 +5311,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   // Unlike menu-constrained builders, scans ALL reachable tiles via computeReachGrid so Band #1 <-> Band #2 snap to d=1
   // (mutual infinite MP!), Supply/Sorcerer/Core Trio dock at d=1 of Bands & 3x3/5x5 of sandbag, and live physics fires every cast!
   const buildExactFarmPodPlan = (): CandidatePlan | null => {
-    if (bs.enemies.length === 0 || bs.enemies.length > 2 || remTurns < 5) return null;
+    if (bs.enemies.length === 0 || bs.enemies.length > 3 || remTurns < 5) return null;
     const usedDest = new Set<number>();
     const assignedSlots = new Set<number>();
     const simFoeHp = new Map<number, number>();
@@ -4356,11 +5399,28 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         scratchCoords.push([au.x, au.y]);
       }
     }
+    const hasAnyMorScratch = bs.ours.some((ou) => {
+      const au = ai.units[ou.slot];
+      return au && au.status === Status.Field && (au.morale < 100 || (au.flags & UnitFlag.Confused) !== 0);
+    });
+    const hasAnyHpScratch = bs.ours.some((ou) => ou.troops < ou.maxTroops);
+    const farmTargetConfused = (farmTargetUnit.flags & UnitFlag.Confused) !== 0;
+    const farmTargetZombie = farmTargetUnit.morale === 0 && !farmTargetConfused;
+    const hasUsableFarmTactic = (s: number): boolean => {
+      const u = ai.units[s];
+      const o = ai.officers[u.officer];
+      if (!o || u.mp < 4) return false;
+      const known = castableTactics(o, u.mp, ai.learn);
+      if (known.some((t) => (t === 15 || t === 16) && !farmNoConfuseSet.has(farmTargetSlot))) return true;
+      if (known.some((t) => t === 18 || t === 19 || t === 20) && (farmTargetUnit.morale >= 45 || farmTargetZombie)) return true;
+      if (known.some((t) => t === 21 || t === 22 || t === 23) && hasAnyMorScratch) return true;
+      if (known.some((t) => t === 24 || t === 25 || t === 26) && hasAnyHpScratch) return true;
+      if (known.some((t) => t === 27 || t === 28 || t === 29) && (hasAnyHpScratch || hasAnyMorScratch)) return true;
+      return known.some((t) => t === 30 || t === 33);
+    };
+    const farmTargetOnRec = onRecoveryTerrain(ai, farmTargetUnit.x, farmTargetUnit.y);
     const wantPokes =
-      hasLiveHpHealer &&
-      avgSquadHpPctFarm >= 74 &&
-      unmaxedHealCasters.length > 0 &&
-      (farmTargetUnit.flags & UnitFlag.Confused) === 0
+      hasLiveHpHealer && avgSquadHpPctFarm >= 74 && unmaxedHealCasters.length > 0 && !farmTargetConfused
         ? Math.min(3, Math.max(1, unmaxedHealCasters.length))
         : 0;
     if (wantPokes > 0 && scratchCoords.length < wantPokes) {
@@ -4370,15 +5430,16 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           return o && o.cls !== CLASS_SUPPLY && o.cls !== 15 && o.hp >= maxHp(o) * 0.72;
         })
         .sort((a, b) => {
-          const ua = ai.units[a];
-          const ub = ai.units[b];
-          const aMax = (allyPriorityWeight.get(a) ?? 0) < 0 ? 0 : 1;
-          const bMax = (allyPriorityWeight.get(b) ?? 0) < 0 ? 0 : 1;
-          if (aMax !== bMax) return aMax - bMax;
-          // Prefer non-Core benchwarmers (or low-MP Core Trio) as pokers so high-MP Core Trio stays free to cast!
-          const aCore = ua.officer <= 2 && ua.mp >= 8 ? 1 : 0;
-          const bCore = ub.officer <= 2 && ub.mp >= 8 ? 1 : 0;
-          if (aCore !== bCore) return aCore - bCore;
+          const aMax = (allyPriorityWeight.get(a) ?? 0) < 0 ? 1 : 0;
+          const bMax = (allyPriorityWeight.get(b) ?? 0) < 0 ? 1 : 0;
+          const aIdleFighter = aMax === 0 && !hasUsableFarmTactic(a) ? 0 : 1;
+          const bIdleFighter = bMax === 0 && !hasUsableFarmTactic(b) ? 0 : 1;
+          if (aIdleFighter !== bIdleFighter) return aIdleFighter - bIdleFighter;
+          if (aIdleFighter === 0) {
+            return (allyPriorityWeight.get(b) ?? 0) - (allyPriorityWeight.get(a) ?? 0);
+          }
+          // Otherwise prefer maxed or non-caster benchwarmers as pokers so active <Lv.99 casters stay free to cast!
+          if (aMax !== bMax) return bMax - aMax;
           return (allyPriorityWeight.get(a) ?? 0) - (allyPriorityWeight.get(b) ?? 0);
         });
       for (const s of pokerPool) {
@@ -4417,6 +5478,50 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         }
       }
     }
+    // Free non-lethal pokes on a CONFUSED recovery-tile sandbag for <Lv.99 fighters with no usable tactic (e.g. 관우/장비)!
+    if (farmTargetConfused && farmTargetOnRec) {
+      const idleFighters = [...nonBandSlots]
+        .filter((s) => {
+          if (assignedSlots.has(s)) return false;
+          if ((allyPriorityWeight.get(s) ?? 0) < 0) return false;
+          const o = ai.officers[ai.units[s].officer];
+          return o && o.cls !== CLASS_SUPPLY && o.cls !== 15 && o.hp >= maxHp(o) * 0.65 && !hasUsableFarmTactic(s);
+        })
+        .sort((a, b) => (allyPriorityWeight.get(b) ?? 0) - (allyPriorityWeight.get(a) ?? 0));
+      let extraPokes = 0;
+      for (const s of idleFighters) {
+        if (extraPokes >= 2) break;
+        const o = ai.officers[ai.units[s].officer];
+        const list = menus.get(s) ?? [];
+        const pokes = list.filter((m) => {
+          if (!isEntryAllowed(s, m, usedDest, simFoeHp)) return false;
+          if (m.action.kind !== DirectKind.Attack) return false;
+          if (sandbagCorridorSet.has(m.action.destY * ai.width + m.action.destX)) return false;
+          const tSlot = m.action.target;
+          const tHp = simFoeHp.get(tSlot) ?? 0;
+          if (tHp <= 0) return false;
+          const tu = ai.units[tSlot];
+          if (!tu || (tu.flags & UnitFlag.Confused) === 0 || !onRecoveryTerrain(ai, tu.x, tu.y)) return false;
+          const to = ai.officers[tu.officer];
+          if (tHp < maxHp(to) * 0.55) return false;
+          const margin = Math.max(200, Math.floor(maxHp(to) * 0.3));
+          const dmg = estimateActionDmg(ai, s, m.action, tHp);
+          if (tHp - dmg < margin) return false;
+          const risk = parseThreatFromDesc(m.desc) + parseCounterFromDesc(m.desc);
+          return risk < o.hp * 0.25;
+        });
+        if (pokes.length > 0) {
+          pokes.sort((a, b) => parseExpFromDesc(b.desc) - parseExpFromDesc(a.desc) || parseThreatFromDesc(a.desc) - parseThreatFromDesc(b.desc));
+          const pk = pokes[0];
+          const curHp = simFoeHp.get(pk.action.target) ?? 0;
+          simFoeHp.set(pk.action.target, Math.max(1, curHp - estimateActionDmg(ai, s, pk.action, curHp)));
+          usedDest.add(pk.action.destY * ai.width + pk.action.destX);
+          assignedSlots.add(s);
+          pokeActs.push(pk.action);
+          extraPokes++;
+        }
+      }
+    }
 
     // Step 2: Place Band #1 & Band #2 on exact reachable 0-threat d=1 pair near farmTarget / scratchCoords!
     const plannedBandCoords: [number, number][] = [];
@@ -4440,7 +5545,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     };
     const in3x3OfScratch = (x: number, y: number): boolean =>
       scratchCoords.some(([sx, sy]) => Math.max(Math.abs(x - sx), Math.abs(y - sy)) <= 1);
-    const idealBandDist = liveFoes.some((f) => f.ranged) ? 4 : 3;
+    const passiveMeleeFarm = farmTargetUnit.mode === 2 && !liveFoes.some((f) => f.ranged);
+    const idealBandDist = liveFoes.some((f) => f.ranged) ? 4 : passiveMeleeFarm ? 2 : 3;
 
     if (bandSlots.length >= 2) {
       const b1 = bandSlots[0];
@@ -4621,37 +5727,54 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
 
       const known = maxMp(o) > 0 ? castableTactics(o, Math.max(u.mp, 8), ai.learn) : [];
       const hasHeal21or24 = o.cls === CLASS_SUPPLY || known.some((t) => t === 21 || t === 24 || t === 27);
-      const hasDebuff3x3 =
-        (known.includes(18) && farmTargetUnit.morale >= 35) ||
-        (known.includes(15) && !farmNoConfuseSet.has(farmTargetSlot));
-      const hasDebuff5x5 =
-        (known.includes(19) && farmTargetUnit.morale >= 35) ||
-        (known.includes(16) && !farmNoConfuseSet.has(farmTargetSlot));
+      const debuff3x3Coords: [number, number][] = [];
+      const debuff5x5Coords: [number, number][] = [];
+      for (const fe of bs.enemies) {
+        const fu = ai.units[fe.slot];
+        if (!fu || fu.status !== Status.Field) continue;
+        const fo = ai.officers[fu.officer];
+        const ok18 = known.includes(18) && isMoraleDebuffSafeOnProtected(o, fu, fo, TACTIC_POWER[18] ?? 0);
+        const ok19 = known.includes(19) && isMoraleDebuffSafeOnProtected(o, fu, fo, TACTIC_POWER[19] ?? 1);
+        const ok15 = known.includes(15) && !isConfuseUnsafeOnProtected(ai, 15, fe.slot, protectedSet, farmNoConfuseSet);
+        const ok16 = known.includes(16) && !isConfuseUnsafeOnProtected(ai, 16, fe.slot, protectedSet, farmNoConfuseSet);
+        if (ok18 || ok15) debuff3x3Coords.push([fu.x, fu.y]);
+        if (ok19 || ok16) debuff5x5Coords.push([fu.x, fu.y]);
+      }
+      const hasDebuff3x3 = debuff3x3Coords.length > 0;
+      const hasDebuff5x5 = debuff5x5Coords.length > 0;
       const hasAlwaysAoe = known.includes(30) || known.includes(33);
-      const highDrain = o.cls === CLASS_SUPPLY || o.cls === 15 || u.mp < 28;
+      const highDrain = o.cls === CLASS_SUPPLY || o.cls === 15 || u.mp < 24;
+      const ampleMpForDebuff = !highDrain && u.mp >= 20 && (hasDebuff3x3 || hasDebuff5x5);
 
       safeTiles.sort((a, b) => {
         const scoreTile = ([x, y]: [number, number]) => {
           const ab = adjBandCnt(x, y);
           const db = minBandDist(x, y);
-          const cheb = Math.max(Math.abs(x - bx), Math.abs(y - by));
+          const cheb3 =
+            debuff3x3Coords.length > 0
+              ? Math.min(...debuff3x3Coords.map(([ex, ey]) => Math.max(Math.abs(x - ex), Math.abs(y - ey))))
+              : Math.max(Math.abs(x - bx), Math.abs(y - by));
+          const cheb5 =
+            debuff5x5Coords.length > 0
+              ? Math.min(...debuff5x5Coords.map(([ex, ey]) => Math.max(Math.abs(x - ex), Math.abs(y - ey))))
+              : Math.max(Math.abs(x - bx), Math.abs(y - by));
           let sc = 0;
           if (maxMp(o) > 0) {
             if (ab > 0) {
-              sc += (highDrain ? 640 : 420) + (ab >= 2 ? 260 : 0);
+              sc += (highDrain ? 680 : ampleMpForDebuff ? 240 : 420) + (ab >= 2 ? (highDrain ? 280 : 120) : 0);
             } else if (plannedBandCoords.length > 0) {
-              sc -= db * (highDrain ? 55 : 32);
+              sc -= db * (highDrain ? 60 : ampleMpForDebuff ? 12 : 32);
             }
           }
           if (hasHeal21or24 && scratchCoords.length > 0) {
-            sc += in3x3OfScratch(x, y) ? 480 : -Math.min(...scratchCoords.map(([sx, sy]) => Math.max(Math.abs(x - sx), Math.abs(y - sy)))) * 38;
+            sc += in3x3OfScratch(x, y) ? 500 : -Math.min(...scratchCoords.map(([sx, sy]) => Math.max(Math.abs(x - sx), Math.abs(y - sy)))) * 38;
           }
           if (hasDebuff3x3 && u.mp >= 4) {
-            sc += cheb <= 1 ? 540 : -cheb * 40;
+            sc += cheb3 <= 1 ? 680 : -cheb3 * 52;
           } else if (hasDebuff5x5 && u.mp >= 8) {
-            sc += cheb <= 2 ? 460 : -cheb * 34;
+            sc += cheb5 <= 2 ? 640 : -cheb5 * 46;
           } else if (hasAlwaysAoe && u.mp >= 16) {
-            sc += 200;
+            sc += 240;
           }
           sc -= Math.abs(manhattan(x, y, bx, by) - 2) * 10;
           return sc;
@@ -4860,6 +5983,421 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     return { name: 'PHALANX-HOLD', actions: autoOrder(ai, chosen), note: 'cohesive frontline phalanx & rear support' };
   };
 
+  // --- CANDIDATE 8: CLEAR-BATTERY (Frontline Combat Intact + Exact Terrain-BFS Linked Infinite-MP Band Battery!) ---
+  // Keeps frontline attackers, VIP, treasure grabbers, and emergency healers from the best combat plan untouched,
+  // while converging non-emergency Bands (B1-B2-B3), Supplies, and idle Sorcerers into a strictly 0-threat
+  // orthogonally linked MP battery pod using exact terrain-BFS (bridges/roads/walls) + live MP-economy sanitization!
+  const buildClearBatteryPlan = (baseCombat: readonly DirectAction[]): CandidatePlan | null => {
+    if (baseCombat.length === 0) return null;
+    const allBandSlots = activeSlots
+      .filter((s) => ai.officers[ai.units[s].officer]?.cls === CLASS_BAND)
+      .sort((a, b) => {
+        const oa = ai.officers[ai.units[a].officer];
+        const ob = ai.officers[ai.units[b].officer];
+        const ma = oa.level >= 99 ? 1 : 0;
+        const mb = ob.level >= 99 ? 1 : 0;
+        if (ma !== mb) return ma - mb;
+        return ob.level - oa.level || a - b;
+      });
+    const allSupportSlots = activeSlots
+      .filter((s) => {
+        const cls = ai.officers[ai.units[s].officer]?.cls;
+        return cls === CLASS_SUPPLY || cls === 15;
+      })
+      .sort((a, b) => {
+        const oa = ai.officers[ai.units[a].officer];
+        const ob = ai.officers[ai.units[b].officer];
+        const ma = oa.level >= 99 || (oa.intel === 94 && oa.level >= 98) ? 1 : 0;
+        const mb = ob.level >= 99 || (ob.intel === 94 && ob.level >= 98) ? 1 : 0;
+        if (ma !== mb) return ma - mb;
+        const ca = oa.cls === CLASS_SUPPLY ? 0 : 1;
+        const cb = ob.cls === CLASS_SUPPLY ? 0 : 1;
+        if (ca !== cb) return ca - cb;
+        return ob.level - oa.level || a - b;
+      });
+    if (allBandSlots.length === 0 || allBandSlots.length + allSupportSlots.length < 2) return null;
+
+    const baseBySlot = new Map<number, DirectAction>();
+    for (const a of baseCombat) baseBySlot.set(a.slot, a);
+
+    const isEmergencyAction = (act: DirectAction): boolean => {
+      if (act.kind === DirectKind.Attack || act.kind === DirectKind.Item) return true;
+      if (act.kind === DirectKind.Tactic) {
+        if (act.target >= PLAYER_SLOTS && act.target !== NONE) return true; // offensive / enemy debuff
+        if (act.id >= 21 && act.id <= 29 && act.target >= 0 && act.target < PLAYER_SLOTS) {
+          const tu = ai.units[act.target];
+          if (tu && tu.status === Status.Field) {
+            const to = ai.officers[tu.officer];
+            if (to.hp < maxHp(to) * 0.62 || (tu.flags & UnitFlag.Confused) !== 0) return true;
+          }
+        }
+        if (act.id >= 30 && act.id <= 35) {
+          // Keep AoE if it heals >=2 urgently hurt/confused allies!
+          const u = ai.units[act.slot];
+          const sub = (act.id - 30) % 3;
+          const isHpAoe = act.id >= 33;
+          const tgts = unitsInRange(ai, u, sub | 0x80, act.destX, act.destY, true);
+          let urg = 0;
+          for (const ts of tgts) {
+            const tu = ai.units[ts];
+            if (!tu || tu.status !== Status.Field) continue;
+            const to = ai.officers[tu.officer];
+            if (isHpAoe ? to.hp < maxHp(to) * 0.62 : (tu.flags & UnitFlag.Confused) !== 0 || tu.morale < 50) urg++;
+          }
+          if (urg >= 2) return true;
+        }
+      }
+      return false;
+    };
+
+    const repositionSet = new Set<number>();
+    for (const s of [...allBandSlots, ...allSupportSlots]) {
+      if (s === vipSlot) continue;
+      const u = ai.units[s];
+      const o = ai.officers[u.officer];
+      if (!o || o.hp < maxHp(o) * 0.55) continue;
+      const base = baseBySlot.get(s);
+      if (base) {
+        if (treasureSet.has(base.destY * ai.width + base.destX)) continue;
+        if (isEmergencyAction(base)) continue;
+      }
+      repositionSet.add(s);
+    }
+    if (repositionSet.size === 0) return null;
+
+    const keptActs: DirectAction[] = [];
+    const usedDest = new Set<number>();
+    const plannedBandCoords: [number, number][] = [];
+    const scratchCoords: [number, number][] = [];
+    for (const ou of bs.ours) {
+      const au = ai.units[ou.slot];
+      if (!au || au.status !== Status.Field) continue;
+      if (ou.troops < ou.maxTroops || au.morale < 100 || (au.flags & UnitFlag.Confused) !== 0) {
+        const b = baseBySlot.get(ou.slot);
+        scratchCoords.push(b && !repositionSet.has(ou.slot) ? [b.destX, b.destY] : [au.x, au.y]);
+      }
+    }
+    for (const a of baseCombat) {
+      if (repositionSet.has(a.slot)) continue;
+      keptActs.push({ ...a });
+      usedDest.add(a.destY * ai.width + a.destX);
+      const u = ai.units[a.slot];
+      if (u && u.status === Status.Field) {
+        if (ai.officers[u.officer]?.cls === CLASS_BAND) {
+          plannedBandCoords.push([a.destX, a.destY]);
+        }
+        if (a.kind === DirectKind.Attack) {
+          scratchCoords.push([a.destX, a.destY]);
+        }
+      }
+    }
+
+    // Build exact live enemy threat circles + ambush-blocked tiles
+    const liveFoes: { x: number; y: number; reach: number }[] = [];
+    for (const e of bs.enemies) {
+      const eu = ai.units[e.slot];
+      if (!eu || eu.status !== Status.Field || (eu.flags & UnitFlag.Confused) !== 0) continue;
+      const eo = ai.officers[eu.officer];
+      const atkR = CLASS_ATTACK_TYPE[eo.cls] === 1 ? 3 : 1;
+      const mov = eu.mode === 2 ? 0 : movePoints(eo, ai.items);
+      liveFoes.push({ x: eu.x, y: eu.y, reach: mov + atkR });
+    }
+    const isZeroThreat = (x: number, y: number): boolean => {
+      for (const f of liveFoes) {
+        if (Math.abs(x - f.x) + Math.abs(y - f.y) <= f.reach) return false;
+      }
+      return true;
+    };
+    const resKeyCb = reservedSandbagTile ? reservedSandbagTile[1] * ai.width + reservedSandbagTile[0] : -1;
+    const listSafeReach = (slot: number): [number, number][] => {
+      const ambushKeys = new Set<number>();
+      const menuZeroThr = new Set<number>();
+      for (const m of menus.get(slot) ?? []) {
+        const mk = m.action.destY * ai.width + m.action.destX;
+        if (!directive.allowAmbush && m.tags.includes('AMBUSH!')) ambushKeys.add(mk);
+        if (!m.tags.includes('LETHAL-RISK!') && parseThreatFromDesc(m.desc) === 0) menuZeroThr.add(mk);
+      }
+      const grid = computeReachGrid(ai, slot);
+      const out: [number, number][] = [];
+      for (let y = 0; y < ai.height; y++) {
+        for (let x = 0; x < ai.width; x++) {
+          const k = y * ai.width + x;
+          if (grid[k] === NONE) continue;
+          if (usedDest.has(k) || exitSet.has(k) || k === resKeyCb || ambushKeys.has(k)) continue;
+          if (!isZeroThreat(x, y) && !menuZeroThr.has(k)) continue;
+          out.push([x, y]);
+        }
+      }
+      return out;
+    };
+    const in3x3Scratch = (x: number, y: number): boolean =>
+      scratchCoords.some(([sx, sy]) => Math.max(Math.abs(x - sx), Math.abs(y - sy)) <= 1);
+    const in5x5Scratch = (x: number, y: number): boolean =>
+      scratchCoords.some(([sx, sy]) => Math.max(Math.abs(x - sx), Math.abs(y - sy)) <= 2 && Math.abs(x - sx) + Math.abs(y - sy) <= 3);
+    const countOpenSafeAdj = (x: number, y: number): number => {
+      let c = 0;
+      for (const [dx, dy] of DIRS) {
+        const nx = x + dx;
+        const ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= ai.width || ny >= ai.height) continue;
+        const k = ny * ai.width + nx;
+        if (usedDest.has(k) || exitSet.has(k)) continue;
+        if (isZeroThreat(nx, ny)) c++;
+      }
+      return c;
+    };
+    const adjBandCnt = (x: number, y: number): number => {
+      let c = 0;
+      for (const [bx, by] of plannedBandCoords) {
+        if (Math.abs(x - bx) + Math.abs(y - by) === 1) c++;
+      }
+      return c;
+    };
+
+    const batteryActs: DirectAction[] = [];
+    const assigned = new Set<number>();
+    const repoBands = allBandSlots.filter((s) => repositionSet.has(s));
+
+    // Step 1: Lock Band #1 & Band #2 immediately into d=1 if mutually reachable in 1 turn; else meet-in-the-middle via terrain-BFS!
+    if (plannedBandCoords.length === 0 && repoBands.length >= 2) {
+      const b1 = repoBands[0];
+      const b2 = repoBands[1];
+      const r1 = listSafeReach(b1);
+      const r2 = listSafeReach(b2);
+      const r2Set = new Set(r2.map(([x, y]) => y * ai.width + x));
+      let bestPair: [[number, number], [number, number]] | null = null;
+      let bestSc = -1e9;
+      for (const [x1, y1] of r1) {
+        const open1 = countOpenSafeAdj(x1, y1);
+        const scr1 = in3x3Scratch(x1, y1) ? 680 : in5x5Scratch(x1, y1) ? 340 : 0;
+        const dFront1 = manhattan(x1, y1, squadAnchorX, squadAnchorY);
+        for (const [dx, dy] of DIRS) {
+          const x2 = x1 + dx;
+          const y2 = y1 + dy;
+          if (!r2Set.has(y2 * ai.width + x2)) continue;
+          const open2 = countOpenSafeAdj(x2, y2);
+          const scr2 = in3x3Scratch(x2, y2) ? 620 : in5x5Scratch(x2, y2) ? 300 : 0;
+          const dFront2 = manhattan(x2, y2, squadAnchorX, squadAnchorY);
+          const sc = (open1 + open2) * 85 + scr1 + scr2 - (dFront1 + dFront2) * 18;
+          if (sc > bestSc) {
+            bestSc = sc;
+            bestPair = [
+              [x1, y1],
+              [x2, y2],
+            ];
+          }
+        }
+      }
+      if (bestPair) {
+        const [[x1, y1], [x2, y2]] = bestPair;
+        for (const [bslot, px, py] of [
+          [b1, x1, y1],
+          [b2, x2, y2],
+        ] as [number, number, number][]) {
+          const u = ai.units[bslot];
+          usedDest.add(py * ai.width + px);
+          assigned.add(bslot);
+          plannedBandCoords.push([px, py]);
+          batteryActs.push({
+            slot: bslot,
+            destX: px,
+            destY: py,
+            kind: DirectKind.Wait,
+            id: 0,
+            target: NONE,
+            text: px === u.x && py === u.y ? '현위치 대기' : `이동 (${px},${py})`,
+          });
+        }
+      }
+    }
+
+    for (const bslot of repoBands) {
+      if (assigned.has(bslot)) continue;
+      const u = ai.units[bslot];
+      const o = ai.officers[u.officer];
+      const safeTiles = listSafeReach(bslot);
+      if (safeTiles.length === 0) {
+        const fallback = baseBySlot.get(bslot);
+        if (fallback) {
+          usedDest.add(fallback.destY * ai.width + fallback.destX);
+          assigned.add(bslot);
+          plannedBandCoords.push([fallback.destX, fallback.destY]);
+          keptActs.push({ ...fallback });
+        }
+        continue;
+      }
+      let bfsMap: Int32Array | null = null;
+      if (plannedBandCoords.length > 0) {
+        const adjGoals: [number, number][] = [];
+        for (const [bx, by] of plannedBandCoords) {
+          for (const pt of passableAdjTiles(ai, bx, by, o.cls)) adjGoals.push(pt);
+        }
+        if (adjGoals.length > 0) bfsMap = computeTerrainBfsDist(ai, adjGoals, o.cls);
+      } else if (repoBands.length >= 2) {
+        // Band #1 meets Band #2 partway so separated Bands converge in half the turns!
+        const other = ai.units[repoBands.find((s) => s !== bslot)!];
+        const adjOther = passableAdjTiles(ai, other.x, other.y, o.cls);
+        if (adjOther.length > 0) bfsMap = computeTerrainBfsDist(ai, adjOther, o.cls);
+      }
+      const curBfs = bfsMap ? bfsMap[u.y * ai.width + u.x] : 0x3fffffff;
+      const minSafeBfs = bfsMap ? Math.min(...safeTiles.map(([x, y]) => bfsMap![y * ai.width + x])) : 0x3fffffff;
+      const localWingAllies = bs.ours.filter((ou) => ou.slot !== bslot && manhattan(ou.x, ou.y, u.x, u.y) <= 8);
+      const splitWingBlocked =
+        plannedBandCoords.length > 0 && curBfs > 14 && minSafeBfs >= curBfs && localWingAllies.length >= 2;
+      const wingCx =
+        localWingAllies.length > 0
+          ? Math.round(localWingAllies.reduce((s, ou) => s + ou.x, 0) / localWingAllies.length)
+          : squadAnchorX;
+      const wingCy =
+        localWingAllies.length > 0
+          ? Math.round(localWingAllies.reduce((s, ou) => s + ou.y, 0) / localWingAllies.length)
+          : squadAnchorY;
+      const in3x3AnyAlly = (x: number, y: number): boolean =>
+        keptActs.some((a) => Math.max(Math.abs(a.destX - x), Math.abs(a.destY - y)) <= 1) ||
+        batteryActs.some((a) => Math.max(Math.abs(a.destX - x), Math.abs(a.destY - y)) <= 1);
+      safeTiles.sort((a, b) => {
+        const scoreB = ([x, y]: [number, number]) => {
+          const ab = adjBandCnt(x, y);
+          const dBfs = bfsMap ? bfsMap[y * ai.width + x] : 0x3fffffff;
+          const distTerm = splitWingBlocked
+            ? -manhattan(x, y, wingCx, wingCy) * 45
+            : plannedBandCoords.length > 0
+              ? ab > 0
+                ? ab * 2200
+                : dBfs < 0x3fffffff
+                  ? -dBfs * 140
+                  : -Math.min(...plannedBandCoords.map(([bx, by]) => manhattan(x, y, bx, by))) * 140
+              : dBfs < 0x3fffffff
+                ? -dBfs * 55
+                : 0;
+          const dFront = manhattan(x, y, splitWingBlocked ? wingCx : squadAnchorX, splitWingBlocked ? wingCy : squadAnchorY);
+          const scr = in3x3Scratch(x, y) ? 680 : 0;
+          const buddy = u.mp >= 16 ? (in3x3AnyAlly(x, y) ? 340 : -160) : 0;
+          return distTerm + countOpenSafeAdj(x, y) * 55 + scr + buddy - dFront * (plannedBandCoords.length > 0 ? 6 : 22);
+        };
+        return scoreB(b) - scoreB(a);
+      });
+      const [px, py] = safeTiles[0];
+      usedDest.add(py * ai.width + px);
+      assigned.add(bslot);
+      plannedBandCoords.push([px, py]);
+      batteryActs.push({
+        slot: bslot,
+        destX: px,
+        destY: py,
+        kind: DirectKind.Wait,
+        id: 0,
+        target: NONE,
+        text: px === u.x && py === u.y ? '현위치 대기' : `이동 (${px},${py})`,
+      });
+    }
+
+    // Step 2: Dock Supply & idle Sorcerers onto Double-Band (adjBandCnt>=2) / Single-Band 0-threat pockets via exact terrain-BFS!
+    const bandAdjGoalsByCls = new Map<number, Int32Array | null>();
+    const getBandAdjBfs = (cls: number): Int32Array | null => {
+      if (bandAdjGoalsByCls.has(cls)) return bandAdjGoalsByCls.get(cls)!;
+      const goals: [number, number][] = [];
+      for (const [bx, by] of plannedBandCoords) {
+        for (const pt of passableAdjTiles(ai, bx, by, cls)) goals.push(pt);
+      }
+      const res = goals.length > 0 ? computeTerrainBfsDist(ai, goals, cls) : null;
+      bandAdjGoalsByCls.set(cls, res);
+      return res;
+    };
+
+    const in3x3AnyPlaced = (x: number, y: number): boolean =>
+      keptActs.some((a) => Math.max(Math.abs(a.destX - x), Math.abs(a.destY - y)) <= 1) ||
+      batteryActs.some((a) => Math.max(Math.abs(a.destX - x), Math.abs(a.destY - y)) <= 1);
+
+    for (const sslot of allSupportSlots) {
+      if (!repositionSet.has(sslot) || assigned.has(sslot)) continue;
+      const u = ai.units[sslot];
+      const o = ai.officers[u.officer];
+      const isMaxed = o.level >= 99 || (o.intel === 94 && o.level >= 98);
+      const lowMp = u.mp < (o.cls === CLASS_SUPPLY ? 24 : 16);
+      const safeTiles = listSafeReach(sslot);
+      if (safeTiles.length === 0) {
+        const fallback = baseBySlot.get(sslot);
+        if (fallback) {
+          usedDest.add(fallback.destY * ai.width + fallback.destX);
+          assigned.add(sslot);
+          keptActs.push({ ...fallback });
+        }
+        continue;
+      }
+      const bfsMap = getBandAdjBfs(o.cls);
+      safeTiles.sort((a, b) => {
+        const scoreS = ([x, y]: [number, number]) => {
+          const ab = adjBandCnt(x, y);
+          const dBfs = bfsMap ? bfsMap[y * ai.width + x] : 0x3fffffff;
+          const dFront = manhattan(x, y, squadAnchorX, squadAnchorY);
+          if (isMaxed) return -ab * 200 - dFront * 10;
+          const pocket =
+            ab >= 2
+              ? (lowMp ? 3400 : 2600) + (ab - 2) * 300
+              : ab === 1
+                ? lowMp
+                  ? 2400
+                  : 1500
+                : dBfs < 0x3fffffff
+                  ? -dBfs * (lowMp ? 220 : 130)
+                  : -Math.min(...plannedBandCoords.map(([bx, by]) => manhattan(x, y, bx, by))) * (lowMp ? 200 : 120);
+          const scr = !lowMp && in3x3Scratch(x, y) ? 680 : 0;
+          const buddy = !lowMp ? (in3x3AnyPlaced(x, y) ? 380 : -240) : 0;
+          return pocket + scr + buddy - dFront * (lowMp ? 2 : 8);
+        };
+        return scoreS(b) - scoreS(a);
+      });
+      const [px, py] = safeTiles[0];
+      usedDest.add(py * ai.width + px);
+      assigned.add(sslot);
+      batteryActs.push({
+        slot: sslot,
+        destX: px,
+        destY: py,
+        kind: DirectKind.Wait,
+        id: 0,
+        target: NONE,
+        text: px === u.x && py === u.y ? '현위치 대기' : `이동 (${px},${py})`,
+      });
+    }
+
+    // Ensure every active slot has an action (safety guard)
+    for (const s of activeSlots) {
+      if (keptActs.some((a) => a.slot === s) || batteryActs.some((a) => a.slot === s)) continue;
+      const fallback = baseBySlot.get(s);
+      if (fallback) keptActs.push({ ...fallback });
+    }
+
+    const combined = [...keptActs, ...batteryActs];
+    const safeOrdered = hasBlockingOrder(combined) ? autoOrder(ai, combined) : combined;
+    const san = sanitizeWastefulSupportCasts(ai, safeOrdered, {
+      remTurns,
+      allowSoloAoeDowngradeToWait: true,
+      isEmergencyTurn: activeChargingFoes >= 6,
+    });
+    const liveUp = upgradePlanFreeCasts(ai, san.actions, {
+      protectedSlots: protectedSet,
+      exitSet,
+      reservedTileKey: resKeyCb,
+      allowBandSnap: false,
+      allowBandMagnet: false,
+      allowBandLinkup: false,
+      allowMoveToCast: false,
+      allowReorder: true,
+      remTurns,
+      prioritySlots: directive.killPrioritySlots,
+      preserveHealMp: activeChargingFoes >= 6,
+      skipPassiveEnemies: !directive.allowAmbush && (intel?.ambushes?.length ?? 0) > 0,
+      forbidConfuseSlots: farmNoConfuseSet,
+    });
+    return {
+      name: 'CLEAR-BATTERY',
+      actions: liveUp.actions,
+      note: `frontline combat + linked Band battery (${plannedBandCoords.length}B, +${liveUp.upgradedCount}cast${san.mpSaved + liveUp.mpSaved > 0 ? `,-${san.mpSaved + liveUp.mpSaved}mp` : ''})`,
+    };
+  };
+
   // Assemble phase-appropriate candidate roster (Directive-Steered Rust Coordinate Ascent + specialized phase candidates!)
   const rawCandidates: CandidatePlan[] = [];
   if (rustDirectiveActions && rustDirectiveActions.length > 0) {
@@ -4870,7 +6408,14 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     });
   }
   if (isCloseout) {
-    rawCandidates.push(buildCloseoutPlan());
+    const closePlan = buildCloseoutPlan();
+    rawCandidates.push(closePlan);
+    if (remTurns >= 2) {
+      const closeBattBase =
+        rustDirectiveActions && rustDirectiveActions.length > 0 ? rustDirectiveActions : closePlan.actions;
+      const closeBatt = buildClearBatteryPlan(closeBattBase);
+      if (closeBatt) rawCandidates.push(closeBatt);
+    }
     rawCandidates.push(buildKillFunnelPlan(false));
     rawCandidates.push(buildSanitizedRustPlan());
     rawCandidates.push(buildSafeDefensePlan());
@@ -4884,14 +6429,27 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     rawCandidates.push(buildEvadeAndHealPlan());
     rawCandidates.push(buildSanitizedRustPlan());
   } else {
-    rawCandidates.push(buildKillFunnelPlan(false));
+    const kf0 = buildKillFunnelPlan(false);
+    const sanRust = buildSanitizedRustPlan();
+    const evadePlan = buildEvadeAndHealPlan();
+    const clearBattBase =
+      rustDirectiveActions && rustDirectiveActions.length > 0
+        ? rustDirectiveActions
+        : sanRust.actions.length > 0
+          ? sanRust.actions
+          : kf0.actions;
+    const clearBattPlan = buildClearBatteryPlan(clearBattBase);
+    if (clearBattPlan) rawCandidates.push(clearBattPlan);
+    const clearBattSafe = buildClearBatteryPlan(evadePlan.actions);
+    if (clearBattSafe) rawCandidates.push({ ...clearBattSafe, name: 'CLEAR-BATTERY-SAFE' });
+    rawCandidates.push(kf0);
     rawCandidates.push(buildKillFunnelPlan(true));
     if (activeChargingFoes >= 4 && activeSlots.length >= 3) {
       rawCandidates.push(buildPhalanxHoldPlan());
     }
     rawCandidates.push(buildSafeDefensePlan());
-    rawCandidates.push(buildEvadeAndHealPlan());
-    rawCandidates.push(buildSanitizedRustPlan());
+    rawCandidates.push(evadePlan);
+    rawCandidates.push(sanRust);
   }
   // Include unmodified Rust whole-turn plan (still subjected to ALL 5-seed + directive hard gates!) so multi-unit chain-kill step-in combos pass!
   if (rustActions.length > 0) {
@@ -4918,10 +6476,6 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   const vipCurHp = vipCur ? vipCur.troops : 0;
   const vipMaxHp = vipCur ? Math.max(1, vipCur.maxTroops) : 1;
   const vipCurHpPct = Math.round((vipCurHp * 100) / vipMaxHp);
-  const vipCurExitMp =
-    exitDeadlineUrgent && directive.winMethod === 'exit' && vipCur && exitCoords.length > 0
-      ? computeExitMp(ai, vipCur.x, vipCur.y, ai.officers[ai.units[vipSlot].officer].cls, exitCoords)
-      : 999;
 
   const passingEntries: {
     cand: CandidatePlan;
@@ -4934,16 +6488,9 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   const rejectSummaries: string[] = [];
 
   const killableFoesNow = bs.enemies.filter((e) => !protectedSet.has(e.slot)).length;
-  const vipUnitNow = ai.units[vipSlot];
-  const vipExitMpNow =
-    vipUnitNow && vipUnitNow.status === Status.Field && exitCoords.length > 0
-      ? computeExitMp(ai, vipUnitNow.x, vipUnitNow.y, ai.officers[vipUnitNow.officer].cls, exitCoords)
-      : 999;
-  const vipMovNow =
-    vipUnitNow && vipUnitNow.status === Status.Field
-      ? Math.max(2, movePoints(ai.officers[vipUnitNow.officer], ai.items))
-      : 4;
-  const vipTurnsToExitNow = vipExitMpNow < 500 ? Math.ceil(vipExitMpNow / vipMovNow) : 99;
+  const vipExitMpNow = vipExitMpAtStart;
+  const vipMovNow = vipMovAtStart;
+  const vipTurnsToExitNow = vipTurnsToExitAtStart;
   const overwhelmedExitSurvival =
     exitCoords.length > 0 &&
     bs.enemies.length >= bs.ours.length * 2 &&
@@ -5032,15 +6579,29 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       survivalFallbacks.push({ cand, ver });
       continue;
     }
-    // Exit deadline check: VIP must strictly reduce exit MP AND keep exit mathematically reachable next turn!
-    if (exitDeadlineUrgent && directive.winMethod === 'exit' && vipCur && exitCoords.length > 0 && !ver.triggeredExit) {
+    // Exit deadline & anti-backtrack gate: when exit closeout clock is tight (exitDeadlineUrgent or
+    // CLOSEOUT with turnsToExit + 4 >= remTurns), VIP MUST strictly reduce enemy-aware exit MP and keep
+    // pure terrain exit reachable; even with a wider CLOSEOUT buffer (turnsToExit + 8 >= remTurns),
+    // forbid backtracking strictly away from the safe exit route!
+    if (directive.winMethod === 'exit' && vipCur && exitCoords.length > 0 && vipExitMpNow < 500 && !ver.triggeredExit) {
       const vipAct = cand.actions.find((a) => a.slot === vipSlot);
       if (vipAct) {
-        const nextMp = computeExitMp(ai, vipAct.destX, vipAct.destY, ai.officers[ai.units[vipSlot].officer].cls, exitCoords);
+        const nextPureMp = computeExitMp(ai, vipAct.destX, vipAct.destY, ai.officers[ai.units[vipSlot].officer].cls, exitCoords);
+        const nextNavMp = navExitMp(vipAct.destX, vipAct.destY);
         const breaksReachability =
-          remTurns >= 2 && vipTurnsToExitNow <= remTurns && nextMp < 500 && Math.ceil(nextMp / vipMovNow) > remTurns - 1;
-        if (nextMp >= vipCurExitMp || breaksReachability) {
+          remTurns >= 2 && vipTurnsToExitNow <= remTurns && nextPureMp < 500 && Math.ceil(nextPureMp / vipMovNow) > remTurns - 1;
+        if (exitCloseoutStrict && ((nextNavMp >= vipNavExitMpAtStart && nextPureMp >= vipExitMpNow) || breaksReachability)) {
           rejectSummaries.push(`${cand.name}:exitStall`);
+          continue;
+        }
+        if (
+          isCloseout &&
+          vipCurHpPct >= 45 &&
+          (!directive.forbidEarlyEnd || vipTurnsToExitNow + 8 >= remTurns) &&
+          nextNavMp > vipNavExitMpAtStart &&
+          nextPureMp >= vipExitMpNow
+        ) {
+          rejectSummaries.push(`${cand.name}:exitBacktrack`);
           continue;
         }
       }
@@ -5141,8 +6702,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         sc += Math.max(-10, Math.min(12, dBefore - dAfter)) * 8;
       }
       if (isCloseout && directive.winMethod === 'exit' && act.slot === vipSlot && exitCoords.length > 0) {
-        const dBefore = computeExitMp(ai, u.x, u.y, o.cls, exitCoords);
-        const dAfter = computeExitMp(ai, act.destX, act.destY, o.cls, exitCoords);
+        const dBefore = navExitMp(u.x, u.y);
+        const dAfter = navExitMp(act.destX, act.destY);
         sc += Math.max(-10, Math.min(15, dBefore - dAfter)) * 90;
       }
       if (
@@ -5205,6 +6766,39 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             }
           }
         }
+      } else if (!isCloseout && directive.phase === 'CLEAR_THREATS') {
+        const notMaxed = (allyPriorityWeight.get(act.slot) ?? 0) >= 0;
+        if (act.kind === DirectKind.Tactic && act.id >= 15) {
+          const mpCost = TACTIC_MP[act.id] ?? 8;
+          if (notMaxed) {
+            const isCoreOrBatt = o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY || o.cls === 15 || u.officer <= 2;
+            const isPre24 = (o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY) && o.level < 24;
+            const is12Exp = act.id >= 21 && act.id <= 29 && (o.cls === CLASS_BAND || o.cls === CLASS_SUPPLY);
+            sc += (isPre24 ? 42 : isCoreOrBatt ? 26 : 10) + (is12Exp ? 24 : 0) - (act.id >= 21 ? mpCost * 2.5 : 0);
+          } else if (act.id >= 21) {
+            sc -= 25;
+          }
+        }
+        if (o.cls === CLASS_BAND || (notMaxed && (o.cls === CLASS_SUPPLY || o.cls === 15))) {
+          let adjBands = 0;
+          let minBandD = 99;
+          for (const [os, [ox, oy]] of finalPosBySlot) {
+            if (os === act.slot) continue;
+            const ou = ai.units[os];
+            if (ou && ai.officers[ou.officer]?.cls === CLASS_BAND) {
+              const d = manhattan(act.destX, act.destY, ox, oy);
+              if (d === 1) adjBands++;
+              if (d < minBandD) minBandD = d;
+            }
+          }
+          if (o.cls === CLASS_BAND) {
+            if (adjBands > 0) sc += 135 * adjBands;
+            else if (minBandD < 99) sc -= Math.min(18, minBandD - 1) * 16;
+          } else if (notMaxed) {
+            if (adjBands > 0) sc += 75 * adjBands;
+            else if (minBandD < 99) sc -= Math.min(12, minBandD - 1) * 9;
+          }
+        }
       }
     }
 
@@ -5228,23 +6822,24 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
 
     // Closeout completion bonus (only when actually in closeout window!)
     if (isCloseout) {
-      if (directive.winMethod === 'exit' && ver.triggeredExit && (remTurns <= 1 || exitDeadlineUrgent || ver.expAvg >= 0)) {
-        sc += remTurns <= 1 ? 25000 : exitDeadlineUrgent ? 6000 : 800;
+      if (directive.winMethod === 'exit' && ver.triggeredExit && (remTurns <= 1 || exitDeadlineUrgent || !directive.forbidEarlyEnd || ver.expAvg >= 0)) {
+        sc += remTurns <= 1 ? 25000 : exitDeadlineUrgent || !directive.forbidEarlyEnd ? 6000 : 800;
       } else if (
         directive.winMethod === 'exit' &&
         !ver.triggeredExit &&
         exitCoords.length > 0 &&
         vipCur &&
-        vipExitMpNow < 500 &&
-        remTurns <= 10
+        vipExitMpNow < 500
       ) {
         const vipAct = cand.actions.find((a) => a.slot === vipSlot);
         if (vipAct) {
-          const nextMp = computeExitMp(ai, vipAct.destX, vipAct.destY, ai.officers[ai.units[vipSlot].officer].cls, exitCoords);
-          if (nextMp < vipExitMpNow) {
-            sc += (vipExitMpNow - nextMp) * 140;
+          const nextNavMp = navExitMp(vipAct.destX, vipAct.destY);
+          if (nextNavMp < vipNavExitMpAtStart) {
+            sc += Math.min(24, vipNavExitMpAtStart - nextNavMp) * 260;
+          } else if (nextNavMp === vipNavExitMpAtStart) {
+            sc -= 2200; // Never stall VIP in place during exit closeout!
           } else {
-            sc -= 1800; // Never stall VIP in place during exit closeout!
+            sc -= 3800; // Strongly forbid retreating away from the safe exit route!
           }
         }
       }
@@ -5341,6 +6936,17 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           }
         } else {
           totalScore += r5.killsAvg * 130 + (1 - r5.enemyHpRatioAvg) * 400 + r5.expGainAvg * 3.5;
+          if (!isCloseout && r5.vipDeadPct === 0 && r5.allyDeathsAvg === 0 && r5.vipMinHpPct >= 45) {
+            let safeTacticBonus = 0;
+            for (const a of entry.cand.actions) {
+              if (a.kind === DirectKind.Tactic && a.id >= 15 && (allyPriorityWeight.get(a.slot) ?? 0) >= 0) {
+                const ao = ai.officers[ai.units[a.slot].officer];
+                const is12 = a.id >= 21 && a.id <= 29 && (ao.cls === CLASS_BAND || ao.cls === CLASS_SUPPLY);
+                safeTacticBonus += is12 ? 120 : 80;
+              }
+            }
+            totalScore += safeTacticBonus;
+          }
           totalScore += (r5.duelPct / 100) * 450;
           if (isCloseout && entry.cand.name === 'EVADE-HEAL' && remTurns <= 10 && r5.wonPct === 0) {
             totalScore -= 900;
@@ -5531,7 +7137,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   // because an exit 6+ turns away has wonPct=0% over a 5-turn horizon and discarding it causes a stalling timeout loss!
   const is5tVipDead = Boolean(bestWin?.r5 && bestWin.r5.vipDeadPct > 0);
   const urgentCloseoutSprint = Boolean(
-    isCloseout && (exitDeadlineUrgent || duelDeadlineUrgent || remTurns <= 6),
+    isCloseout && (exitDeadlineUrgent || exitCloseoutStrict || duelDeadlineUrgent || remTurns <= 6),
   );
   const is5tHeuristicCollapse = Boolean(
     bestWin?.r5 &&
@@ -5550,26 +7156,37 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     const isHeavyOutnumberedClear =
       directive.phase === 'CLEAR_THREATS' && activeChargingFoes >= 6 && bs.enemies.length >= bs.ours.length + 6;
     const isFarmSnapOk = directive.phase === 'FARM_CLOCK' || directive.phase === 'HERD_SANDBAG';
+    const isCalmClearSnap = directive.phase === 'CLEAR_THREATS' && activeChargingFoes <= 6;
     const clearForwardGoal: [number, number] | undefined =
       !isFarmSnapOk && !isCloseout && focusCoords.length > 0 ? focusCoords[0] : undefined;
-    const tryUpgrade = (allowBandSnap: boolean, allowReorder: boolean, allowBandMagnet = allowBandSnap): boolean => {
-      if (isHeavyOutnumberedClear) return false;
+    const tryUpgrade = (
+      allowBandSnap: boolean,
+      allowReorder: boolean,
+      allowBandMagnet = allowBandSnap,
+      allowBandLinkup = false,
+    ): boolean => {
+      const canMoveOrReorder = !isHeavyOutnumberedClear;
+      const effBandSnap = !isCloseout && canMoveOrReorder && allowBandSnap;
+      const effBandMagnet = !isCloseout && canMoveOrReorder && allowBandMagnet;
+      const effBandLinkup = !isCloseout && allowBandLinkup;
+      const effReorder = canMoveOrReorder && allowReorder;
       const up = upgradePlanFreeCasts(ai, bestWin.cand.actions, {
         protectedSlots: protectedSet,
         exitSet,
         reservedTileKey: resKey,
-        allowBandSnap: !isCloseout && allowBandSnap,
-        allowBandMagnet: !isCloseout && allowBandMagnet,
-        allowMoveToCast: isFarmSnapOk && allowBandSnap,
-        allowReorder,
+        allowBandSnap: effBandSnap,
+        allowBandMagnet: effBandMagnet,
+        allowBandLinkup: effBandLinkup,
+        allowMoveToCast: (isFarmSnapOk || isCalmClearSnap) && effBandSnap,
+        allowReorder: effReorder,
         remTurns: isFarmSnapOk ? 0 : remTurns,
         forwardGoal: clearForwardGoal,
         prioritySlots: directive.killPrioritySlots,
-        preserveHealMp: directive.phase === 'CLEAR_THREATS' && activeChargingFoes >= 5,
-        skipPassiveEnemies: !directive.allowAmbush && !isCloseout,
+        preserveHealMp: directive.phase === 'CLEAR_THREATS' && activeChargingFoes >= 6,
+        skipPassiveEnemies: !directive.allowAmbush && !isCloseout && (intel?.ambushes?.length ?? 0) > 0,
         forbidConfuseSlots: farmNoConfuseSet,
       });
-      if (up.upgradedCount === 0 && up.bandSnaps === 0) return false;
+      if (up.upgradedCount === 0 && up.bandSnaps === 0 && up.mpSaved === 0) return false;
       const upVer = verifyFn(up.actions);
       const upAmbushOk = !upVer.triggeredAmbush || bestWin.ver.triggeredAmbush || directive.allowAmbush || isCloseout;
       const upProtOk = !upVer.killedEnemySlots.some((s: number) => protectedSet.has(s));
@@ -5584,19 +7201,24 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         upAmbushOk &&
         upProtOk &&
         upEndOk &&
-        (upVer.expAvg > bestWin.ver.expAvg || (up.bandSnaps > 0 && upVer.expAvg >= bestWin.ver.expAvg))
+        (upVer.expAvg > bestWin.ver.expAvg || ((up.bandSnaps > 0 || up.mpSaved > 0) && upVer.expAvg >= bestWin.ver.expAvg))
       ) {
         finalActions = up.actions;
         finalVer = upVer;
-        freeCastTag = ` [+${up.upgradedCount}cast${up.bandSnaps > 0 ? `,+${up.bandSnaps}snap` : ''}]`;
+        freeCastTag = ` [+${up.upgradedCount}cast${up.bandSnaps > 0 ? `,+${up.bandSnaps}snap` : ''}${up.mpSaved > 0 ? `,-${up.mpSaved}mp` : ''}]`;
         return true;
       }
       return false;
     };
-    const isCalmClearSnap = directive.phase === 'CLEAR_THREATS' && activeChargingFoes <= 2;
-    const allowMagnetNow = !isCloseout && (isFarmSnapOk || isCalmClearSnap || activeChargingFoes <= 4);
-    if (!tryUpgrade(!isCloseout && (isFarmSnapOk || isCalmClearSnap), true, allowMagnetNow)) {
-      tryUpgrade(false, false, false);
+    const isLockedPodCand = bestWin.cand.name === 'CLEAR-BATTERY' || bestWin.cand.name === 'FARM-POD';
+    const allowMagnetNow = !isCloseout && !isLockedPodCand && (isFarmSnapOk || isCalmClearSnap || activeChargingFoes <= 5);
+    const allowLinkupNow = !isCloseout && !isLockedPodCand && bs.ours.length >= 4;
+    if (isHeavyOutnumberedClear || isLockedPodCand) {
+      if (!tryUpgrade(false, false, false, allowLinkupNow)) {
+        tryUpgrade(false, false, false, false);
+      }
+    } else if (!tryUpgrade(!isCloseout && (isFarmSnapOk || isCalmClearSnap), true, allowMagnetNow, allowLinkupNow)) {
+      tryUpgrade(false, false, false, false);
     }
     const r5Tag = bestWin.r5
       ? ` [5T:vipMin=${bestWin.r5.vipMinHpPct}%,dead=${bestWin.r5.allyDeathsAvg.toFixed(1)},k=${bestWin.r5.killsAvg.toFixed(1)}${bestWin.r5.wonPct > 0 ? `,win=${bestWin.r5.wonPct}%` : ''}]`

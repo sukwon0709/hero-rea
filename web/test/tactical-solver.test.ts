@@ -10,6 +10,7 @@ import {
   Status,
   TERRAIN_FORTRESS,
   UNIT_SLOTS,
+  UnitFlag,
   type Officer,
   type UnitState,
 } from '../src/engine/battle/types';
@@ -20,6 +21,7 @@ import {
   evaluateDirectiveTransition,
   isChargingBossDangerous,
   parseStrategicDirective,
+  sanitizeWastefulSupportCasts,
   solveDirectiveTurn,
   upgradePlanFreeCasts,
   type FiveTurnRolloutMetrics,
@@ -3357,7 +3359,674 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
     expect(trans.directive.keepAliveSlots).toEqual([15]);
     expect(trans.directive.forbidEarlyEnd).toBe(true);
   });
+
+  it('sanitizeWastefulSupportCasts downgrades 40-MP #35 / 32-MP #32 / 14-MP #26 and upgrades Band #30->#21 (+12 EXP) while preserving urgent AoE saves', () => {
+    const { ai } = makeFixture();
+    for (let s = 0; s < UNIT_SLOTS; s++) ai.units[s].slot = s;
+    ai.learn = new Uint8Array(36 * 19).fill(99);
+    // Sorcerer (cls=15): learns #27@1, #30@18, #33@20, #34@30, #35@40
+    ai.learn[27 * 19 + 15] = 1;
+    ai.learn[30 * 19 + 15] = 18;
+    ai.learn[33 * 19 + 15] = 20;
+    ai.learn[34 * 19 + 15] = 30;
+    ai.learn[35 * 19 + 15] = 40;
+    // Band (cls=12): learns #21@1, #22@8, #23@16, #30@24, #32@40
+    ai.learn[21 * 19 + 12] = 1;
+    ai.learn[22 * 19 + 12] = 8;
+    ai.learn[23 * 19 + 12] = 16;
+    ai.learn[30 * 19 + 12] = 24;
+    ai.learn[32 * 19 + 12] = 40;
+    // Supply (cls=18): learns #24@1, #25@8, #26@16, #33@24
+    ai.learn[24 * 19 + 18] = 1;
+    ai.learn[25 * 19 + 18] = 8;
+    ai.learn[26 * 19 + 18] = 16;
+    ai.learn[33 * 19 + 18] = 24;
+
+    // s0: healthy VIP@(2,2) slightly scratched (HP 90%, morale 92); s1: Sorc@(3,2); s2: Band@(2,3); s3: Supply@(3,3)
+    ai.officers[0] = makeOfficer(45, 900, 80, 80, 80, 0);
+    ai.officers[0].hp = Math.floor(maxHp(ai.officers[0]) * 0.9);
+    ai.units[0].morale = 92;
+    ai.officers[1] = makeOfficer(45, 900, 50, 95, 70, 15);
+    ai.officers[1].hp = maxHp(ai.officers[1]);
+    ai.units[1].mp = 100;
+    ai.officers[2] = makeOfficer(45, 900, 50, 80, 60, 12);
+    ai.officers[2].hp = maxHp(ai.officers[2]);
+    ai.units[2].mp = 100;
+    ai.units[3] = { ...ai.units[2], slot: 3, officer: 3, x: 3, y: 3, status: Status.Field, mp: 100, morale: 100, flags: 0 };
+    ai.officers[3] = makeOfficer(45, 900, 50, 80, 60, 18);
+    ai.officers[3].hp = maxHp(ai.officers[3]);
+    rebuildUnitMap(ai);
+
+    // Wasteful casts: Band casts 32-MP #32 (s0 morale=92 in 3x3!), Supply casts 14-MP #26 on s0, Sorc casts 40-MP #35 (no urgent HP!)
+    const wasteful: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Tactic, id: 32, target: NONE, text: '광역#32' },
+      { slot: 3, destX: 3, destY: 3, kind: DirectKind.Tactic, id: 26, target: 0, text: '지원#26 → 유비' },
+      { slot: 1, destX: 3, destY: 2, kind: DirectKind.Tactic, id: 35, target: NONE, text: '광역지원#35' },
+    ];
+    const san = sanitizeWastefulSupportCasts(ai, wasteful, { remTurns: 25 });
+    // Band #32 (32MP, +8 EXP) -> #21 (4MP, +12 EXP!) on s0: saves 28 MP & GAINS +4 EXP!
+    expect(san.actions.find((a) => a.slot === 2)?.id).toBe(21);
+    // Supply #26 (14MP) -> #24 (6MP) on s0: saves 8 MP!
+    expect(san.actions.find((a) => a.slot === 3)?.id).toBe(24);
+    // Sorc #35 (40MP) -> #30 (16MP) or #27 (12MP): saves >= 24 MP!
+    expect([27, 30]).toContain(san.actions.find((a) => a.slot === 1)?.id);
+    expect(san.mpSaved).toBeGreaterThanOrEqual(60);
+
+    // Urgent multi-ally HP inside 3x3: #35 (40MP) safely downgrades to #33 (24MP, saves 16MP) while still healing everyone!
+    ai.officers[0].hp = Math.floor(maxHp(ai.officers[0]) * 0.4);
+    ai.officers[2].hp = Math.floor(maxHp(ai.officers[2]) * 0.4);
+    const sanUrg3x3 = sanitizeWastefulSupportCasts(
+      ai,
+      [{ slot: 1, destX: 3, destY: 2, kind: DirectKind.Tactic, id: 35, target: NONE, text: '광역지원#35' }],
+      { remTurns: 25 },
+    );
+    expect(sanUrg3x3.actions[0].id).toBe(33);
+    expect(sanUrg3x3.mpSaved).toBe(16);
+
+    // Urgent multi-ally HP outside 3x3: MUST preserve #35!
+    ai.units[2].x = 5;
+    ai.units[2].y = 2; // distance 2 from Sorc@(3,2) -> outside 3x3!
+    rebuildUnitMap(ai);
+    const urgent: DirectAction[] = [
+      { slot: 1, destX: 3, destY: 2, kind: DirectKind.Tactic, id: 35, target: NONE, text: '광역지원#35' },
+    ];
+    const sanUrg = sanitizeWastefulSupportCasts(ai, urgent, { remTurns: 25 });
+    expect(sanUrg.actions[0].id).toBe(35);
+    expect(sanUrg.mpSaved).toBe(0);
+  });
+
+  it('CLOSEOUT (exit) forbids VIP backtracking/stalling even when exitDeadlineUrgent toggles off or remTurns > 10', () => {
+    const { ai, bs } = makeFixture();
+    // Scenario: VIP s0@(4,2) with mov=4, exit at (19,2) (~15 MP -> 4 turns away).
+    // Turn 24/30 (remTurns=6): exitDeadlineUrgent=false (since 4+2 <= 6), yet turnsToExit+4 >= remTurns!
+    bs.turn = 24;
+    bs.turnLimit = 30;
+    ai.units[0].x = 4;
+    ai.units[0].y = 2;
+    ai.units[1].status = Status.Absent;
+    ai.units[2].status = Status.Absent;
+    bs.ours = bs.ours.filter((u) => u.slot === 0);
+    bs.ours[0].x = 4;
+    bs.ours[0].y = 2;
+    rebuildUnitMap(ai);
+
+    const exitCoords: [number, number][] = [[19, 2]];
+    const dir: StrategicDirective = {
+      phase: 'CLOSEOUT',
+      summary: 'Auto-Closeout (exit survival pivot)',
+      focusTargets: [],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0],
+      forbidEarlyEnd: false,
+      allowAmbush: true,
+      collectTreasures: false,
+      saveConsumables: false,
+      winMethod: 'exit',
+      closeoutTurn: 24,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [
+        0,
+        [
+          {
+            id: 's0_back',
+            action: { slot: 0, destX: 1, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '후퇴 (1,2)' },
+            desc: 'MOVE (1,2) thr=0',
+            tags: [],
+            scoreHint: 500,
+          },
+          {
+            id: 's0_stay',
+            action: { slot: 0, destX: 4, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기 (4,2)' },
+            desc: 'WAIT (4,2) thr=0',
+            tags: [],
+            scoreHint: 450,
+          },
+          {
+            id: 's0_fwd',
+            action: { slot: 0, destX: 7, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '전진 (7,2)' },
+            desc: 'MOVE (7,2) thr=20',
+            tags: [],
+            scoreHint: 100,
+          },
+        ],
+      ],
+    ]);
+
+    const resTight = solveDirectiveTurn({
+      directive: dir,
+      bs,
+      ai,
+      activeSlots: [0],
+      menus,
+      intel: null,
+      rustActions: [menus.get(0)![0].action], // Rust baseline tries backtracking to (1,2) with higher EXP!
+      bossSlot: NONE,
+      vipSlot: 0,
+      exitCoords,
+      exitBonus: 100,
+      combatBonus: 50,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      priorityOfficers: [0],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: (_ai, x, y) => Math.abs(19 - x) + Math.abs(2 - y),
+      verifyFn: (acts) =>
+        mockVerifyOk({
+          expAvg: acts[0]?.destX === 1 ? 24 : 0,
+          vipWorstHp: acts[0]?.destX === 7 ? 380 : 400,
+          vipWorstHpPct: acts[0]?.destX === 7 ? 95 : 100,
+        }),
+    });
+    expect(resTight.solved).toBe(true);
+    expect(resTight.actions[0].destX).toBe(7);
+
+    // Also verify early survival pivot (Turn 17/30, remTurns=13 > 10) still advances forward instead of stalling!
+    bs.turn = 17;
+    const resEarly = solveDirectiveTurn({
+      directive: dir,
+      bs,
+      ai,
+      activeSlots: [0],
+      menus,
+      intel: null,
+      rustActions: [menus.get(0)![1].action],
+      bossSlot: NONE,
+      vipSlot: 0,
+      exitCoords,
+      exitBonus: 100,
+      combatBonus: 50,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      priorityOfficers: [0],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: (_ai, x, y) => Math.abs(19 - x) + Math.abs(2 - y),
+      verifyFn: () => mockVerifyOk({ expAvg: 0, vipWorstHp: 390, vipWorstHpPct: 97 }),
+    });
+    expect(resEarly.solved).toBe(true);
+    expect(resEarly.actions[0].destX).toBe(7);
+  });
+
+  it('upgradePlanFreeCasts orders Band/Supply first even on pure-Wait turns and unlocks linked #30, solo Sorcerer #30, and Bandit full-map #16', () => {
+    const { ai } = makeFixture();
+    // s0: 유비 (cls=1, learns #21/+8 EXP), s1: Band (cls=12), s2: Band #2 (cls=12), s3: Sorcerer (cls=15), s4: Bandit (cls=13, learns #16)
+    const sorcOffIdx = ai.officers.length;
+    const banditOffIdx = sorcOffIdx + 1;
+    ai.officers[0] = makeOfficer(30, maxHp(makeOfficer(30, 100, 80, 80, 80, 1)) - 10, 80, 80, 80, 1);
+    ai.officers[1] = makeOfficer(30, maxHp(makeOfficer(30, 100, 50, 85, 70, 12)), 50, 85, 70, 12);
+    ai.officers[2] = makeOfficer(28, maxHp(makeOfficer(28, 100, 50, 85, 70, 12)), 50, 85, 70, 12);
+    ai.officers.push(makeOfficer(35, maxHp(makeOfficer(35, 100, 50, 98, 70, 15)), 50, 98, 70, 15));
+    ai.officers.push(makeOfficer(30, maxHp(makeOfficer(30, 100, 80, 70, 70, 13)), 80, 70, 70, 13));
+    const learn = new Uint8Array(36 * 19).fill(99);
+    learn[21 * 19 + 1] = 24;
+    learn[21 * 19 + 12] = 1;
+    learn[30 * 19 + 12] = 18;
+    learn[30 * 19 + 15] = 18;
+    learn[16 * 19 + 13] = 24;
+    (ai as unknown as { learn: Uint8Array }).learn = learn;
+
+    // Valid in-bounds coordinates on 8x6 fixture map (peaks on x=4, y=0..3)
+    ai.units[0] = { ...ai.units[0], officer: 0, status: Status.Field, x: 0, y: 4, mp: 30, morale: 90, flags: 0 };
+    ai.units[1] = { ...ai.units[1], officer: 1, status: Status.Field, x: 1, y: 4, mp: 20, morale: 100, flags: 0 };
+    ai.units[2] = { ...ai.units[2], officer: 2, status: Status.Field, x: 1, y: 5, mp: 20, morale: 100, flags: 0 };
+    ai.units[3] = { ...ai.units[1], officer: sorcOffIdx, status: Status.Field, x: 7, y: 0, mp: 40, morale: 100, flags: 0 };
+    ai.units[4] = { ...ai.units[1], officer: banditOffIdx, status: Status.Field, x: 5, y: 4, mp: 40, morale: 100, flags: 0 };
+    ai.units[PLAYER_SLOTS].status = Status.Field;
+    ai.units[PLAYER_SLOTS].x = 7;
+    ai.units[PLAYER_SLOTS].y = 5;
+    ai.units[PLAYER_SLOTS].mode = AiMode.Charge;
+    ai.units[PLAYER_SLOTS + 1].status = Status.Absent;
+    ai.units[PLAYER_SLOTS + 2].status = Status.Absent;
+    for (let s = 0; s < UNIT_SLOTS; s++) ai.units[s].slot = s;
+    rebuildUnitMap(ai);
+
+    // Pure-Wait turn (nonWaits.length === 0!): s0 is listed FIRST, before Band s1 & s2!
+    const pureWaits: DirectAction[] = [
+      { slot: 0, destX: 0, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 1, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 2, destX: 1, destY: 5, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 3, destX: 7, destY: 0, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 4, destX: 5, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+    const up = upgradePlanFreeCasts(ai, pureWaits, {
+      protectedSlots: new Set(),
+      exitSet: new Set(),
+      allowReorder: true,
+      allowBandSnap: false,
+      allowBandMagnet: false,
+      allowMoveToCast: false,
+      remTurns: 25,
+      preserveHealMp: true,
+    });
+    const actS1 = up.actions.find((a) => a.slot === 1)!;
+    const actS2 = up.actions.find((a) => a.slot === 2)!;
+    const actS3 = up.actions.find((a) => a.slot === 3)!;
+    const actS4 = up.actions.find((a) => a.slot === 4)!;
+    // Band s1 MUST act before s0 and claim the 4-MP #21 (+12 EXP) morale scratch!
+    expect(up.actions.findIndex((a) => a.slot === 1)).toBeLessThan(up.actions.findIndex((a) => a.slot === 0));
+    expect(actS1.kind).toBe(DirectKind.Tactic);
+    expect(actS1.id).toBe(21);
+    // Linked Band s2 (mp=20, adjacent to s1) MUST fire #30 even under preserveHealMp=true!
+    expect(actS2.kind).toBe(DirectKind.Tactic);
+    expect(actS2.id).toBe(30);
+    // Solo Sorcerer s3 (mp=40) MUST fire #30 (+8 EXP) instead of WAIT!
+    expect(actS3.kind).toBe(DirectKind.Tactic);
+    expect(actS3.id).toBe(30);
+    // Bandit s4 (cls=13, no #30, enemy at radius-3 (7,5)) MUST fire #16 (+8 EXP) instead of WAIT!
+    expect(actS4.kind).toBe(DirectKind.Tactic);
+    expect(actS4.id).toBe(16);
+  });
+
+  it('isChargingBossDangerous protects a Confused charging boss so it is never killed early during farming', () => {
+    const { ai, bs } = makeFixture();
+    const bossSlot = PLAYER_SLOTS;
+    ai.units[bossSlot].mode = AiMode.AttackNearest;
+    ai.units[bossSlot].flags |= UnitFlag.Confused;
+    ai.units[bossSlot].x = 4;
+    ai.units[bossSlot].y = 2;
+    ai.officers[ai.units[bossSlot].officer] = makeOfficer(50, 2000, 99, 70, 95, 6);
+    expect(isChargingBossDangerous(bs, ai, null, bossSlot, 'boss')).toBe(false);
+  });
+
+  it('upgradePlanFreeCasts hands over non-emergency fighter heals to <Lv.99 Band/Supply (+12 EXP) while preserving emergency heals', () => {
+    const { ai } = makeFixture();
+    // s0: 유비 (cls=1, learns #24 & #15), s1: Supply (cls=18, learns #24/+12 EXP & #33), s2: mildly scratched ally (85% HP)
+    ai.officers[0] = makeOfficer(30, maxHp(makeOfficer(30, 100, 80, 80, 80, 1)), 80, 80, 80, 1);
+    ai.officers[1] = makeOfficer(30, maxHp(makeOfficer(30, 100, 50, 85, 70, 18)), 50, 85, 70, 18);
+    const s2Max = maxHp(makeOfficer(30, 100, 90, 60, 85, 6));
+    ai.officers[2] = makeOfficer(30, Math.floor(s2Max * 0.85), 90, 60, 85, 6);
+    const learn = new Uint8Array(36 * 19).fill(99);
+    learn[24 * 19 + 1] = 28;
+    learn[15 * 19 + 1] = 12;
+    learn[24 * 19 + 18] = 1;
+    learn[33 * 19 + 18] = 24;
+    (ai as unknown as { learn: Uint8Array }).learn = learn;
+
+    ai.units[0] = { ...ai.units[0], officer: 0, status: Status.Field, x: 1, y: 4, mp: 30, morale: 100, flags: 0 };
+    ai.units[1] = { ...ai.units[1], officer: 1, status: Status.Field, x: 2, y: 4, mp: 30, morale: 100, flags: 0 };
+    ai.units[2] = { ...ai.units[2], officer: 2, status: Status.Field, x: 1, y: 5, mp: 0, morale: 100, flags: 0 };
+    ai.units[PLAYER_SLOTS].status = Status.Field;
+    ai.units[PLAYER_SLOTS].x = 0;
+    ai.units[PLAYER_SLOTS].y = 4;
+    ai.units[PLAYER_SLOTS].mode = AiMode.Charge;
+    ai.units[PLAYER_SLOTS + 1].status = Status.Absent;
+    ai.units[PLAYER_SLOTS + 2].status = Status.Absent;
+    for (let s = 0; s < UNIT_SLOTS; s++) ai.units[s].slot = s;
+    rebuildUnitMap(ai);
+
+    // Rust proposed non-emergency s0 #24 -> s2 (+8 EXP) while Supply s1 was Wait (0 EXP)!
+    const nonUrgentActs: DirectAction[] = [
+      { slot: 0, destX: 1, destY: 4, kind: DirectKind.Tactic, id: 24, target: 2, text: '지원#24 → s2' },
+      { slot: 1, destX: 2, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 2, destX: 1, destY: 5, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+    const up = upgradePlanFreeCasts(ai, nonUrgentActs, {
+      protectedSlots: new Set(),
+      exitSet: new Set(),
+      allowReorder: true,
+      allowBandSnap: false,
+      allowBandMagnet: false,
+      allowMoveToCast: false,
+      remTurns: 20,
+    });
+    const s1Act = up.actions.find((a) => a.slot === 1)!;
+    const s0Act = up.actions.find((a) => a.slot === 0)!;
+    // Supply s1 MUST claim #24 -> s2 (+12 EXP), and s0 upgrades to #15 confuse (+8 EXP)!
+    expect(s1Act.kind).toBe(DirectKind.Tactic);
+    expect(s1Act.id).toBe(24);
+    expect(s1Act.target).toBe(2);
+    expect(s0Act.kind).toBe(DirectKind.Tactic);
+    expect(s0Act.id).toBe(15);
+
+    // Emergency guard: if s2 is critically hurt (<62% HP), s0's emergency #24 heal MUST NEVER be demoted!
+    ai.officers[2].hp = Math.floor(s2Max * 0.4);
+    const upUrg = upgradePlanFreeCasts(ai, nonUrgentActs, {
+      protectedSlots: new Set(),
+      exitSet: new Set(),
+      allowReorder: true,
+      allowBandSnap: false,
+      allowBandMagnet: false,
+      allowMoveToCast: false,
+      remTurns: 20,
+    });
+    expect(upUrg.actions.find((a) => a.slot === 0)?.id).toBe(24);
+  });
+
+  it('evaluateDirectiveTransition enters FARM_CLOCK against passive HOLD garrison with ample clock margin and exits if guards wake up', () => {
+    const { ai, bs } = makeFixture();
+    // 5 healthy allies including Band (cls=12) + Supply (cls=18) facing 3 passive HOLD enemies (boss s15 + 2 guards) at T12/40!
+    bs.turn = 12;
+    bs.turnLimit = 40;
+    const bandOff = ai.officers.length;
+    const supOff = bandOff + 1;
+    ai.officers.push(makeOfficer(35, maxHp(makeOfficer(35, 100, 50, 85, 70, 12)), 50, 85, 70, 12));
+    ai.officers.push(makeOfficer(35, maxHp(makeOfficer(35, 100, 50, 85, 70, 18)), 50, 85, 70, 18));
+    ai.officers[0] = makeOfficer(35, maxHp(makeOfficer(35, 100, 80, 80, 80, 2)), 80, 80, 80, 2);
+    ai.officers[1] = makeOfficer(35, maxHp(makeOfficer(35, 100, 95, 70, 90, 8)), 95, 70, 90, 8);
+    ai.officers[2] = makeOfficer(35, maxHp(makeOfficer(35, 100, 92, 60, 85, 8)), 92, 60, 85, 8);
+    ai.units[3] = { ...ai.units[0], officer: bandOff, status: Status.Field, x: 1, y: 4, mp: 60, morale: 100, flags: 0 };
+    ai.units[4] = { ...ai.units[0], officer: supOff, status: Status.Field, x: 2, y: 4, mp: 60, morale: 100, flags: 0 };
+    ai.units[15].mode = AiMode.Hold;
+    ai.units[16].mode = AiMode.Hold;
+    ai.units[17].mode = AiMode.Hold;
+    for (let s = 0; s < UNIT_SLOTS; s++) ai.units[s].slot = s;
+    rebuildUnitMap(ai);
+
+    bs.ours = [0, 1, 2, 3, 4].map((slot) => {
+      const u = ai.units[slot];
+      const o = ai.officers[u.officer];
+      return {
+        slot,
+        officer: u.officer,
+        name: `a${slot}`,
+        cls: o.cls,
+        level: o.level,
+        exp: 0,
+        troops: o.hp,
+        maxTroops: maxHp(o),
+        x: u.x,
+        y: u.y,
+        acted: false,
+        morale: u.morale,
+        status: u.status,
+        side: 'ally' as const,
+      };
+    });
+    ai.learn = new Uint8Array(36 * 19).fill(99);
+    ai.learn[21 * 19 + 12] = 1;
+    ai.learn[30 * 19 + 12] = 24;
+    ai.learn[24 * 19 + 18] = 1;
+    ai.learn[33 * 19 + 18] = 24;
+    const dir = buildDefaultDirective(bs, ai, null, 15, 0, 50, 50);
+
+    // Guard A: Pre-Lv24 supports (no #30/#33 known) MUST NOT enter 1B-passive FARM_CLOCK (would stall at +0 EXP/turn!)
+    ai.officers[bandOff].level = 15;
+    ai.officers[supOff].level = 17;
+    bs.ours[3].level = 15;
+    bs.ours[4].level = 17;
+    const evPre24 = evaluateDirectiveTransition(dir, [], bs, ai, null, 15, 50, 50);
+    expect(evPre24.directive.phase).toBe('CLEAR_THREATS');
+    ai.officers[bandOff].level = 35;
+    ai.officers[supOff].level = 35;
+    bs.ours[3].level = 35;
+    bs.ours[4].level = 35;
+
+    // Guard B: Live AI-controlled allied NPC (e.g. slot 7 not in bs.ours) MUST block 1B-passive so NPCs can't steal kills/boss!
+    ai.units[7] = { ...ai.units[0], slot: 7, status: Status.Field, x: 5, y: 5, mp: 0, morale: 100, flags: 0 };
+    rebuildUnitMap(ai);
+    const evNpc = evaluateDirectiveTransition(dir, [], bs, ai, null, 15, 50, 50);
+    expect(evNpc.directive.phase).toBe('CLEAR_THREATS');
+    ai.units[7].status = Status.Absent;
+    rebuildUnitMap(ai);
+
+    // Active case: >=2 #30/#33 supports + Band + 0 allied NPCs enters FARM_CLOCK cleanly!
+    const ev = evaluateDirectiveTransition(dir, [], bs, ai, null, 15, 50, 50);
+    expect(ev.directive.phase).toBe('FARM_CLOCK');
+    expect(ev.directive.keepAliveSlots).toContain(15);
+
+    // If >=2 guards wake up and switch to Charge/AttackNearest during FARM_CLOCK, MUST immediately exit to CLEAR_THREATS!
+    ai.units[15].mode = AiMode.Charge;
+    ai.units[16].mode = AiMode.Charge;
+    ai.units[17].mode = AiMode.Charge;
+    const evWake = evaluateDirectiveTransition(ev.directive, [], bs, ai, null, 15, 50, 50);
+    expect(evWake.directive.phase).toBe('CLEAR_THREATS');
+  });
+
+  it('Round 8 Conservation-of-MP protects Supply #24 (+12 EXP) reserve under 1-Band (adjBandMp<6) while firing #33 freely under Dual-Band (adjBandMp>=6) or true surplus', () => {
+    const { ai } = makeFixture();
+    ai.learn = new Uint8Array(36 * 19).fill(99);
+    ai.learn[21 * 19 + 12] = 1;
+    ai.learn[30 * 19 + 12] = 24;
+    ai.learn[24 * 19 + 18] = 1;
+    ai.learn[33 * 19 + 18] = 24;
+
+    // Lv.40 Supply (maxMp = trunc(80*50*5/200) = 100) + Lv.35 Band #1 (adjBandMp=4) + Lv.35 Band #2 (adjBandMp=4 -> total 8!)
+    const supOff = ai.officers.length;
+    const b1Off = supOff + 1;
+    const b2Off = supOff + 2;
+    ai.officers.push(makeOfficer(40, maxHp(makeOfficer(40, 100, 50, 80, 60, 18)), 50, 80, 60, 18));
+    ai.officers.push(makeOfficer(35, maxHp(makeOfficer(35, 100, 50, 80, 60, 12)), 50, 80, 60, 12));
+    ai.officers.push(makeOfficer(35, maxHp(makeOfficer(35, 100, 50, 80, 60, 12)), 50, 80, 60, 12));
+    ai.units[0] = { ...ai.units[0], officer: supOff, status: Status.Field, x: 1, y: 4, mp: 45, morale: 100, flags: 0 };
+    ai.units[1] = { ...ai.units[0], officer: b1Off, status: Status.Field, x: 2, y: 4, mp: 45, morale: 100, flags: 0 };
+    ai.units[2].status = Status.Absent;
+    for (let s = 0; s < UNIT_SLOTS; s++) ai.units[s].slot = s;
+    rebuildUnitMap(ai);
+
+    // Case A: Only 1 Lv.35 Band adjacent (adjBandMp=4 < 6), Supply has 45 MP at remTurns=30 -> MUST conserve MP for 6-MP #24 (+12 EXP), NOT burn 24-MP #33!
+    const up1Band = upgradePlanFreeCasts(
+      ai,
+      [
+        { slot: 0, destX: 1, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 1, destX: 2, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      ],
+      { protectedSlots: new Set(), exitSet: new Set(), allowBandSnap: false, allowBandMagnet: false, allowMoveToCast: false, remTurns: 30 },
+    );
+    expect(up1Band.actions.find((a) => a.slot === 0)?.kind).toBe(DirectKind.Wait);
+
+    // Case B: True surplus (95 MP) under 1 Band -> casts #33 cleanly while staying well above reserve!
+    ai.units[0].mp = 95;
+    const upSurplus = upgradePlanFreeCasts(
+      ai,
+      [
+        { slot: 0, destX: 1, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 1, destX: 2, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      ],
+      { protectedSlots: new Set(), exitSet: new Set(), allowBandSnap: false, allowBandMagnet: false, allowMoveToCast: false, remTurns: 30 },
+    );
+    expect(upSurplus.actions.find((a) => a.slot === 0)?.id).toBe(33);
+
+    // Case C: Docked between 2 Bands (adjBandMp = 4 + 4 = 8 >= 6!) even at 32 MP -> casts #33 freely (retaining 6-MP #24 floor)!
+    ai.units[0].mp = 32;
+    ai.units[2] = { ...ai.units[0], slot: 2, officer: b2Off, status: Status.Field, x: 1, y: 5, mp: 45, morale: 100, flags: 0 };
+    rebuildUnitMap(ai);
+    const upDual = upgradePlanFreeCasts(
+      ai,
+      [
+        { slot: 0, destX: 1, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 1, destX: 2, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 2, destX: 1, destY: 5, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      ],
+      { protectedSlots: new Set(), exitSet: new Set(), allowBandSnap: false, allowBandMagnet: false, allowMoveToCast: false, remTurns: 30 },
+    );
+    expect(upDual.actions.find((a) => a.slot === 0)?.id).toBe(33);
+  });
+
+  it('Round 8 survival-exit CLOSEOUT (!forbidEarlyEnd) forbids VIP backtracking even with 45+ turns remaining (e.g. Maicheng T5/50)', () => {
+    const { ai, bs } = makeFixture();
+    bs.turn = 5;
+    bs.turnLimit = 50;
+    ai.units[0].x = 4;
+    ai.units[0].y = 2;
+    ai.units[1].status = Status.Absent;
+    ai.units[2].status = Status.Absent;
+    bs.ours = bs.ours.filter((u) => u.slot === 0);
+    bs.ours[0].x = 4;
+    bs.ours[0].y = 2;
+    rebuildUnitMap(ai);
+
+    const exitCoords: [number, number][] = [[19, 2]];
+    const dir: StrategicDirective = {
+      phase: 'CLOSEOUT',
+      summary: 'Auto-Closeout (exit survival pivot: 4 vs 16, T5/50)',
+      focusTargets: [],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0],
+      forbidEarlyEnd: false,
+      allowAmbush: true,
+      collectTreasures: false,
+      saveConsumables: false,
+      winMethod: 'exit',
+      closeoutTurn: 5,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [
+        0,
+        [
+          {
+            id: 's0_back',
+            action: { slot: 0, destX: 1, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '후퇴 (1,2)' },
+            desc: 'MOVE (1,2) thr=0',
+            tags: [],
+            scoreHint: 900,
+          },
+          {
+            id: 's0_fwd',
+            action: { slot: 0, destX: 7, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '전진 (7,2)' },
+            desc: 'MOVE (7,2) thr=10',
+            tags: [],
+            scoreHint: 100,
+          },
+        ],
+      ],
+    ]);
+    const res = solveDirectiveTurn({
+      directive: dir,
+      bs,
+      ai,
+      activeSlots: [0],
+      menus,
+      intel: null,
+      rustActions: [menus.get(0)![0].action],
+      bossSlot: NONE,
+      vipSlot: 0,
+      exitCoords,
+      exitBonus: 100,
+      combatBonus: 50,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      priorityOfficers: [0],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: (_ai, x, y) => Math.abs(19 - x) + Math.abs(2 - y),
+      verifyFn: (acts) =>
+        mockVerifyOk({
+          expAvg: acts[0]?.destX === 1 ? 30 : 0,
+          vipWorstHp: acts[0]?.destX === 7 ? 380 : 400,
+          vipWorstHpPct: acts[0]?.destX === 7 ? 95 : 100,
+        }),
+    });
+    expect(res.solved).toBe(true);
+    expect(res.actions[0].destX).toBe(7);
+  });
+
+  it('Round 9 Zombie unit (morale=0 && !Confused) unlocks infinite #18 (+8 EXP) while blocking lethal #15/#16 Confuse on protected morale=0 targets', () => {
+    const { ai } = makeFixture();
+    for (let s = 0; s < UNIT_SLOTS; s++) ai.units[s].slot = s;
+    ai.learn = new Uint8Array(36 * 19).fill(99);
+    ai.learn[15 * 19 + 0] = 1; // #15 confuse
+    ai.learn[18 * 19 + 0] = 1; // #18 morale-drop
+    ai.officers[0] = makeOfficer(25, maxHp(makeOfficer(25, 100, 80, 80, 80, 0)), 80, 80, 80, 0);
+    ai.units[0] = { ...ai.units[0], slot: 0, officer: 0, status: Status.Field, x: 2, y: 4, mp: 40, morale: 100, flags: 0 };
+    ai.units[1].status = Status.Absent;
+    ai.units[2].status = Status.Absent;
+    // Protected Zombie sandbag on open plains (3,4): morale=0, NOT confused!
+    ai.units[15].status = Status.Field;
+    ai.units[15].slot = 15;
+    ai.units[15].x = 3;
+    ai.units[15].y = 4;
+    ai.units[15].morale = 0;
+    ai.units[15].flags = 0;
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    rebuildUnitMap(ai);
+
+    // Case A: #18 MUST unlock on protected Zombie (morale=0 && !Confused) for +8 EXP without confusing or routing!
+    const upZombie = upgradePlanFreeCasts(
+      ai,
+      [{ slot: 0, destX: 2, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }],
+      { protectedSlots: new Set([15]), exitSet: new Set(), allowBandSnap: false, allowBandMagnet: false, allowMoveToCast: false },
+    );
+    expect(upZombie.actions[0].kind).toBe(DirectKind.Tactic);
+    expect(upZombie.actions[0].id).toBe(18);
+    expect(upZombie.actions[0].target).toBe(15);
+
+    // Case B: If caster ONLY knows #15 (Confuse), MUST NOT cast #15 on protected morale=0 target (would trigger mustLeave!)
+    ai.learn[18 * 19 + 0] = 99;
+    const upNoConfuse = upgradePlanFreeCasts(
+      ai,
+      [{ slot: 0, destX: 2, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }],
+      { protectedSlots: new Set([15]), exitSet: new Set(), allowBandSnap: false, allowBandMagnet: false, allowMoveToCast: false },
+    );
+    expect(upNoConfuse.actions[0].kind).toBe(DirectKind.Wait);
+
+    // Case C: Non-Zombie low morale (morale=20) on protected target MUST still block #18!
+    ai.learn[15 * 19 + 0] = 99;
+    ai.learn[18 * 19 + 0] = 1;
+    ai.units[15].morale = 20;
+    const upLowMor = upgradePlanFreeCasts(
+      ai,
+      [{ slot: 0, destX: 2, destY: 4, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }],
+      { protectedSlots: new Set([15]), exitSet: new Set(), allowBandSnap: false, allowBandMagnet: false, allowMoveToCast: false },
+    );
+    expect(upLowMor.actions[0].kind).toBe(DirectKind.Wait);
+  });
+
+  it('Round 9 Phase B0 Reachable 0-Threat Target-Locked Swap steps an idle Supply onto a 0-threat tile to claim +12 EXP #24 on exact target', () => {
+    const { ai } = makeFixture();
+    ai.learn = new Uint8Array(36 * 19).fill(99);
+    ai.learn[24 * 19 + 0] = 1; // Fighter knows #24 (+8 EXP)
+    ai.learn[24 * 19 + 18] = 1; // Supply knows #24 (+12 EXP)
+    ai.learn[25 * 19 + 18] = 10;
+
+    // s0: scratched ally at (2,3) at 88% HP (mild scratch >= 78%)
+    const o0 = makeOfficer(30, 1000, 80, 80, 80, 0);
+    o0.hp = Math.floor(maxHp(o0) * 0.88);
+    ai.officers[0] = o0;
+    // s1: Fighter proposing #24 on s0 from (2,2)
+    ai.officers[1] = makeOfficer(30, maxHp(makeOfficer(30, 100, 80, 80, 80, 0)), 80, 80, 80, 0);
+    // s2: Wait-ing Supply at (5,3) — out of in-place 3x3 range of s0@(2,3), but can step to (3,3) safely (0-threat)!
+    ai.officers[2] = makeOfficer(30, maxHp(makeOfficer(30, 100, 50, 85, 70, 18)), 50, 85, 70, 18);
+
+    ai.units[0] = { ...ai.units[0], slot: 0, officer: 0, status: Status.Field, x: 2, y: 3, mp: 40, morale: 100, flags: 0 };
+    ai.units[1] = { ...ai.units[1], slot: 1, officer: 1, status: Status.Field, x: 2, y: 2, mp: 40, morale: 100, flags: 0 };
+    ai.units[2] = { ...ai.units[2], slot: 2, officer: 2, status: Status.Field, x: 5, y: 3, mp: 40, morale: 100, flags: 0 };
+    // Keep enemy far away at (15,10) so (3,3) is strictly 0-threat
+    ai.units[15].x = 15;
+    ai.units[15].y = 10;
+    ai.units[16].status = Status.Absent;
+    ai.units[17].status = Status.Absent;
+    rebuildUnitMap(ai);
+
+    const res = upgradePlanFreeCasts(
+      ai,
+      [
+        { slot: 0, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 1, destX: 2, destY: 2, kind: DirectKind.Tactic, id: 24, target: 0, text: '지원#24 → s0' },
+        { slot: 2, destX: 5, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      ],
+      {
+        protectedSlots: new Set(),
+        exitSet: new Set(),
+        allowBandSnap: false,
+        allowBandMagnet: false,
+        allowMoveToCast: false,
+        allowReorder: true,
+      },
+    );
+    const supAct = res.actions.find((a) => a.slot === 2)!;
+    const fgtAct = res.actions.find((a) => a.slot === 1)!;
+    // Supply stepped safely into 3x3 of s0@(2,3) and locked onto s0 with #24 (+12 EXP, 0 dropped heals!)
+    expect(supAct.kind).toBe(DirectKind.Tactic);
+    expect(supAct.id).toBe(24);
+    expect(supAct.target).toBe(0);
+    expect(Math.max(Math.abs(supAct.destX - 2), Math.abs(supAct.destY - 3))).toBeLessThanOrEqual(1);
+    // Fighter was cleanly freed from stealing the mild heal!
+    expect(fgtAct.kind).toBe(DirectKind.Wait);
+  });
 });
+
 
 
 
