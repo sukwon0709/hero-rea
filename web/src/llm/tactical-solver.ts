@@ -153,6 +153,7 @@ export interface TacticalSolveResult {
     ver: SolverVerifySummary;
     candidateName: string;
     rollout?: FiveTurnRolloutMetrics;
+    beatsRustRollout?: boolean;
   };
 }
 
@@ -727,6 +728,7 @@ export function evaluateDirectiveTransition(
   exitBonus: number,
   combatBonus: number,
   exitDeadlineUrgent: boolean,
+  exitUnreachable = false,
 ): DirectiveTransitionResult {
   const aliveEnemies = new Set(bs.enemies.map((e) => e.slot));
   const remTurns = Math.max(1, bs.turnLimit - bs.turn);
@@ -956,6 +958,7 @@ export function evaluateDirectiveTransition(
 
   const depletedExitPivot =
     hasExits &&
+    !exitUnreachable &&
     ((bs.ours.length === 1 && bs.enemies.length >= 2) ||
       (dir.winMethod === 'exit' && bs.ours.length <= 2 && bs.enemies.length >= 2) ||
       ((dir.winMethod === 'rout' || dir.winMethod === 'boss') &&
@@ -1236,9 +1239,20 @@ export function evaluateDirectiveTransition(
 
   // 1B) Auto-Sandbag Lock (100% general): during CLEAR_THREATS, once all mobile enemies except 1 remain,
   // lock that last safe non-boss enemy as a sandbag -> HERD_SANDBAG / FARM_CLOCK instead of killing it and ending early!
+  // Never lock a 2nd enemy as a sandbag while an actively charging boss is chasing our squad nearby (finish the blocker first!).
+  const bossActiveNear = Boolean(
+    !intel?.routVictoryOnly &&
+      bossSlot !== NONE &&
+      aliveEnemies.has(bossSlot) &&
+      ai.units[bossSlot] &&
+      ai.units[bossSlot].mode !== 2 &&
+      ai.units[bossSlot].mode !== 3 &&
+      bs.ours.some((u) => manhattan(u.x, u.y, ai.units[bossSlot].x, ai.units[bossSlot].y) <= 10),
+  );
   const nonBossAliveNow = bs.enemies.filter((e) => Boolean(intel?.routVictoryOnly) || e.slot !== bossSlot);
   if (
     !bossNotSpawnedYet &&
+    !bossActiveNear &&
     dir.phase === 'CLEAR_THREATS' &&
     dir.sandbagSlot === null &&
     remQueue.length === 0 &&
@@ -1263,7 +1277,9 @@ export function evaluateDirectiveTransition(
       (hasBandOrSupply && avgAllyHpPct >= 65 && (sbO.force < 92 || sbO.level + 4 <= maxAllyLv));
     if (sbSafeToFarm) {
       const nextPhase: BattlePhaseMode =
-        sbOnRec || sbHarmless || sbPassive || hasBandOrSupply || openRecCount === 0 ? 'FARM_CLOCK' : 'HERD_SANDBAG';
+        sbOnRec || sbHarmless || hasBandOrSupply || openRecCount === 0 || (sbPassive && hasZeroDmgCaster)
+          ? 'FARM_CLOCK'
+          : 'HERD_SANDBAG';
       const keepList = [sb.slot];
       if (!intel?.routVictoryOnly && bossSlot !== NONE && aliveEnemies.has(bossSlot) && !keepList.includes(bossSlot)) {
         keepList.push(bossSlot);
@@ -2670,9 +2686,20 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
 
     // 1) Injured unit survival / free recovery shuttle!
     // During closeout, still keep non-VIP wounded allies (or VIP with >=2 turns left & not exiting right now) alive!
+    const curThrEntry = list.find((m) => m.action.kind === DirectKind.Wait && m.action.destX === u.x && m.action.destY === u.y);
+    const curThrVal = curThrEntry ? parseThreatFromDesc(curThrEntry.desc) : 0;
+    let minAllowedWaitThr = Infinity;
+    for (const m of list) {
+      if (m.action.kind !== DirectKind.Wait) continue;
+      if (!isEntryAllowed(slot, m, usedDest, simFoeHp, { allowExitNow, allowDuelNow, allowLethalRisk: true })) continue;
+      const t = parseThreatFromDesc(m.desc);
+      if (t < minAllowedWaitThr) minAllowedWaitThr = t;
+    }
+    const trappedLethal = o.hp < mhp && minAllowedWaitThr >= o.hp * 0.75;
     const needsHeal =
+      trappedLethal ||
       (slot === vipSlot && hpPct < 58) ||
-      hpPct < (mode === 'defensive' ? 68 : mode === 'farm' ? 62 : mode === 'closeout' ? 50 : 48);
+      hpPct < (mode === 'evade' ? 72 : mode === 'defensive' ? 68 : mode === 'farm' ? 62 : mode === 'closeout' ? 50 : 48);
     const skipHealInCloseout =
       (mode === 'closeout' || isCloseout) &&
       (remTurns <= 1 ||
@@ -2712,13 +2739,38 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         .sort((a, b) => parseThreatFromDesc(a.desc) - parseThreatFromDesc(b.desc))[0];
       if (recStep) return recStep.action;
 
-      // C) If facing real threat right now, heal self with tactic/item OR retreat toward nearest open recovery tile!
-      const curThr = list.find((m) => m.action.kind === DirectKind.Wait && m.action.destX === u.x && m.action.destY === u.y);
-      const inRealDanger = (curThr ? parseThreatFromDesc(curThr.desc) : 0) >= o.hp * 0.45;
+      // C) If facing real threat right now (or ZOC-trapped in evade mode), heal self with tactic/item!
+      const estSelfHealGain = (m: SolverMenuEntry): number => {
+        if (m.action.kind === DirectKind.Item) {
+          const iid = o.items[m.action.id];
+          return iid === 0x1e ? 400 : iid === 0x1f ? 900 : iid === 0x20 ? 1800 : 350;
+        }
+        if (m.action.kind === DirectKind.Tactic && m.action.id >= 21 && m.action.id <= 29) {
+          const pw = TACTIC_POWER[m.action.id] ?? 0;
+          return (pw + 1) * 500 + Math.trunc((o.level * o.intel) / 20);
+        }
+        return 250;
+      };
+      const inRealDanger =
+        trappedLethal ||
+        (mode === 'evade' ? minAllowedWaitThr >= o.hp * 0.35 : curThrVal >= o.hp * 0.45);
       if (inRealDanger || !directive.saveConsumables || openRecTiles.length === 0) {
         const selfHeal = list
-          .filter((m) => isEntryAllowed(slot, m, usedDest, simFoeHp) && isHealAction(m) && (m.action.target === slot || m.action.target === NONE))
+          .filter((m) => {
+            if (!isHealAction(m) || (m.action.target !== slot && m.action.target !== NONE)) return false;
+            const postHp = Math.min(mhp, o.hp + estSelfHealGain(m));
+            const thr = parseThreatFromDesc(m.desc);
+            const allowLethal = postHp > thr || trappedLethal;
+            if (!isEntryAllowed(slot, m, usedDest, simFoeHp, { allowLethalRisk: allowLethal })) return false;
+            if (mode === 'evade' && m.action.kind === DirectKind.Item && thr >= postHp && minAllowedWaitThr < o.hp * 0.6) {
+              return false;
+            }
+            return true;
+          })
           .sort((a, b) => {
+            const aSurv = Math.min(mhp, o.hp + estSelfHealGain(a)) > parseThreatFromDesc(a.desc) ? 0 : 1;
+            const bSurv = Math.min(mhp, o.hp + estSelfHealGain(b)) > parseThreatFromDesc(b.desc) ? 0 : 1;
+            if (aSurv !== bSurv) return aSurv - bSurv;
             // Prefer MP tactic over consumable bean!
             const aItem = a.action.kind === DirectKind.Item ? 1 : 0;
             const bItem = b.action.kind === DirectKind.Item ? 1 : 0;
@@ -2729,16 +2781,22 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       }
 
       // D) Zero-LLM Free Recovery Shuttle: move along exact terrain-BFS to nearest open recovery tile with minimal threat!
+      // Under active enemy pressure in 'evade' mode, let Step 2 & Step 6A (Cohesive Evade w/ corner-trap avoidance) handle retreats;
+      // when calm (0 charging foes, or non-VIP with 0-threat move), shuttle wounded allies to free recovery tiles so they heal up!
+      const allowEvadeRecShuttle = activeChargingFoes === 0 || (slot !== vipSlot && minAllowedWaitThr === 0);
       const eligibleRecTiles =
-        duelClock && slot === directive.duelActorSlot
-          ? openRecTiles.filter(([rx, ry]) => tileFitsDuelClock(rx, ry))
-          : openRecTiles;
+        mode === 'evade' && !allowEvadeRecShuttle
+          ? []
+          : duelClock && slot === directive.duelActorSlot
+            ? openRecTiles.filter(([rx, ry]) => tileFitsDuelClock(rx, ry))
+            : openRecTiles;
       if (eligibleRecTiles.length > 0) {
         const safeMoves = list.filter(
           (m) =>
             isEntryAllowed(slot, m, usedDest, simFoeHp) &&
             m.action.kind === DirectKind.Wait &&
-            tileFitsDuelClock(m.action.destX, m.action.destY),
+            tileFitsDuelClock(m.action.destX, m.action.destY) &&
+            (mode !== 'evade' || parseThreatFromDesc(m.desc) === 0),
         );
         if (safeMoves.length > 0) {
           const recGoals = eligibleRecTiles.length === openRecTiles.length ? openRecTiles : eligibleRecTiles;
@@ -2763,7 +2821,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     const needyAllies = bs.ours
       .filter((ally) => {
         const pct = (ally.troops * 100) / Math.max(1, ally.maxTroops);
-        return pct < (ally.slot === vipSlot ? 55 : mode === 'defensive' ? 60 : 42);
+        return pct < (ally.slot === vipSlot ? 55 : mode === 'defensive' || mode === 'evade' ? 65 : 42);
       })
       .sort((a, b) => (a.slot === vipSlot ? -1 : b.slot === vipSlot ? 1 : a.troops - b.troops));
     for (const needy of needyAllies) {
@@ -2794,7 +2852,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         if (allowDuelNow) {
           const duelMove = list.find(
             (m) =>
-              isEntryAllowed(slot, m, usedDest, simFoeHp, { allowDuelNow: true }) &&
+              isEntryAllowed(slot, m, usedDest, simFoeHp, { allowDuelNow: true, allowLethalRisk: remTurns <= 1 }) &&
               (m.tags.includes('TRIGGERS-ENDING-DUEL!') || m.tags.includes('ENDS-BATTLE-INSTANTLY-DUEL!') || m.tags.includes('DUEL!')),
           );
           if (duelMove) return duelMove.action;
@@ -2815,7 +2873,11 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       }
       if (directive.winMethod === 'exit' && exitCoords.length > 0 && slot === vipSlot) {
         const exitMoves = list.filter(
-          (m) => isEntryAllowed(slot, m, usedDest, simFoeHp, { allowExitNow }) && m.action.kind === DirectKind.Wait,
+          (m) =>
+            isEntryAllowed(slot, m, usedDest, simFoeHp, {
+              allowExitNow,
+              allowLethalRisk: remTurns <= 1 && exitSet.has(m.action.destY * ai.width + m.action.destX),
+            }) && m.action.kind === DirectKind.Wait,
         );
         if (exitMoves.length > 0) {
           exitMoves.sort((a, b) => {
@@ -2848,7 +2910,11 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     const attacks = skipAttackForEvade
       ? []
       : list.filter((m) => {
-          if (!isEntryAllowed(slot, m, usedDest, simFoeHp, { allowDuelNow })) return false;
+          const finalTurnBossAllIn =
+            remTurns <= 1 &&
+            mode === 'closeout' &&
+            (m.action.target === bossSlot || Boolean(intel?.routVictoryOnly));
+          if (!isEntryAllowed(slot, m, usedDest, simFoeHp, { allowDuelNow, allowLethalRisk: finalTurnBossAllIn })) return false;
           if (!isOffenseAction(m)) return false;
           const tHp = simFoeHp.get(m.action.target) ?? 0;
           if (tHp <= 0) return false;
@@ -3160,8 +3226,15 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         if (exitDeadlineUrgent && directive.winMethod === 'exit' && slot === vipSlot) continue;
         if (duelDeadlineUrgent && directive.winMethod === 'duel' && slot === directive.duelActorSlot) continue;
         const list = menus.get(slot) ?? [];
+        const finalTurnWinTarget =
+          remTurns <= 1 && (foe.slot === bossSlot || Boolean(intel?.routVictoryOnly));
         const cands = list
-          .filter((m) => isEntryAllowed(slot, m, usedDest, simFoeHp) && isOffenseAction(m) && m.action.target === foe.slot)
+          .filter(
+            (m) =>
+              isEntryAllowed(slot, m, usedDest, simFoeHp, { allowLethalRisk: finalTurnWinTarget }) &&
+              isOffenseAction(m) &&
+              m.action.target === foe.slot,
+          )
           .sort((a, b) => {
             // Prefer attack over consumable book unless book gives kill or avoids heavy counter
             const aItem = a.action.kind === DirectKind.Item ? 1 : 0;
@@ -5014,17 +5087,34 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     // Closeout completion bonus (only when actually in closeout window!)
     if (isCloseout) {
       if (directive.winMethod === 'exit' && ver.triggeredExit && (remTurns <= 1 || exitDeadlineUrgent || ver.expAvg >= 0)) {
-        sc += remTurns <= 1 || exitDeadlineUrgent ? 6000 : 800;
+        sc += remTurns <= 1 ? 25000 : exitDeadlineUrgent ? 6000 : 800;
+      } else if (
+        directive.winMethod === 'exit' &&
+        !ver.triggeredExit &&
+        exitCoords.length > 0 &&
+        vipCur &&
+        vipExitMpNow < 500 &&
+        remTurns <= 10
+      ) {
+        const vipAct = cand.actions.find((a) => a.slot === vipSlot);
+        if (vipAct) {
+          const nextMp = computeExitMp(ai, vipAct.destX, vipAct.destY, ai.officers[ai.units[vipSlot].officer].cls, exitCoords);
+          if (nextMp < vipExitMpNow) {
+            sc += (vipExitMpNow - nextMp) * 140;
+          } else {
+            sc -= 1800; // Never stall VIP in place during exit closeout!
+          }
+        }
       }
       if (
         directive.winMethod === 'duel' &&
         ver.triggeredEndingDuel &&
         (remTurns <= 2 || bs.turn + 1 >= directive.closeoutTurn || duelDeadlineUrgent || directive.phase === 'CLOSEOUT')
       ) {
-        sc += 6000;
+        sc += remTurns <= 1 ? 25000 : 6000;
       }
       if ((directive.winMethod === 'boss' || directive.winMethod === 'rout') && ver.bossKilledInSim) {
-        sc += 4000;
+        sc += remTurns <= 1 ? 25000 : 4000;
       }
     }
 
@@ -5156,12 +5246,24 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         ((isCloseout || exitDeadlineUrgent || bs.enemies.length <= 2) &&
           (bestWin.r5.allyDeathsAvg >= 0.5 || bestWin.r5.vipMinHpPct < 70))),
   );
+  const bestWinIsTimeoutLoss = Boolean(
+    remTurns <= 1 &&
+      bestWin &&
+      !bestWin.ver.triggeredExit &&
+      !bestWin.ver.triggeredEndingDuel &&
+      !bestWin.ver.bossKilledInSim &&
+      (!bestWin.r5 || bestWin.r5.wonPct === 0),
+  );
   if (
     bestWin?.r5 &&
     survivalFallbacks.length > 0 &&
     combinedRollouts &&
     combinedRollouts.length === combinedBatch.length &&
-    (bestWin.r5.vipDeadPct > 0 || bestWin.r5.allyDeathsAvg >= 1.0 || bestWin.r5.vipMinHpPct < 40 || exitCorridorPressured)
+    (bestWin.r5.vipDeadPct > 0 ||
+      bestWin.r5.allyDeathsAvg >= 1.0 ||
+      bestWin.r5.vipMinHpPct < 40 ||
+      exitCorridorPressured ||
+      bestWinIsTimeoutLoss)
   ) {
     const baseR5 = bestWin.r5;
     let bestOverride: { cand: CandidatePlan; ver: SolverVerifySummary; score: number; r5: FiveTurnRolloutMetrics } | null = null;
@@ -5172,35 +5274,64 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       // Candidate MUST keep VIP alive on Turn 0 and NOT be worse on 5-turn VIP mortality!
       if (fb.ver.vipDeaths > 0 || r5.vipDeadPct > baseR5.vipDeadPct) continue;
       const savesVip = r5.vipDeadPct < baseR5.vipDeadPct;
+      const finalTurnWinRescue =
+        bestWinIsTimeoutLoss &&
+        (fb.ver.triggeredExit || fb.ver.triggeredEndingDuel || fb.ver.bossKilledInSim || r5.wonPct > 0);
+      const fbKillsExitBonusBoss =
+        directive.winMethod === 'exit' &&
+        exitBonus > combatBonus &&
+        !intel?.routVictoryOnly &&
+        (fb.ver.bossKilledInSim || fb.ver.triggeredEndingDuel);
       const fbEndsEarly =
         (forbidExitNow && fb.ver.triggeredExit) ||
-        (forbidBossEndNow && (fb.ver.bossKilledInSim || fb.ver.triggeredEndingDuel));
+        (forbidBossEndNow && (fb.ver.bossKilledInSim || fb.ver.triggeredEndingDuel)) ||
+        fbKillsExitBonusBoss;
       const cleanExitCorridorEscape =
         exitCorridorPressured &&
         fb.ver.triggeredExit &&
         fb.ver.vipDeaths === 0 &&
         fb.ver.totalAllyDeaths === 0;
       const cleanCollapseRescue =
-        (baseR5.vipDeadPct > 0 || (baseR5.allyDeathsAvg >= 1.0 && baseR5.wonPct === 0)) &&
+        (fbKillsExitBonusBoss
+          ? baseR5.vipDeadPct > 0 || (bs.ours.length <= 2 && baseR5.allyDeathsAvg >= 1.0 && baseR5.wonPct === 0)
+          : baseR5.vipDeadPct > 0 || (baseR5.allyDeathsAvg >= 1.0 && baseR5.wonPct === 0)) &&
         (fb.ver.bossKilledInSim || fb.ver.triggeredEndingDuel) &&
         fb.ver.vipDeaths === 0 &&
         fb.ver.totalAllyDeaths === 0 &&
         r5.vipDeadPct === 0 &&
         r5.allyDeathsAvg === 0;
+      const fbTurn0Dead = fb.ver.totalAllyDeaths > 0;
       const strictlyFewer5tDeaths =
         !fbEndsEarly &&
-        r5.allyDeathsAvg + 0.75 <= baseR5.allyDeathsAvg &&
-        r5.vipMinHpPct >= Math.min(50, baseR5.vipMinHpPct);
+        r5.vipMinHpPct >= Math.min(50, baseR5.vipMinHpPct) &&
+        (fbTurn0Dead
+          ? baseR5.allyDeathsAvg >= 2.0 &&
+            r5.allyDeathsAvg + 1.25 <= baseR5.allyDeathsAvg &&
+            fb.ver.totalAllyDeaths <= 1 &&
+            r5.vipDeadPct === 0
+          : r5.allyDeathsAvg + 0.75 <= baseR5.allyDeathsAvg);
       const winsIn5t =
         !fbEndsEarly &&
         r5.wonPct >= 50 &&
         baseR5.wonPct === 0 &&
         r5.vipDeadPct === 0 &&
         r5.allyDeathsAvg <= baseR5.allyDeathsAvg &&
-        r5.vipMinHpPct >= Math.min(45, baseR5.vipMinHpPct);
-      if (!savesVip && !strictlyFewer5tDeaths && !winsIn5t && !cleanExitCorridorEscape && !cleanCollapseRescue) continue;
+        r5.vipMinHpPct >= Math.min(45, baseR5.vipMinHpPct) &&
+        (!fbTurn0Dead || (baseR5.allyDeathsAvg >= 1.5 && r5.allyDeathsAvg + 0.75 <= baseR5.allyDeathsAvg));
+      if (
+        !savesVip &&
+        !finalTurnWinRescue &&
+        !strictlyFewer5tDeaths &&
+        !winsIn5t &&
+        !cleanExitCorridorEscape &&
+        !cleanCollapseRescue
+      ) {
+        continue;
+      }
       const ovScore =
-        -(r5.vipDeadPct / 100) * 12000 -
+        (finalTurnWinRescue ? 25000 : 0) -
+        fb.ver.totalAllyDeaths * 1400 -
+        (r5.vipDeadPct / 100) * 12000 -
         r5.allyDeathsAvg * 2000 -
         (r5.vipMinHpPct < 35 ? (35 - r5.vipMinHpPct) * 80 : 0) +
         (r5.wonPct / 100) * 4500 +
@@ -5218,14 +5349,32 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         cand: { ...bestOverride.cand, note: `${bestOverride.cand.note} · 5T-OVERRIDE` },
       };
     }
+  } else if (bestWinIsTimeoutLoss && survivalFallbacks.length > 0) {
+    // Even without 5-turn rollouts, on the final turn (remTurns<=1) a VIP-alive winning move ALWAYS beats a guaranteed timeout loss!
+    const winFb = survivalFallbacks
+      .filter((fb) => fb.ver.vipDeaths === 0 && (fb.ver.triggeredExit || fb.ver.triggeredEndingDuel || fb.ver.bossKilledInSim))
+      .sort((a, b) => a.ver.totalAllyDeaths - b.ver.totalAllyDeaths || b.ver.expAvg - a.ver.expAvg)[0];
+    if (winFb) {
+      bestWin = {
+        cand: { ...winFb.cand, note: `${winFb.cand.note} · FINAL-TURN-WIN` },
+        ver: winFb.ver,
+        score: 25000 - winFb.ver.totalAllyDeaths * 1400,
+      };
+    }
   }
 
   const ms = Date.now() - t0;
   // Hard 5-turn VIP & squad survival gate: NEVER blindly accept a Turn-0 0-death move whose 5-turn rollout kills VIP,
   // or a static TS heuristic whose 5-turn rollout suffers catastrophic collapse (VIP < 25% HP, >= 2 dead, 0% win)!
+  // Exempt mandatory closeout sprints (urgent exit/duel deadline or <=6 turns left) when VIP survives (vipDeadPct===0%),
+  // because an exit 6+ turns away has wonPct=0% over a 5-turn horizon and discarding it causes a stalling timeout loss!
   const is5tVipDead = Boolean(bestWin?.r5 && bestWin.r5.vipDeadPct > 0);
+  const urgentCloseoutSprint = Boolean(
+    isCloseout && (exitDeadlineUrgent || duelDeadlineUrgent || remTurns <= 6),
+  );
   const is5tHeuristicCollapse = Boolean(
     bestWin?.r5 &&
+      !urgentCloseoutSprint &&
       bestWin.cand.name !== 'RUST-DIR-SEARCH' &&
       bestWin.cand.name !== 'RUST-RAW' &&
       bestWin.r5.wonPct === 0 &&
@@ -5301,9 +5450,11 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       ms,
     };
   }
+  let appendedBestWinR5: FiveTurnRolloutMetrics | undefined;
   if (bestWin?.r5 && is5tVipDead) {
     rejectSummaries.push(`${bestWin.cand.name}:5tVipDead(${bestWin.r5.vipDeadPct}%)`);
     survivalFallbacks.push({ cand: bestWin.cand, ver: bestWin.ver });
+    appendedBestWinR5 = bestWin.r5;
   } else if (bestWin?.r5 && is5tHeuristicCollapse) {
     rejectSummaries.push(`${bestWin.cand.name}:5tCollapse(vip=${bestWin.r5.vipMinHpPct}%,dead=${bestWin.r5.allyDeathsAvg.toFixed(1)})`);
   }
@@ -5314,31 +5465,55 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   if (survivalFallbacks.length > 0) {
     const fbRollouts =
       combinedRollouts && combinedRollouts.length === combinedBatch.length
-        ? combinedRollouts.slice(passingEntries.length)
+        ? appendedBestWinR5
+          ? [...combinedRollouts.slice(passingEntries.length), appendedBestWinR5]
+          : combinedRollouts.slice(passingEntries.length)
         : evalRolloutBatchFn
           ? evalRolloutBatchFn(
               survivalFallbacks.map((f) => f.cand.actions),
               rolloutModeHint,
             )
           : null;
+    let rustR5: FiveTurnRolloutMetrics | undefined;
+    if (combinedRollouts && combinedRollouts.length === combinedBatch.length) {
+      const pIdx = passingEntries.findIndex((e) => e.cand.name === 'RUST-RAW');
+      if (pIdx >= 0) rustR5 = combinedRollouts[pIdx];
+    }
+    if (!rustR5 && fbRollouts && fbRollouts.length === survivalFallbacks.length) {
+      const fIdx = survivalFallbacks.findIndex((f) => f.cand.name === 'RUST-RAW');
+      if (fIdx >= 0) rustR5 = fbRollouts[fIdx];
+    }
     let bestFbScore = -1e12;
     for (let i = 0; i < survivalFallbacks.length; i++) {
       const f = survivalFallbacks[i];
       const r5 = fbRollouts && fbRollouts.length === survivalFallbacks.length ? fbRollouts[i] : undefined;
-      let fsc = -f.ver.totalAllyDeaths * 1200 + f.ver.vipWorstHpPct * 12 + f.ver.expAvg * 8;
-      if (f.ver.vipWorstHpPct < 35) fsc -= (35 - f.ver.vipWorstHpPct) * 85;
+      // Preserve Turn-0 0-death VIP-alive plans (e.g. vipDrop 20%..39% with 5T vipDead=0%) strictly over immediate ally-death plans!
+      let fsc = -f.ver.totalAllyDeaths * 2400 + f.ver.vipWorstHpPct * 12 + f.ver.expAvg * 8;
+      if (remTurns <= 1 && f.ver.vipDeaths === 0 && (f.ver.triggeredExit || f.ver.triggeredEndingDuel || f.ver.bossKilledInSim)) {
+        fsc += 20000;
+      }
+      if (f.ver.vipWorstHpPct < 35) fsc -= (35 - f.ver.vipWorstHpPct) * 45;
       if (r5) {
         fsc -= (r5.vipDeadPct / 100) * 12000 + r5.allyDeathsAvg * 2000;
-        if (r5.vipMinHpPct < 35) fsc -= (35 - r5.vipMinHpPct) * 85;
+        if (r5.vipMinHpPct < 35) fsc -= (35 - r5.vipMinHpPct) * 75;
         fsc += (r5.wonPct / 100) * 4000 + r5.vipMinHpPct * 10 + r5.killsAvg * 120;
       }
       if (fsc > bestFbScore) {
         bestFbScore = fsc;
+        const beatsRustRollout = Boolean(
+          r5 &&
+            rustR5 &&
+            r5.vipDeadPct <= rustR5.vipDeadPct &&
+            (r5.vipDeadPct < rustR5.vipDeadPct ||
+              (r5.vipDeadPct === 0 &&
+                (r5.allyDeathsAvg + 0.4 <= rustR5.allyDeathsAvg || (r5.wonPct >= 50 && rustR5.wonPct === 0)))),
+        );
         bestSurvivalFallback = {
           actions: f.cand.actions,
           ver: f.ver,
           candidateName: f.cand.name,
           rollout: r5,
+          beatsRustRollout,
         };
       }
     }

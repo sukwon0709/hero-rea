@@ -3065,6 +3065,7 @@ Return strict JSON:
       ver: VerifySummary;
       candidateName: string;
       rollout?: FiveTurnRolloutMetrics;
+      beatsRustRollout?: boolean;
     } | null = null;
     const curPosHash = bs.ours.map((u) => `${u.slot}:${u.x},${u.y}`).join('|') + '#' + bs.enemies.map((e) => `${e.slot}:${e.x},${e.y}`).join('|');
     if (adaptive && activeDirective) {
@@ -3098,6 +3099,7 @@ Return strict JSON:
         exitBonus,
         combatBonus,
         exitDeadlineUrgent,
+        exitUnreachable,
       );
       activeDirective = trans.directive;
       directiveQueue = trans.remainingQueue;
@@ -3106,25 +3108,21 @@ Return strict JSON:
       }
 
       const canCallLlmNow = Boolean(apiKey) && Date.now() >= rateLimitedUntil;
-      const calmNoKeyFarm =
-        !canCallLlmNow &&
-        !surpriseSpawn &&
-        !allyLost &&
-        !upcomingRein &&
-        (activeDirective.phase === 'FARM_CLOCK' || activeDirective.phase === 'HERD_SANDBAG' || bs.enemies.length <= 2);
-      if (surpriseSpawn && !calmNoKeyFarm) {
+      if (canCallLlmNow && surpriseSpawn) {
         directiveWakeupReason = `new enemy wave/ambush spawned (${lastEnemyCount} -> ${bs.enemies.length} foes)`;
-      } else if (allyLost && !calmNoKeyFarm) {
+      } else if (canCallLlmNow && allyLost) {
         directiveWakeupReason = `ally count dropped (${lastAllyCount} -> ${bs.ours.length})`;
-      } else if (upcomingRein && !calmNoKeyFarm) {
+      } else if (canCallLlmNow && upcomingRein) {
         directiveWakeupReason = `enemy reinforcement arriving next turn`;
-      } else if ((isOscillating || isZeroExpStall) && !calmNoKeyFarm) {
+      } else if (canCallLlmNow && (isOscillating || isZeroExpStall)) {
         directiveWakeupReason = isOscillating ? `position oscillation stall detected` : `4 consecutive 0-EXP stall turns in CLEAR_THREATS`;
         recentPosHashes = [];
-      } else if (trans.needsLlmRefresh && !calmNoKeyFarm) {
+      } else if (canCallLlmNow && trans.needsLlmRefresh) {
         directiveWakeupReason = trans.needsLlmRefresh;
       } else {
-        // In calm solver-only FARM_CLOCK / <=2 foes mode, repair stale directive fields locally so FARM-BATTERY stays 100% active!
+        // When LLM API is unavailable (solver-only or rate-limited), NEVER skip the 50ms tactical solver + 5-turn rollout;
+        // instead, reconcile stale/new-wave directive fields locally so RUST-DIR-SEARCH / PHALANX / EVADE-HEAL stay 100% active!
+        let directiveLocallyRepaired = false;
         if (!canCallLlmNow) {
           if (isOscillating || isZeroExpStall) recentPosHashes = [];
           const keepSetLoc = new Set<number>(activeDirective.keepAliveSlots);
@@ -3145,6 +3143,21 @@ Return strict JSON:
                   : null,
               focusTargets: aliveNonKeep,
             };
+            directiveLocallyRepaired = true;
+          } else if (
+            (surpriseSpawn || allyLost) &&
+            activeDirective.phase === 'CLEAR_THREATS' &&
+            aliveNonKeep.length > 0
+          ) {
+            const curFocus = new Set<number>(activeDirective.focusTargets);
+            const missingFoes = aliveNonKeep.filter((s) => !curFocus.has(s));
+            if (missingFoes.length > 0) {
+              activeDirective = {
+                ...activeDirective,
+                focusTargets: [...activeDirective.focusTargets, ...missingFoes],
+              };
+              directiveLocallyRepaired = true;
+            }
           }
         }
         // Re-build unvisited treasure coordinates for the solver
@@ -3154,8 +3167,8 @@ Return strict JSON:
             unvisitedTreasures.push([tr.x1, tr.y1]);
           }
         }
-        // Refresh menus if auto-transition changed focusTargets or reserved sandbag tile
-        const solverMenus = trans.autoAdvancedNote || (!canCallLlmNow && Boolean(trans.needsLlmRefresh))
+        // Refresh menus if auto-transition or local repair changed focusTargets or reserved sandbag tile
+        const solverMenus = trans.autoAdvancedNote || directiveLocallyRepaired
           ? buildUnitActionMenus(
               ai,
               bs,
@@ -3397,6 +3410,7 @@ Return strict JSON:
               ver: solveRes.bestSurvivalFallback.ver,
               candidateName: solveRes.bestSurvivalFallback.candidateName,
               rollout: solveRes.bestSurvivalFallback.rollout,
+              beatsRustRollout: solveRes.bestSurvivalFallback.beatsRustRollout,
             };
           }
         }
@@ -3764,7 +3778,8 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
             ((rustVer.vipWorstHpPct < 35 && solverFallback.ver.vipWorstHpPct >= Math.max(45, rustVer.vipWorstHpPct + 15)) ||
               solverFallback.ver.totalAllyDeaths < rustVer.totalAllyDeaths ||
               (solverFallback.ver.totalAllyDeaths === rustVer.totalAllyDeaths &&
-                solverFallback.ver.vipWorstHpPct > rustVer.vipWorstHpPct + 10))));
+                (Boolean(solverFallback.beatsRustRollout) ||
+                  solverFallback.ver.vipWorstHpPct > rustVer.vipWorstHpPct + 10)))));
       let fbActions = useSolverFb ? solverFallback!.actions : rustPlan.actions;
       let fbVer = useSolverFb ? solverFallback!.ver : rustVer;
       // Never allow fallback to accidentally kill boss or trigger an ending duel on exit-bonus maps,
