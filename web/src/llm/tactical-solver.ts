@@ -803,12 +803,29 @@ export function evaluateDirectiveTransition(
       : 0;
   const openRecCount = findOpenRecoveryTiles(ai, dir.sandbagRecTile).length;
 
-  // 0A) Reinforcement-wave farm wakeup: if a new wave spawns during HERD_SANDBAG/FARM_CLOCK (>=4 foes!),
-  // immediately return to CLEAR_THREATS so we wipe the wave cleanly instead of farming under fire!
-  if ((dir.phase === 'HERD_SANDBAG' || dir.phase === 'FARM_CLOCK') && bs.enemies.length >= 4 && remTurns >= 6) {
-    const keepWave = bossSlot !== NONE && !intel?.routVictoryOnly && !isChargingBossDangerous(bs, ai, intel, bossSlot, dir.winMethod)
-      ? [bossSlot]
-      : [];
+  // 0A) Reinforcement-wave OR awake-charging-boss farm wakeup (TLC multi-turn invariant Inv_NoActiveBossSandbagLock):
+  // If a new wave spawns (>=4 foes) OR a previously passive boss wakes up and charges nearby during HERD_SANDBAG/FARM_CLOCK
+  // while another enemy (sandbag) is also alive, immediately release sandbagSlot and return to CLEAR_THREATS!
+  const bossActiveNearNow = Boolean(
+    !intel?.routVictoryOnly &&
+      bossSlot !== NONE &&
+      aliveEnemies.has(bossSlot) &&
+      ai.units[bossSlot] &&
+      ai.units[bossSlot].mode !== 2 &&
+      ai.units[bossSlot].mode !== 3 &&
+      bs.ours.some((u) => manhattan(u.x, u.y, ai.units[bossSlot].x, ai.units[bossSlot].y) <= 10),
+  );
+  if (
+    (dir.phase === 'HERD_SANDBAG' || dir.phase === 'FARM_CLOCK') &&
+    ((bs.enemies.length >= 4 && remTurns >= 6) || (bossActiveNearNow && bs.enemies.length >= 2))
+  ) {
+    const keepWave =
+      bossSlot !== NONE &&
+      !intel?.routVictoryOnly &&
+      ((dir.winMethod === 'exit' && exitBonus > combatBonus) ||
+        !isChargingBossDangerous(bs, ai, intel, bossSlot, dir.winMethod))
+        ? [bossSlot]
+        : [];
     const newFocus = bs.enemies.map((e) => e.slot).filter((s) => !keepWave.includes(s));
     return {
       directive: {
@@ -817,11 +834,17 @@ export function evaluateDirectiveTransition(
         sandbagSlot: null,
         focusTargets: newFocus,
         keepAliveSlots: keepWave,
-        forbidEarlyEnd: hasExits || !intel?.routVictoryOnly,
-        summary: `Wave detected (${bs.enemies.length} foes) -> pause farm & CLEAR_THREATS`,
+        forbidEarlyEnd: hasExits || (!intel?.routVictoryOnly && keepWave.includes(bossSlot)),
+        summary:
+          bossActiveNearNow && bs.enemies.length < 4
+            ? `Active boss s${bossSlot} charging nearby -> pause farm & CLEAR_THREATS`
+            : `Wave detected (${bs.enemies.length} foes) -> pause farm & CLEAR_THREATS`,
       },
       remainingQueue: remQueue,
-      autoAdvancedNote: `wave (${bs.enemies.length} foes) arrived during ${dir.phase} -> CLEAR_THREATS`,
+      autoAdvancedNote:
+        bossActiveNearNow && bs.enemies.length < 4
+          ? `active boss s${bossSlot} charging during ${dir.phase} -> release sandbag & CLEAR_THREATS`
+          : `wave (${bs.enemies.length} foes) arrived during ${dir.phase} -> CLEAR_THREATS`,
     };
   }
 
@@ -4848,9 +4871,14 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       earlyEndViolation;
     const violatesAmbush = !directive.allowAmbush && !isCloseout && !exitDeadlineUrgent && ver.triggeredAmbush;
 
+    const finalTurnWinCand =
+      remTurns <= 1 &&
+      ver.vipDeaths === 0 &&
+      (ver.triggeredExit || ver.triggeredEndingDuel || ver.bossKilledInSim || routExitKillsLast);
+
     if (ver.vipDeaths > 0 || ver.totalAllyDeaths > 0) {
       rejectSummaries.push(`${cand.name}:dead(vip=${ver.vipDeaths},ally=${ver.totalAllyDeaths})`);
-      if (ver.vipDeaths === 0 && !violatesEndRule && !violatesAmbush && !ver.npcBossStealRisk) {
+      if (ver.vipDeaths === 0 && ((!violatesEndRule && !violatesAmbush && !ver.npcBossStealRisk) || finalTurnWinCand)) {
         survivalFallbacks.push({ cand, ver });
       }
       continue;
@@ -4865,7 +4893,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     }
     if ((directive.winMethod === 'exit' && !intel?.routVictoryOnly && (ver.bossKilledInSim || ver.triggeredEndingDuel)) || routExitKillsLast) {
       rejectSummaries.push(`${cand.name}:exitBossKilled`);
-      if (!routExitKillsLast && ver.vipDeaths === 0 && ver.totalAllyDeaths === 0) {
+      if ((!routExitKillsLast && ver.vipDeaths === 0 && ver.totalAllyDeaths === 0) || finalTurnWinCand) {
         survivalFallbacks.push({ cand, ver });
       }
       continue;
@@ -5301,8 +5329,19 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         r5.vipDeadPct === 0 &&
         r5.allyDeathsAvg === 0;
       const fbTurn0Dead = fb.ver.totalAllyDeaths > 0;
+      const baseWinsTurn0 =
+        bestWin.ver.triggeredExit || bestWin.ver.triggeredEndingDuel || bestWin.ver.bossKilledInSim;
+      const fbWinsTurn0 =
+        fb.ver.triggeredExit ||
+        fb.ver.triggeredEndingDuel ||
+        fb.ver.bossKilledInSim ||
+        (protectRoutExitLastFoe && fb.ver.killedEnemySlots.includes(bs.enemies[0].slot));
+      const preservesWin =
+        !(baseR5.wonPct >= 50 && r5.wonPct < baseR5.wonPct) &&
+        !(remTurns <= 1 && baseWinsTurn0 && !fbWinsTurn0 && r5.wonPct === 0);
       const strictlyFewer5tDeaths =
         !fbEndsEarly &&
+        preservesWin &&
         r5.vipMinHpPct >= Math.min(50, baseR5.vipMinHpPct) &&
         (fbTurn0Dead
           ? baseR5.allyDeathsAvg >= 2.0 &&
@@ -5349,10 +5388,18 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         cand: { ...bestOverride.cand, note: `${bestOverride.cand.note} · 5T-OVERRIDE` },
       };
     }
-  } else if (bestWinIsTimeoutLoss && survivalFallbacks.length > 0) {
-    // Even without 5-turn rollouts, on the final turn (remTurns<=1) a VIP-alive winning move ALWAYS beats a guaranteed timeout loss!
+  } else if ((bestWinIsTimeoutLoss || (remTurns <= 1 && !bestWin)) && survivalFallbacks.length > 0) {
+    // On the final turn (remTurns<=1), even with no 0-death passing candidate or no rollouts,
+    // a VIP-alive winning fallback ALWAYS beats a guaranteed timeout defeat!
     const winFb = survivalFallbacks
-      .filter((fb) => fb.ver.vipDeaths === 0 && (fb.ver.triggeredExit || fb.ver.triggeredEndingDuel || fb.ver.bossKilledInSim))
+      .filter(
+        (fb) =>
+          fb.ver.vipDeaths === 0 &&
+          (fb.ver.triggeredExit ||
+            fb.ver.triggeredEndingDuel ||
+            fb.ver.bossKilledInSim ||
+            (protectRoutExitLastFoe && fb.ver.killedEnemySlots.includes(bs.enemies[0].slot))),
+      )
       .sort((a, b) => a.ver.totalAllyDeaths - b.ver.totalAllyDeaths || b.ver.expAvg - a.ver.expAvg)[0];
     if (winFb) {
       bestWin = {

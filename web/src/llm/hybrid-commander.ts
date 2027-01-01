@@ -3769,11 +3769,20 @@ Revise your JSON using ONLY valid "action_id" entries from the Legal Action Menu
       fallbacks++;
       bestDirective = null;
       bestPhaseDirectives = [];
+      const solverFbFinalTurnWin =
+        remTurns <= 1 &&
+        solverFallback !== null &&
+        solverFallback.ver.vipDeaths === 0 &&
+        (solverFallback.ver.triggeredExit ||
+          solverFallback.ver.triggeredEndingDuel ||
+          solverFallback.ver.bossKilledInSim) &&
+        !(rustVer.triggeredExit || rustVer.triggeredEndingDuel || rustVer.bossKilledInSim);
       const useSolverFb =
         solverFallback !== null &&
         solverFallback.ver.vipDeaths === 0 &&
         (!solverFallback.rollout || solverFallback.rollout.vipDeadPct === 0) &&
         (rustVer.vipDeaths > 0 ||
+          solverFbFinalTurnWin ||
           ((!solverFallback.rollout || solverFallback.rollout.allyDeathsAvg < 3.0) &&
             ((rustVer.vipWorstHpPct < 35 && solverFallback.ver.vipWorstHpPct >= Math.max(45, rustVer.vipWorstHpPct + 15)) ||
               solverFallback.ver.totalAllyDeaths < rustVer.totalAllyDeaths ||

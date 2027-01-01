@@ -2766,7 +2766,198 @@ describe('tactical-solver (Option A Hierarchical Directive Engine)', () => {
     expect(res.solved).toBe(true);
     expect(res.ver?.bossKilledInSim).toBe(true);
   });
+
+  it('TLC regression: 5T-OVERRIDE strictlyFewer5tDeaths never replaces a 100%-winning plan with a 0%-win timeout plan', () => {
+    const { bs, ai } = makeFixture();
+    const lastTurnBs = { ...bs, turn: 29, turnLimit: 30 } as unknown as BattleState;
+    const dir: StrategicDirective = {
+      phase: 'CLOSEOUT',
+      summary: 'Preserve final-turn win against non-winning override',
+      focusTargets: [15],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 1, 2],
+      forbidEarlyEnd: false,
+      allowAmbush: true,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'boss',
+      closeoutTurn: 28,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [0, [{ id: 's0_w', action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,2) thr=0', tags: [], scoreHint: 10 }]],
+      [1, [{ id: 's1_win', action: { slot: 1, destX: 5, destY: 1, kind: DirectKind.Attack, id: 0, target: 15, text: '화웅 공격' }, desc: 'ATK s15 from (5,1) -> dmg=800, cnt=0, exp=+48, thr=0 [KILLS]', tags: ['KILLS'], scoreHint: 90 }]],
+      [2, [{ id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 }]],
+    ]);
+    // RUST-RAW is a non-winning vipDrop(20%) plan with 0 5-turn ally deaths, while passing plan wins (wonPct=100%) with 1.5 rollout deaths!
+    const rustNoWin: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '후퇴' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+
+    const res = solveDirectiveTurn({
+      bs: lastTurnBs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: null,
+      rustActions: rustNoWin,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: (acts) => {
+        const wins = acts.some((a) => a.target === 15);
+        return mockVerifyOk({
+          bossKilledInSim: wins,
+          vipWorstHp: wins ? 400 : 100,
+          vipWorstHpPct: wins ? 80 : 20, // non-winning enters survivalFallbacks via vipDrop(20%)
+          killedEnemySlots: wins ? [15] : [],
+          expAvg: wins ? 48 : 0,
+        });
+      },
+      evalRolloutBatchFn: (cands): FiveTurnRolloutMetrics[] =>
+        cands.map((acts) => {
+          const wins = acts.some((a) => a.target === 15);
+          return {
+            vipDeadPct: 0,
+            wonPct: wins ? 100 : 0,
+            wonByExitPct: 0,
+            duelPct: 0,
+            vipMinHpPct: wins ? 80 : 60,
+            allyHpPct: 80,
+            finalEscapeDist: 0xffff,
+            allyDeathsAvg: wins ? 1.5 : 0.0,
+            expGainAvg: wins ? 48 : 0,
+            killsAvg: wins ? 1 : 0,
+            enemyHpRatioAvg: wins ? 0 : 1,
+          };
+        }),
+    });
+
+    expect(res.solved).toBe(true);
+    expect(res.ver?.bossKilledInSim).toBe(true);
+  });
+
+  it('TLC regression: on final turn (remTurns===1) with no 0-death passing candidate and blocked exit, promotes VIP-alive exit-map boss-kill directly', () => {
+    const { bs, ai } = makeFixture();
+    const lastTurnBs = { ...bs, turn: 29, turnLimit: 30 } as unknown as BattleState;
+    const dir: StrategicDirective = {
+      phase: 'CLOSEOUT',
+      summary: 'Final turn blocked exit -> kill boss fallback',
+      focusTargets: [15],
+      keepAliveSlots: [],
+      sandbagSlot: null,
+      sandbagRecTile: null,
+      killPrioritySlots: [0, 1, 2],
+      forbidEarlyEnd: false,
+      allowAmbush: true,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'exit',
+      closeoutTurn: 27,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [0, [{ id: 's0_w', action: { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,2) thr=0', tags: [], scoreHint: 10 }]],
+      [1, [{ id: 's1_w', action: { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (3,2) thr=0', tags: [], scoreHint: 10 }]],
+      [2, [{ id: 's2_w', action: { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' }, desc: 'MOVE (2,3) thr=0', tags: [], scoreHint: 10 }]],
+    ]);
+    // Only candidate that wins kills boss s15 on an exit-bonus map with 1 non-VIP ally death (all others die on Turn 0 -> passingEntries is EMPTY!)
+    const rustKillBoss: DirectAction[] = [
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      { slot: 1, destX: 5, destY: 1, kind: DirectKind.Attack, id: 0, target: 15, text: '화웅 공격' },
+      { slot: 2, destX: 2, destY: 3, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+    ];
+
+    const res = solveDirectiveTurn({
+      bs: lastTurnBs,
+      ai,
+      menus,
+      activeSlots: [0, 1, 2],
+      directive: dir,
+      intel: { routVictoryOnly: false, exits: [{ x1: 0, y1: 0, x2: 0, y2: 0, officer: 0x400 }], duels: [], treasures: [], ambushes: [] } as never,
+      rustActions: rustKillBoss,
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [[0, 0]],
+      exitBonus: 50,
+      combatBonus: 0,
+      exitDeadlineUrgent: true,
+      unvisitedTreasures: [],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 5,
+      verifyFn: (acts) => {
+        const killsBoss = acts.some((a) => a.target === 15);
+        return mockVerifyOk({
+          bossKilledInSim: killsBoss,
+          vipDeaths: killsBoss ? 0 : 1, // Non-winning stall dies; boss-kill saves VIP & wins with 1 ally death!
+          totalAllyDeaths: 1,
+          allyDeaths: ['s2'],
+          killedEnemySlots: killsBoss ? [15] : [],
+          expAvg: killsBoss ? 48 : 0,
+        });
+      },
+    });
+
+    expect(res.solved).toBe(true);
+    expect(res.ver?.bossKilledInSim).toBe(true);
+    expect(res.reasoning).toContain('FINAL-TURN-WIN');
+  });
+
+  it('TLC regression: active boss waking up mid-FARM_CLOCK releases sandbagSlot and returns to CLEAR_THREATS', () => {
+    const { bs, ai } = makeFixture();
+    // Turn 12: already in FARM_CLOCK with sandbag s16 locked, then boss s15 wakes up (AiMode.Charge) nearby!
+    ai.units[15].mode = AiMode.Charge;
+    ai.units[15].x = 5;
+    ai.units[15].y = 2;
+    ai.units[17].status = Status.Absent;
+    rebuildUnitMap(ai);
+    const twoFoeBs = {
+      ...bs,
+      turn: 12,
+      enemies: bs.enemies.filter((e) => e.slot !== 17),
+    } as unknown as BattleState;
+    const farmDir: StrategicDirective = {
+      phase: 'FARM_CLOCK',
+      summary: 'Farming s16 while boss was passive',
+      focusTargets: [],
+      keepAliveSlots: [16, 15],
+      sandbagSlot: 16,
+      sandbagRecTile: [1, 1],
+      killPrioritySlots: [0, 1, 2],
+      forbidEarlyEnd: true,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: true,
+      winMethod: 'exit',
+      closeoutTurn: 27,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      advanceAnchor: null,
+    };
+    const trans = evaluateDirectiveTransition(farmDir, [], twoFoeBs, ai, null, 15, 50, 0, false, false);
+    expect(trans.directive.phase).toBe('CLEAR_THREATS');
+    expect(trans.directive.sandbagSlot).toBeNull();
+    expect(trans.directive.focusTargets).toContain(16);
+    expect(trans.directive.keepAliveSlots).toContain(15); // Still protects exit-bonus boss s15!
+  });
 });
+
+
 
 
 
