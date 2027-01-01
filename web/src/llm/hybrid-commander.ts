@@ -3338,6 +3338,19 @@ Return strict JSON:
           exitDeadlineUrgent,
           unvisitedTreasures,
           priorityOfficers: planOpts.priorityOfficers,
+          officerExpWeights: planOpts.officerExpWeights,
+          probeRotationOutcome: (acts) => {
+            const st = parityStepWasm(bs, mapTerrain, acts, VERIFY_SEEDS[0], planOpts, false);
+            if (!st) return null;
+            let cleanZombies = 0;
+            for (let s = PLAYER_SLOTS; s < UNIT_SLOTS; s++) {
+              const u = st.units[s];
+              if (u && u.status === Status.Field && u.morale === 0 && (u.flags & UnitFlag.Confused) === 0) {
+                cleanZombies++;
+              }
+            }
+            return { cleanZombies, weatherIsRain: false };
+          },
           autoOrder: autoOrderActions,
           computeExitMp: (aiState, fromX, fromY, cls, exits) => {
             const mpMap = computeExitMpCost(aiState, CLASS_MOVE_TYPE[cls] ?? 0, exits);

@@ -1,0 +1,332 @@
+// Unit tests for the 3-Axis 1599 Architecture:
+//   - Axis 1: campaign-ledger.ts (locked Core-15 cohort, doomed exclusion, deficit urgency, class conversions)
+//   - Axis 2: joint-farm-optimizer.ts (exact Hungarian bipartite matching, Band anchoring, Zombie #18, zero collisions)
+//   - Axis 3: rotation-search.ts (non-blocking legal permutations, zero-regression safety gate, crisis rescue & Zombie creation)
+
+import { describe, expect, it } from 'vitest';
+import { DirectKind, type DirectAction } from '../src/direct';
+import { rebuildUnitMap, type AiState } from '../src/engine/battle/ai';
+import { maxHp } from '../src/engine/battle/rules';
+import {
+  AiMode,
+  CLASS_BAND,
+  CLASS_SUPPLY,
+  NONE,
+  Status,
+  UNIT_SLOTS,
+  UnitFlag,
+  type Officer,
+} from '../src/engine/battle/types';
+import {
+  buildBattleExpWeights,
+  computeOfficerLedgerEntry,
+  DOOMED_OFFICER_IDS,
+  pickConversionRecipient,
+  selectLedgerFormation,
+  selectWave1Cohort,
+  type LedgerOfficerSnapshot,
+} from '../src/llm/campaign-ledger';
+import { buildJointFarmCandidate, maxWeightBipartiteMatch } from '../src/llm/joint-farm-optimizer';
+import {
+  generateLegalRotations,
+  isNonBlockingRotation,
+  optimizeActionRotation,
+  type RotationVerifySummary,
+} from '../src/llm/rotation-search';
+
+function makeOff(level: number, cls: number, force = 80, intel = 70, lead = 80): Officer {
+  const o: Officer = {
+    cls,
+    level,
+    exp: 0,
+    hp: 100,
+    force,
+    intel,
+    lead,
+    items: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+  };
+  o.hp = maxHp(o);
+  return o;
+}
+
+function makeSimpleAi(width = 10, height = 8): AiState {
+  const units = Array.from({ length: UNIT_SLOTS }, (_, slot) => ({
+    officer: 0,
+    slot,
+    status: Status.Absent,
+    x: 0,
+    y: 0,
+    flags: 0,
+    morale: 100,
+    mp: 0,
+    mode: AiMode.Charge,
+    target: NONE,
+    tx: 0,
+    ty: 0,
+    order: 0,
+  }));
+  const learn = new Uint8Array(36 * 19).fill(99);
+  learn[15 * 19 + 0] = 1;
+  learn[18 * 19 + 0] = 1;
+  learn[18 * 19 + 6] = 8;
+  learn[21 * 19 + CLASS_BAND] = 1;
+  learn[30 * 19 + CLASS_BAND] = 24;
+  learn[24 * 19 + CLASS_SUPPLY] = 1;
+  learn[33 * 19 + CLASS_SUPPLY] = 24;
+  learn[30 * 19 + 15] = 18;
+  return {
+    width,
+    height,
+    terrain: new Uint8Array(width * height).fill(0),
+    units,
+    officers: [],
+    unitAt: new Uint8Array(width * height).fill(NONE),
+    foeMap: new Uint8Array(width * height).fill(0),
+    learn,
+    items: () => ({ value: 0, type: 0 }),
+    weather: 0,
+    castable: [],
+  };
+}
+
+describe('Axis 1: Global 1599 Campaign Ledger', () => {
+  it('assigns 0 weight to doomed (황충 169 / 엄안 202) and Lv.99 maxed officers, and prioritizes early 관우 & pre-Lv.24 supports', () => {
+    const huangZhong: LedgerOfficerSnapshot = { index: 169, cls: 0, level: 48, exp: 0, strength: 95, leadership: 85, intelligence: 67 };
+    const yanYan: LedgerOfficerSnapshot = { index: 202, cls: 2, level: 45, exp: 0, strength: 86, leadership: 85, intelligence: 71 };
+    const maxedBand: LedgerOfficerSnapshot = { index: 64, cls: CLASS_BAND, level: 99, exp: 0, strength: 40, leadership: 60, intelligence: 64 };
+    const earlyGuanYu: LedgerOfficerSnapshot = { index: 1, cls: 6, level: 5, exp: 40, strength: 98, leadership: 96, intelligence: 80 };
+    const pre24MiZhu: LedgerOfficerSnapshot = { index: 64, cls: CLASS_BAND, level: 16, exp: 0, strength: 40, leadership: 60, intelligence: 64 };
+    const filler: LedgerOfficerSnapshot = { index: 254, cls: 2, level: 42, exp: 0, strength: 60, leadership: 60, intelligence: 55 };
+
+    const liuBei: LedgerOfficerSnapshot = { index: 0, cls: 1, level: 22, exp: 0, strength: 75, leadership: 85, intelligence: 64 };
+    expect(DOOMED_OFFICER_IDS.has(169)).toBe(true);
+    expect(DOOMED_OFFICER_IDS.has(202)).toBe(true);
+    expect(computeOfficerLedgerEntry(huangZhong, 3, 35).weight).toBe(0);
+    expect(computeOfficerLedgerEntry(yanYan, 3, 35).weight).toBe(0);
+    expect(computeOfficerLedgerEntry(maxedBand, 4, 42).weight).toBe(0);
+    expect(computeOfficerLedgerEntry(earlyGuanYu, 0, 2).weight).toBe(3.3);
+    expect(computeOfficerLedgerEntry(pre24MiZhu, 1, 10).weight).toBeGreaterThan(2.0);
+    expect(computeOfficerLedgerEntry(pre24MiZhu, 1, 10).weight).toBeLessThan(2.5);
+    expect(computeOfficerLedgerEntry(liuBei, 2, 18).weight).toBeLessThan(2.5);
+    expect(computeOfficerLedgerEntry(filler, 3, 35).weight).toBe(0.35);
+    expect(computeOfficerLedgerEntry(pre24MiZhu, 1, 10).weight).toBeGreaterThan(computeOfficerLedgerEntry(filler, 3, 35).weight);
+
+    const { expWeights, priorityOfficers } = buildBattleExpWeights([huangZhong, earlyGuanYu, pre24MiZhu, filler], 1, 10);
+    expect(expWeights.get(169)).toBe(0);
+    expect(priorityOfficers[0]).toBe(1);
+    expect(priorityOfficers).not.toContain(169);
+  });
+
+  it('selectLedgerFormation deploys 3 Bands + 2 Supplies on 12-slot maps, excludes doomed/maxed, and converts 관평 first with 고취구', () => {
+    const roster: LedgerOfficerSnapshot[] = [
+      { index: 0, cls: 2, level: 60, exp: 0, strength: 75, leadership: 85, intelligence: 64 },
+      { index: 1, cls: 8, level: 62, exp: 0, strength: 98, leadership: 96, intelligence: 80 },
+      { index: 2, cls: 8, level: 60, exp: 0, strength: 99, leadership: 85, intelligence: 42 },
+      { index: 64, cls: CLASS_BAND, level: 70, exp: 0, strength: 40, leadership: 60, intelligence: 64 },
+      { index: 30, cls: CLASS_BAND, level: 55, exp: 0, strength: 65, leadership: 70, intelligence: 84 },
+      { index: 127, cls: CLASS_BAND, level: 58, exp: 0, strength: 80, leadership: 75, intelligence: 74 },
+      { index: 63, cls: CLASS_SUPPLY, level: 68, exp: 0, strength: 38, leadership: 60, intelligence: 74 },
+      { index: 174, cls: CLASS_SUPPLY, level: 55, exp: 0, strength: 45, leadership: 65, intelligence: 90 },
+      { index: 125, cls: 15, level: 65, exp: 0, strength: 44, leadership: 90, intelligence: 100 },
+      { index: 53, cls: 8, level: 60, exp: 0, strength: 98, leadership: 90, intelligence: 84 },
+      { index: 154, cls: 11, level: 55, exp: 0, strength: 85, leadership: 75, intelligence: 40 },
+      { index: 23, cls: 2, level: 55, exp: 0, strength: 45, leadership: 70, intelligence: 84 },
+      { index: 169, cls: 0, level: 75, exp: 0, strength: 95, leadership: 85, intelligence: 67 }, // Doomed!
+      { index: 202, cls: 2, level: 75, exp: 0, strength: 86, leadership: 85, intelligence: 71 }, // Doomed!
+    ];
+    const picked = selectLedgerFormation(roster, [0], 12, 3, 35);
+    expect(picked.length).toBe(11);
+    expect(picked).not.toContain(169);
+    expect(picked).not.toContain(202);
+    // All 3 Bands (64, 30, 127) and both Supplies (63, 174) MUST be deployed on 12-slot battle!
+    expect(picked).toContain(64);
+    expect(picked).toContain(30);
+    expect(picked).toContain(127);
+    expect(picked).toContain(63);
+    expect(picked).toContain(174);
+
+    // Wave-1 cohort focuses on <=8 unmaxed climbers and automatically promotes Wave-2 when a Wave-1 member hits Lv.99
+    const w1 = selectWave1Cohort(roster, 8);
+    expect(w1.size).toBe(8);
+    expect(w1.has(169)).toBe(false);
+    expect(w1.has(64)).toBe(true); // Top unmaxed Band
+    expect(w1.has(127)).toBe(true); // 2nd highest unmaxed Band (Lv58 > Lv55)
+    expect(w1.has(63)).toBe(true); // Top unmaxed Supply
+    expect(w1.has(174)).toBe(true); // 2nd unmaxed Supply
+    expect(w1.has(125)).toBe(true); // Top Sorcerer
+    const rosterAfterMax = roster.map((o) => (o.index === 64 ? { ...o, level: 99 } : o));
+    const w2 = selectWave1Cohort(rosterAfterMax, 8);
+    expect(w2.has(64)).toBe(false); // Maxed Band rotated out!
+    expect(w2.has(30)).toBe(true); // Next unmaxed Band auto-promoted!
+
+    // 고취구 (0x02) prefers 관평 (127) over doomed 엄안 (202) even if 엄안 has higher level
+    const convRoster: LedgerOfficerSnapshot[] = [
+      { index: 202, cls: 2, level: 40, exp: 0, strength: 86, leadership: 85, intelligence: 71 },
+      { index: 127, cls: 7, level: 24, exp: 0, strength: 80, leadership: 75, intelligence: 74 },
+      { index: 187, cls: 2, level: 34, exp: 0, strength: 52, leadership: 70, intelligence: 87 },
+    ];
+    expect(pickConversionRecipient(convRoster, 0x02)?.index).toBe(127);
+    expect(pickConversionRecipient(convRoster, 0x01)?.index).toBe(187);
+  });
+});
+
+describe('Axis 2: Exact Combinatorial Joint Farm Optimizer', () => {
+  it('maxWeightBipartiteMatch finds the exact global maximum-weight collision-free matching', () => {
+    const weights = [
+      [100, 95, 10],
+      [98, 20, 10],
+      [10, 10, 80],
+    ];
+    // Optimal assignment: unit 0 -> col 1 (95), unit 1 -> col 0 (98), unit 2 -> col 2 (80) = 273 > greedy (100+20+80=200)!
+    const m = maxWeightBipartiteMatch(weights);
+    expect(m).toEqual([1, 0, 2]);
+  });
+
+  it('buildJointFarmCandidate produces collision-free actions, docks around protected Zombie with #18, and keeps Lv.99 off Band seats', () => {
+    const ai = makeSimpleAi(10, 8);
+    // s0: Lv.30 Band, s1: Lv.30 Supply, s2: Lv.25 Fighter (#18), s3: Lv.99 Maxed Fighter
+    ai.officers = [
+      makeOff(30, CLASS_BAND, 50, 80, 70),
+      makeOff(30, CLASS_SUPPLY, 50, 85, 70),
+      makeOff(25, 0, 85, 75, 80),
+      makeOff(99, 0, 85, 75, 80),
+      makeOff(20, 0, 60, 50, 60), // s15 Zombie enemy!
+    ];
+    ai.units[0] = { ...ai.units[0], slot: 0, officer: 0, status: Status.Field, x: 3, y: 4, mp: 60, morale: 100 };
+    ai.units[1] = { ...ai.units[1], slot: 1, officer: 1, status: Status.Field, x: 1, y: 4, mp: 50, morale: 100 };
+    ai.units[2] = { ...ai.units[2], slot: 2, officer: 2, status: Status.Field, x: 5, y: 4, mp: 40, morale: 100 };
+    ai.units[3] = { ...ai.units[3], slot: 3, officer: 3, status: Status.Field, x: 3, y: 5, mp: 40, morale: 100 };
+    // Protected Zombie at (7,4): morale=0, !Confused, Hold mode=2 so zero threat outside range 1!
+    ai.units[15] = { ...ai.units[15], slot: 15, officer: 4, status: Status.Field, x: 7, y: 4, mp: 0, morale: 0, flags: 0, mode: AiMode.Hold };
+    rebuildUnitMap(ai);
+
+    const bs = {
+      ours: [0, 1, 2, 3].map((s) => ({
+        slot: s,
+        officer: s,
+        name: `a${s}`,
+        x: ai.units[s].x,
+        y: ai.units[s].y,
+        cls: ai.officers[s].cls,
+        level: ai.officers[s].level,
+        exp: 0,
+        troops: ai.officers[s].hp,
+        maxTroops: maxHp(ai.officers[s]),
+        morale: 100,
+        mp: ai.units[s].mp,
+        flags: 0,
+      })),
+      enemies: [{
+        slot: 15,
+        officer: 4,
+        name: 'zombie',
+        x: 7,
+        y: 4,
+        cls: 0,
+        level: 20,
+        exp: 0,
+        troops: ai.officers[4].hp,
+        maxTroops: maxHp(ai.officers[4]),
+        morale: 0,
+        mp: 0,
+        flags: 0,
+        mode: AiMode.Hold,
+      }],
+    } as never;
+
+    const res = buildJointFarmCandidate({
+      bs,
+      ai,
+      activeSlots: [0, 1, 2, 3],
+      protectedSlots: new Set([15]),
+      forbidConfuseSlots: new Set([15]),
+      exitSet: new Set(),
+      blockedTileSet: new Set(),
+      reservedTileKey: -1,
+      remTurns: 15,
+      preserveHealMp: false,
+      skipPassiveEnemies: false,
+      slotExpWeights: new Map([[0, 3.5], [1, 3.5], [2, 3.0], [3, 0]]),
+      anchorCoord: [7, 4],
+      isFarmPhase: true,
+    });
+    expect(res).not.toBeNull();
+    expect(res!.actions.length).toBe(4);
+    expect(res!.zombieTargets).toEqual([15]);
+    // 1) Zero tile collisions!
+    const destKeys = new Set(res!.actions.map((a) => `${a.destX},${a.destY}`));
+    expect(destKeys.size).toBe(4);
+    // 2) NEVER casts Confuse (#15..#17) on protected morale=0 Zombie!
+    expect(res!.actions.some((a) => a.kind === DirectKind.Tactic && a.id >= 15 && a.id <= 17 && a.target === 15)).toBe(false);
+    // 3) Lv.25 fighter (s2) casts #18 on Zombie s15 OR casts a valid farming tactic; Lv.99 (s3) waits off Band seat!
+    const a2 = res!.actions.find((a) => a.slot === 2)!;
+    const a3 = res!.actions.find((a) => a.slot === 3)!;
+    expect(a2.kind).toBe(DirectKind.Tactic);
+    expect(a2.id).toBe(18);
+    expect(a2.target).toBe(15);
+    expect(a3.kind).toBe(DirectKind.Wait);
+  });
+});
+
+describe('Axis 3: Deterministic Legal Rotation Search', () => {
+  it('only tests non-blocking permutations, rescues 1-death crisis into 0-death, and prefers clean Zombie creation without regressing safety', () => {
+    const ai = makeSimpleAi(8, 6);
+    ai.officers = [makeOff(20, 0), makeOff(20, 6), makeOff(20, 6)];
+    ai.units[0] = { ...ai.units[0], slot: 0, officer: 0, status: Status.Field, x: 1, y: 2, mp: 30 };
+    ai.units[1] = { ...ai.units[1], slot: 1, officer: 1, status: Status.Field, x: 2, y: 2, mp: 30 };
+    ai.units[2] = { ...ai.units[2], slot: 2, officer: 2, status: Status.Field, x: 3, y: 2, mp: 30 };
+    rebuildUnitMap(ai);
+
+    // s0 moves into (2,2) where s1 starts! So s1 MUST act before s0 (s0-before-s1 is blocking!)
+    const blockingBase: DirectAction[] = [
+      { slot: 1, destX: 2, destY: 3, kind: DirectKind.Attack, id: 0, target: 15, text: 'atk' },
+      { slot: 0, destX: 2, destY: 2, kind: DirectKind.Tactic, id: 18, target: 15, text: 'debuff' },
+      { slot: 2, destX: 4, destY: 2, kind: DirectKind.Attack, id: 0, target: 16, text: 'atk2' },
+    ];
+    const perms = generateLegalRotations(ai, blockingBase, 7);
+    for (const p of perms) {
+      expect(isNonBlockingRotation(ai, p)).toBe(true);
+      // s1 MUST appear before s0 in EVERY generated legal rotation!
+      expect(p.findIndex((a) => a.slot === 1)).toBeLessThan(p.findIndex((a) => a.slot === 0));
+    }
+
+    // Mock verifyFn: baseline [1,0,2] suffers 1 ally death, whereas legal rotation [2,1,0] achieves 0 deaths + clean Zombie!
+    const mkVer = (overrides: Partial<RotationVerifySummary> = {}): RotationVerifySummary => ({
+      valid: true,
+      vipDeaths: 0,
+      vipWorstHpPct: 90,
+      totalAllyDeaths: 0,
+      expAvg: 24,
+      killsAvg: 0,
+      bossKilledInSim: false,
+      triggeredEndingDuel: false,
+      triggeredExit: false,
+      triggeredAmbush: false,
+      ...overrides,
+    });
+    const baseVer = mkVer({ totalAllyDeaths: 1, expAvg: 16 });
+    const res = optimizeActionRotation(
+      ai,
+      blockingBase,
+      baseVer,
+      (acts) => {
+        const key = acts.map((a) => a.slot).join(',');
+        if (key === '1,0,2') return baseVer;
+        if (key === '2,1,0') return mkVer({ totalAllyDeaths: 0, expAvg: 32 });
+        // Regression candidate with higher EXP but VIP death MUST be rejected!
+        return mkVer({ vipDeaths: 1, expAvg: 200 });
+      },
+      {
+        maxRotations: 7,
+        probeOutcome: (acts) => ({
+          cleanZombies: acts.map((a) => a.slot).join(',') === '2,1,0' ? 1 : 0,
+          weatherIsRain: false,
+        }),
+      },
+    );
+    expect(res.improved).toBe(true);
+    expect(res.ver.vipDeaths).toBe(0);
+    expect(res.ver.totalAllyDeaths).toBe(0);
+    expect(res.actions.map((a) => a.slot)).toEqual([2, 1, 0]);
+  });
+});
