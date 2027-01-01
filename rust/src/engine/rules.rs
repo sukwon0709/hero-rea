@@ -445,3 +445,21 @@ pub fn gain_exp(o: &mut Officer, id: u16, mut total: i32) -> u8 {
     o.exp = (total & 0xff) as u8;
     levels as u8
 }
+
+/// Exact MAIN.EXE start-of-turn weather step (1cb6:4cac): step toward rand(6), wrapping 0<->5.
+#[inline]
+pub fn next_weather(rng: &mut Rng, mut w: u8) -> u8 {
+    let r = rng.rand(6) as u8;
+    if w > r {
+        w = w.saturating_sub(1);
+    } else if w < r {
+        w = w.saturating_add(1);
+    }
+    if w == 0 {
+        5
+    } else if w == 5 {
+        0
+    } else {
+        w
+    }
+}

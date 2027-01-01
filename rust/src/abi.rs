@@ -4,7 +4,7 @@
 use crate::engine::ai::{action_order, ai_take_turn, execute_direct_unit, AiScratch};
 use crate::engine::combat::unit_leaves;
 use crate::engine::hex::{SimState, StaticData};
-use crate::engine::rules::Rng;
+use crate::engine::rules::{next_weather, Rng};
 use crate::engine::types::*;
 use crate::planner::context::*;
 use crate::planner::nnue;
@@ -421,12 +421,21 @@ pub fn decode_planner_input(buf: &[u8]) -> Option<PlannerInput> {
                 keep_alive_mask,
                 kill_prio_rank,
             };
-            // Propagate LLM kill_priority_slots directly into Rust's exp_weights so ALL subsystems funnel Lv.99 kills!
+            // Propagate top-6 LLM kill_priority_slots into Rust's exp_weights without lifting non-cohort benchwarmers!
             for s in 0..PLAYER_SLOTS {
                 let rk = kill_prio_rank[s];
-                if rk < PLAYER_SLOTS as u8 {
-                    let boost = (3.4 - (rk as f32) * 0.24).max(0.85);
-                    exp_weights[s] = exp_weights[s].max(boost);
+                if rk < 6 {
+                    let boost = match rk {
+                        0 => 4.2,
+                        1 => 3.8,
+                        2 => 3.5,
+                        3 => 3.1,
+                        4 => 2.8,
+                        _ => 2.5,
+                    };
+                    if exp_weights[s] >= 0.65 {
+                        exp_weights[s] = exp_weights[s].max(boost);
+                    }
                 }
             }
             if directive.win_method == 1 && directive.is_closeout(turn.saturating_add(1)) {
@@ -578,7 +587,10 @@ pub fn run_parity_step(inp_bytes: &[u8], act_bytes: &[u8], out_buf: &mut [u8]) -
         return 0;
     };
     let mut sc = AiScratch::new(inp.st.width * inp.st.height);
-    let n_acts = if !act_bytes.is_empty() { act_bytes[0] as usize } else { 0 };
+    let hdr = if !act_bytes.is_empty() { act_bytes[0] } else { 0 };
+    let full_turn = (hdr & 0x80) != 0;
+    let n_acts = (hdr & 0x7f) as usize;
+    let mut handled_mask: u16 = 0;
     for i in 0..n_acts {
         let o = 1 + i * 6;
         if o + 6 > act_bytes.len() {
@@ -602,11 +614,33 @@ pub fn run_parity_step(inp_bytes: &[u8], act_bytes: &[u8], out_buf: &mut [u8]) -
         };
         let (ok, left) = execute_direct_unit(&inp.st, &mut inp.sim, &mut sc, &act);
         if ok {
+            if (act.slot as usize) < PLAYER_SLOTS {
+                handled_mask |= 1u16 << act.slot;
+            }
             for &ls in left.as_slice() {
                 unit_leaves(&inp.st, &mut inp.sim, ls);
             }
         }
     }
+    // Pass 0 unlisted allied NPCs (e.g., 공손찬/조조/손견/도겸) in ascending slot order (aiblob.asm .fill_rest)
+    for s in 0..PLAYER_SLOTS {
+        if (handled_mask & (1u16 << s)) != 0 {
+            continue;
+        }
+        let u = inp.sim.units[s];
+        if u.status != status::FIELD
+            || u.mode == ai_mode::PLAYER
+            || (u.flags & (unit_flag::ACTED | unit_flag::CONFUSED)) != 0
+        {
+            continue;
+        }
+        let (_, left) = ai_take_turn(&inp.st, &mut inp.sim, &mut sc, s as u8);
+        for &ls in left.as_slice() {
+            unit_leaves(&inp.st, &mut inp.sim, ls);
+        }
+    }
+    // Pass 1 Prep (1cb6:3f5c..3f7d): exact 30-slot enemy regen + tryCure
+    crate::planner::sim::run_side_turn_start(&inp.st, &mut inp.sim, false);
     // Run exact enemy AI phase via action_order(false) + ai_take_turn
     let mut order = [0u8; 30];
     let n_ord = action_order(&inp.st, &mut inp.sim, false, &mut order);
@@ -619,6 +653,11 @@ pub fn run_parity_step(inp_bytes: &[u8], act_bytes: &[u8], out_buf: &mut [u8]) -
         for &ls in left.as_slice() {
             unit_leaves(&inp.st, &mut inp.sim, ls);
         }
+    }
+    if full_turn {
+        // Next turn start: 1cb6:4cac nextWeather -> 1cb6:3db2 clear + 15-slot player regen -> 1cb6:458b player tryCure
+        inp.sim.weather = next_weather(&mut inp.sim.rng, inp.sim.weather);
+        crate::planner::sim::run_side_turn_start(&inp.st, &mut inp.sim, true);
     }
 
     // Encode post-state: 4B seed + 45*6B unit(x,y,status,flags,morale,mp) + 2B off_cnt + off_cnt*4B(hp:u16,lv:u8,exp:u8)
@@ -689,8 +728,12 @@ fn rollout_continuation_score(r: &PlayoutResult, mode_hint: u8) -> f32 {
     sc -= (r.ally_deaths as f32) * 3_800.0;
     sc += r.vip_min_hp_ratio * 1_400.0;
     sc += r.ally_hp_ratio * 650.0;
-    sc += r.weighted_exp * 8.0;
-    sc -= r.enemy_hp_ratio * 1_500.0;
+    if mode_hint == 2 {
+        sc += r.weighted_exp * 35.0;
+    } else {
+        sc += r.weighted_exp * 8.0;
+        sc -= r.enemy_hp_ratio * 1_500.0;
+    }
     if mode_hint == 1 && r.final_escape_dist < 0xffff {
         sc -= (r.final_escape_dist.min(200) as f32) * 45.0;
     }
@@ -735,7 +778,7 @@ pub fn eval_candidates_rollout(inp_bytes: &[u8], cand_bytes: &[u8], out_buf: &mu
 
     let (mode_a, mode_b) = match mode_hint {
         1 => (PlayoutMode::EscapeFlank, PlayoutMode::FightThenEscape),
-        2 => (PlayoutMode::SafeFarm, PlayoutMode::Phalanx),
+        2 => (PlayoutMode::SafeFarm, PlayoutMode::SafeFarm),
         3 => (PlayoutMode::BossRush, PlayoutMode::Combat),
         _ => (PlayoutMode::Combat, PlayoutMode::Defense),
     };

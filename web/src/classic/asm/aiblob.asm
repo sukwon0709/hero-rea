@@ -32,12 +32,18 @@ PLAYER_END  equ 0xe2a2 + 15 * 14
 OFFICERS    equ 0x7a94          ; 384 * 0x2c-byte officer records in DGROUP
 OFF_SIZE    equ 0x2c
 OFF_CNT     equ 384
+TACTIC_PWR  equ 0x44c8          ; DS:0x44c8[0..35] tactic power table
 TACTIC_MP   equ 0x44ec          ; DS:0x44ec[0..35] tactic MP cost table
+LEARN_TBL   equ 0x4510          ; DS:0x4510[36 * 19] tactic learn level table
+TACTIC_TERR equ 0x47bc          ; DS:0x47bc[3 * 4] allowed terrains per element
+WEATHER_B   equ 0xe19a          ; DS:0xe196 + 4 battle weather (0..5; >=4 is RAIN)
+MAP_W       equ 0xe194          ; DS:0xe194 map width
 BOPT        equ 0x7a84          ; battleOptions word in DGROUP
 MAP_SEG_PTR equ 0x677a          ; DS:0x677a live map segment (+0x0f00 = W*H live terrain)
 TERRAIN_OFF equ 0x0f00
 TERRAIN_LEN equ 0x03c0          ; 960 B (0x12c0 - 0x0f00)
 SEG_DELTA   equ 0x313a - 0x1cb6 ; DGROUP - 1cb6 segment delta (0x1484)
+SEG_0CF5_D  equ 0x313a - 0x0cf5 ; DGROUP - 0cf5 segment delta (0x2445)
 DIR_REC     equ 6               ; [slot, destX, destY, kind, id, target]
 MAX_PKT     equ 96              ; Format v3 packet is <= 93 B (3 + 15*6)
 DIRECT_TBL  equ buf + MAX_PKT   ; 90 B (buf+96..185): disjoint from v3 packet (buf+0..92)
@@ -51,6 +57,9 @@ start:
     mov ax, ds
     sub ax, SEG_DELTA
     mov [cs:seg1cb6], ax
+    mov ax, ds
+    sub ax, SEG_0CF5_D
+    mov [cs:seg0cf5], ax
     mov byte [cs:direct_on], 0
 
     test byte [0x3a3c], 1          ; 0인 플레이 (자동전투) active?
@@ -77,12 +86,42 @@ start:
     cmp byte [cs:buf], 0xff
     je .done
 
+    ; Seed seq from BIOS PIT tick on first turn after AI load (prevents reload seq=1 collision)
+    cmp byte [cs:seq], 0
+    jne .inc_seq
+    push ds
+    xor ax, ax
+    mov ds, ax
+    mov al, [0x46c]
+    pop ds
+    and al, 0x7f
+    jnz .seq_set
+    mov al, 1
+.seq_set:
+    mov [cs:seq], al
+    jmp short .seqok
+.inc_seq:
     inc byte [cs:seq]              ; next sequence number, 1..127
     jns .seqok
     mov byte [cs:seq], 1
 .seqok:
     push cs
     pop ds
+    ; Invalidate any stale AIORDER.BIN (write 1-byte 0x00 pending marker) BEFORE dumping AISTATE.BIN
+    ; so a leftover order from a prior turn or reloaded battle can NEVER match seq!
+    mov ah, 0x3c
+    xor cx, cx
+    mov dx, oname
+    int 0x21
+    jc .write_state
+    xchg bx, ax
+    mov ah, 0x40
+    mov cx, 1
+    mov dx, zero_byte
+    int 0x21
+    mov ah, 0x3e
+    int 0x21
+.write_state:
     mov ah, 0x3c                   ; create/truncate AISTATE.BIN
     xor cx, cx
     mov dx, sname
@@ -120,9 +159,13 @@ start:
     mov ah, 1                      ; peek BIOS key buffer: abort wait immediately on keypress
     int 0x16                       ; (leaves key queued for MAIN.EXE 1cb6:3fab exit check)
     jnz .done
-    call read_orders               ; CX = bytes read (0 on error)
+    call read_orders               ; CX = bytes read (0 on error or mid-truncation)
     jc .next
+    test cx, cx                    ; 0-byte read mid-write: never treat buf[0]=0xff sentinel as ORDERS_OFF
+    jz .next
     mov al, [cs:buf]
+    cmp al, 0xff                   ; Custom AI turned off mid-wait -> exit immediately
+    je .done
     cmp al, [cs:seq]
     jne .next
 
@@ -356,27 +399,58 @@ direct_exec:
     mov al, [TACTIC_MP + bx]
     cmp [si + 0x0d], al
     jb .do_wait
+    ; Verify caster actually learned this tactic: LEARN_TBL[tid * 19 + cls] <= level
+    push bx
+    push di
+    mov di, si
+    call off_ptr                   ; BX = &officers[caster]
+    pop di
+    jc .tac_pop_wait
+    mov al, [bx + 0x20]            ; caster.cls (0..18)
+    mov cl, [bx + 0x21]            ; caster.level
+    pop bx                         ; BX = tid (0..35)
+    push bx
+    push ax
+    mov ax, bx
+    mov ah, 19
+    mul ah                         ; AX = tid * 19
+    pop dx                         ; DL = cls
+    xor dh, dh
+    add ax, dx
+    mov bx, ax
+    cmp [LEARN_TBL + bx], cl
+    pop bx                         ; preserves flags from cmp
+    ja .do_wait
     mov al, [cs:di + 5]
     cmp bl, 30
     jae .tac_set
+    xor dh, dh                     ; allowSelf = 0 (enemy target)
     cmp bl, 21
     jae .tac_ally
     cmp al, 15
     jb .do_wait
-    call chk_field
-    jc .do_wait
-    jmp short .tac_set
+    jmp short .tac_chk
 .tac_ally:
     cmp al, 15
     jae .do_wait
-    call chk_field
+    mov dh, 1                      ; allowSelf = 1 (ally target)
+.tac_chk:
+    call chk_field_cx              ; CX = &units[target], preserves AL, BX, DX, SI, DI
+    jc .do_wait
+    push ax                        ; save targetSlot
+    mov al, [TACTIC_PWR + bx]      ; power (0..2)
+    call chk_range_80              ; verify target in 0x80|power range from [0xe51e]
+    pop ax
     jc .do_wait
 .tac_set:
     mov byte [si + 0x0b], 1
     mov byte [si + 5], 0xff        ; clear stale target from prior turns
     mov [0xe520], bl
     mov [0xe51c], al
-    jmp short .ret1
+    jmp .ret1
+.tac_pop_wait:
+    pop bx
+    jmp .do_wait
 
 .do_item:
     call user_item_ptr             ; BX = &user.items[id], DL = itemId, CF=1 if invalid/empty
@@ -410,9 +484,6 @@ direct_exec:
     jae .do_wait
     call chk_field_cx              ; CX = &units[AL], preserves DI, AL, BX, DX, SI
     jc .do_wait
-    push cx                        ; walk_and_focus preserves BX, DX, DI, SI (not CX)
-    call walk_and_focus
-    pop cx
     mov dh, 3                      ; kind
     cmp dl, 0x34
     jae .sh_sub34
@@ -421,13 +492,24 @@ direct_exec:
     jae .sh_sub1e
     mov dh, 2
     sub dl, 0x1b
-    jmp short .sh_go
+    jmp short .sh_chk
 .sh_sub34:
     sub dl, 0x34
-    jmp short .sh_go
+    jmp short .sh_chk
 .sh_sub1e:
     sub dl, 0x1e
-.sh_go:
+.sh_chk:                           ; DL = power (0..2), DH = kind (1..3)
+    push dx
+    mov al, dl                     ; power
+    mov dh, 1                      ; allowSelf = 1
+    call chk_range_80              ; verify target in 0x80|power range from [0xe51e]
+    pop dx
+    jc .do_wait
+    call chk_heal_useful           ; verify heal is not wasted (mirrors 1cb6:a200 without UI)
+    jc .do_wait
+    push cx                        ; walk_and_focus preserves BX, DX, DI, SI (not CX)
+    call walk_and_focus
+    pop cx
     shl dl, 4
     or dl, dh
     xor dh, dh
@@ -442,29 +524,55 @@ direct_exec:
     jmp .item_consume
 
 .item_aheal:
-    call walk_and_focus
-    push bx
     mov al, dl
     sub al, 0x2e
     xor ah, ah
     mov cl, 3
-    div cl                         ; AH = areaSub
-    mov cl, 1
+    div cl                         ; AH = areaSub (0..2)
+    mov dh, 1
     cmp dl, 0x31
-    jb .ah_go
-    inc cx                         ; kind = 2 (morale)
-.ah_go:
-    mov al, ah
-    xor ah, ah
-    push ax                        ; areaSub
-    xor ch, ch
-    push cx                        ; kind
+    jb .ah_scan
+    inc dh                         ; DH = kind (2 = morale)
+.ah_scan:
+    mov dl, ah                     ; DL = areaSub (0..2), DH = kind (1..2)
+    push bx
+    push di
+    mov di, UNITS
+    mov bx, 15
+.ah_lp:
+    cmp byte [di + 9], 2           ; Status.Field?
+    jne .ah_next
+    push dx
+    mov cx, di
+    mov al, dl                     ; areaSub
+    mov dh, 1                      ; allowSelf = 1
+    call chk_range_80
+    pop dx
+    jnc .ah_found
+.ah_next:
+    add di, UNIT_SIZE
+    dec bx
+    jnz .ah_lp
+    pop di
+    pop bx
+    jmp .do_wait
+.ah_found:
+    pop di
+    pop bx
+    call walk_and_focus
+    push bx
+    xor ax, ax
+    mov al, dl                     ; areaSub
+    push ax
+    xor ax, ax
+    mov al, dh                     ; kind
+    push ax
     push word 0x0000
     push si
     mov ax, 0xbaf6                 ; native area heal
     call call_1cb6
     pop bx
-    jmp short .item_consume
+    jmp .item_consume
 
 .item_bomb:
     mov al, [cs:di + 5]
@@ -472,28 +580,79 @@ direct_exec:
     jb .do_wait
     call chk_field_cx              ; verify enemy target is alive on field (preserves DI, AL, BX, DX, SI)
     jc .do_wait
-    push ax                        ; preserve targetSlot across walk_and_focus
-    call walk_and_focus
-    pop ax
-    push bx
-    push ax                        ; save targetSlot
+    push ax                        ; preserve targetSlot
     mov al, dl
     sub al, 0x22
     xor ah, ah
+    push cx
     mov cl, 3
-    div cl                         ; AL = 0..2, AH = power
+    div cl                         ; AL = 0..2, AH = power (0..2)
+    pop cx
     mov dl, 2
-    sub dl, al
+    sub dl, al                     ; DL = element (0=fire, 1=water, 2=rock)
+    mov dh, ah                     ; DH = power (0..2)
+    test dl, dl
+    jnz .bomb_no_rain
+    cmp byte [WEATHER_B], 4        ; rain blocks fire books (WEATHER_TYPE[4..5] == RAIN)
+    jae .bomb_pop_wait
+.bomb_no_rain:
+    push dx
+    mov al, dh                     ; power
+    xor dh, dh                     ; allowSelf = 0
+    call chk_range_80              ; verify target in 0x80|power range from [0xe51e]
+    pop dx
+    jc .bomb_pop_wait
+    ; Verify target live terrain matches DS:TACTIC_TERR[element * 4 .. +3]
+    push bx
+    push dx
+    mov bx, cx                     ; BX = &units[target]
+    mov al, [bx + 4]               ; target.y
+    mul byte [MAP_W]               ; AX = y * width
+    mov bl, [bx + 3]               ; target.x
+    xor bh, bh
+    add bx, ax
+    mov ax, [MAP_SEG_PTR]
+    test ax, ax
+    jz .bomb_terr_bad
+    push es
+    mov es, ax
+    mov al, [es:bx + TERRAIN_OFF]
+    pop es
+    cmp al, 0xff
+    je .bomb_terr_bad
+    mov bl, dl                     ; element (0..2)
+    xor bh, bh
+    shl bx, 2
+    add bx, TACTIC_TERR
+    cmp al, [bx]
+    je .bomb_terr_ok
+    cmp al, [bx + 1]
+    je .bomb_terr_ok
+    cmp al, [bx + 2]
+    je .bomb_terr_ok
+    cmp al, [bx + 3]
+    je .bomb_terr_ok
+.bomb_terr_bad:
+    pop dx
+    pop bx
+.bomb_pop_wait:
+    pop ax
+    jmp .do_wait
+.bomb_terr_ok:
+    pop dx                         ; DL = element, DH = power
+    pop bx                         ; BX = &user.items[id]
     shl dl, 4
-    or dl, ah
+    or dl, dh                      ; DL = (element << 4) | power
+    xor dh, dh
+    call walk_and_focus            ; preserves BX, DX, DI, SI
     pop ax                         ; AL = targetSlot
+    push bx
     xor cx, cx
     mov cl, [si + 2]
     push cx                        ; user slot
     xor ah, ah
     push ax                        ; targetSlot
     push word 0x0003               ; kind = 3 (bomb)
-    xor dh, dh
     push dx
     push word 0xe52e
     mov ax, 0xe91a                 ; native bomb attack
@@ -509,14 +668,31 @@ direct_exec:
 
 .do_pass:
     call user_item_ptr             ; BX = &user.items[id], DL = itemId
-    jc .fb0
+    jc .do_wait
     mov al, [cs:di + 5]
     cmp al, 15
-    jae .fb0
+    jae .do_wait
     cmp al, [si + 2]
-    je .fb0
+    je .do_wait
     call chk_field_cx              ; CX = &units[target]
-    jc .fb0
+    jc .do_wait
+    ; Verify Manhattan distance == 1 from dest [0xe51e] to target before walking
+    push di
+    mov di, cx
+    mov al, [0xe51e]
+    sub al, [di + 3]
+    jns .dx_pos
+    neg al
+.dx_pos:
+    mov ah, [0xe51f]
+    sub ah, [di + 4]
+    jns .dy_pos
+    neg ah
+.dy_pos:
+    add al, ah
+    pop di
+    cmp al, 1
+    jne .do_wait
     push bx
     push di
     mov di, cx
@@ -537,22 +713,7 @@ direct_exec:
 .have_free:
     mov dx, bx                     ; DX = &target.items[free]
     pop bx                         ; BX = &user.items[id]
-    push cx
     call walk_and_focus            ; native c3f4 walk (preserves BX, DX, DI, SI)
-    pop di                         ; DI = &units[target]
-    mov al, [si + 3]
-    sub al, [di + 3]
-    jns .dx_pos
-    neg al
-.dx_pos:
-    mov ah, [si + 4]
-    sub ah, [di + 4]
-    jns .dy_pos
-    neg ah
-.dy_pos:
-    add al, ah
-    cmp al, 1
-    jne .ret2
     mov al, [bx]
     mov di, dx
     mov [di], al
@@ -572,6 +733,111 @@ call_1cb6:
     push cs
     push word [cs:tmp_ret]
     jmp far [cs:fn_off]
+
+; Helper: far-calls 0cf5:AX preserving exact Pascal stack frame.
+call_0cf5:
+    pop word [cs:tmp_ret]
+    mov [cs:fn0cf5_off], ax
+    push cs
+    push word [cs:tmp_ret]
+    jmp far [cs:fn0cf5_off]
+
+; Helper: checks whether target unit DS:CX is within range shape (0x80 | AL) from [0xe51e]=(destX,destY).
+; DH = allowSelf (0 or 1). Returns CF=0 if in range, CF=1 if out of range. Preserves BX, CX, DX, SI, DI.
+chk_range_80:
+    push bx
+    push dx
+    mov bx, cx
+    mov dl, [bx + 3]               ; target.x
+    sub dl, [0xe51e]
+    jns .cr_dx
+    neg dl
+.cr_dx:
+    mov ah, [bx + 4]               ; target.y
+    sub ah, [0xe51f]
+    jns .cr_dy
+    neg ah
+.cr_dy:
+    mov bl, dl
+    add bl, ah                     ; BL = |dx| + |dy|
+    jnz .cr_nz
+    test dh, dh
+    jz .cr_bad
+    jmp short .cr_ok
+.cr_nz:
+    cmp al, 0
+    je .cr_p0
+    cmp al, 1
+    je .cr_p1
+    cmp al, 2
+    jne .cr_bad
+    cmp dl, 2
+    ja .cr_bad
+    cmp ah, 2
+    ja .cr_bad
+    cmp bl, 3
+    ja .cr_bad
+    jmp short .cr_ok
+.cr_p0:
+    cmp dl, 1
+    ja .cr_bad
+    cmp ah, 1
+    ja .cr_bad
+    jmp short .cr_ok
+.cr_p1:
+    cmp bl, 2
+    ja .cr_bad
+.cr_ok:
+    pop dx
+    pop bx
+    clc
+    ret
+.cr_bad:
+    pop dx
+    pop bx
+    stc
+    ret
+
+; Helper: checks healUseful(kind=DH, targetUnit=DS:CX) without UI messages (mirrors 1cb6:a200).
+; Returns CF=0 if useful, CF=1 if wasted. Preserves BX, CX, DX, SI, DI.
+chk_heal_useful:
+    push bx
+    push cx
+    push dx
+    push di
+    mov di, cx                     ; DI = &units[target]
+    test dh, 2                     ; morale/confusion heal?
+    jz .hu_hp
+    cmp byte [di + 0x0c], 100      ; target.morale < 100?
+    jb .hu_ok
+    test byte [di + 0x0a], 0x02    ; target confused?
+    jnz .hu_ok
+.hu_hp:
+    test dh, 1                     ; HP heal?
+    jz .hu_bad
+    call off_ptr                   ; BX = &officers[target.officer]
+    jc .hu_bad
+    push bx                        ; preserve officer ptr across 0cf5:73b8
+    push bx                        ; arg0 for 0cf5:73b8(officerPtr)
+    mov ax, 0x73b8
+    call call_0cf5                 ; AX = maxHp(target)
+    pop bx
+    cmp ax, [bx + 0x1e]            ; maxHp == hp -> full -> not useful
+    je .hu_bad
+.hu_ok:
+    pop di
+    pop dx
+    pop cx
+    pop bx
+    clc
+    ret
+.hu_bad:
+    pop di
+    pop dx
+    pop cx
+    pop bx
+    stc
+    ret
 
 ; Helper: runs native 1cb6:c3f4(si) walk + 1cb6:8e82(si, 2) focus, preserving BX, DX, DI, SI.
 walk_and_focus:
@@ -896,6 +1162,9 @@ orig_bopt:    dw 0
 dgroup_seg:   dw 0
 fn_off:       dw 0
 seg1cb6:      dw 0
+fn0cf5_off:   dw 0
+seg0cf5:      dw 0
+zero_byte:    db 0
 tmp_ret:      dw 0
 orig66_off:   dw 0
 orig66_seg:   dw 0

@@ -854,12 +854,12 @@ fn score_playout_stats(
             // Strictly <= 55,000 (< 1 ally death 65k/110k) so safe 0-death Escape ALWAYS beats any risky fighting plan!
             sc -= (target_rem_dir - avg_won_turn).min(10.0) * 5_500.0;
         }
-        if matches!(dir.phase, 1 | 2) && !dir_closeout && avg_deaths <= best_win_deaths + 0.5 {
-            sc += avg_funnel_exp * 260.0 + avg_full_exp * 110.0;
+        if matches!(dir.phase, 1 | 2) && !dir_closeout && avg_deaths <= best_win_deaths + 0.25 {
+            sc += avg_funnel_exp * 340.0 + avg_full_exp * 160.0;
             if dir.closeout_turn > inp.turn.saturating_add(1) {
                 let target_rem = dir.closeout_turn.saturating_sub(inp.turn.saturating_add(1)) as f64;
                 if avg_won_turn + 2.0 < target_rem && (!is_escape_plan || avg_foe_left >= 2.0) {
-                    sc -= (target_rem - avg_won_turn).min(12.0) * 6_500.0;
+                    sc -= (target_rem - avg_won_turn).min(12.0) * 7_500.0;
                 }
             }
         }
@@ -1399,7 +1399,11 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         if has_survive_or_npc {
             specs.push((PolicyStyle::SurviveHold, true, PlayoutSchedule::single(PlayoutMode::SurviveHold)));
         }
-        if ctx.safe_farm_allowed {
+        let dir_farm_active = inp.directive.active
+            && inp.directive.phase == 2
+            && inp.directive.focus_mask == 0
+            && !inp.directive.is_closeout(inp.turn.saturating_add(1));
+        if ctx.safe_farm_allowed || dir_farm_active {
             let non_sb_alive = (PLAYER_SLOTS..UNIT_SLOTS).any(|s| {
                 if inp.sim.units[s].status != status::FIELD {
                     return false;
@@ -1409,7 +1413,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                 su8 != ctx.sandbag_slot && !is_pb
             });
             let farm_foe_cap = (ctx.tracked_ours.len() + 5).max(8).min(12);
-            if !non_sb_alive || (ctx.init_enemy_count <= farm_foe_cap && ctx.nearby_charging_enemies <= 6) {
+            if dir_farm_active || !non_sb_alive || (ctx.init_enemy_count <= farm_foe_cap && ctx.nearby_charging_enemies <= 6) {
                 specs.push((PolicyStyle::SafeFarm, true, PlayoutSchedule::single(PlayoutMode::SafeFarm)));
             }
             if non_sb_alive
@@ -1430,8 +1434,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             }
         }
         if !ctx.all_rec_coords.is_empty()
-            && !ctx.has_band_unit
-            && !ctx.has_area_heal
+            && ((!ctx.has_band_unit && !ctx.has_area_heal) || dir_farm_active)
             && full_horizon >= 8
             && inp.survive_victory_turn == 0
             && !ctx.has_victory_switches

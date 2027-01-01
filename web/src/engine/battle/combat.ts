@@ -425,8 +425,20 @@ export function useTacticBookItem(
   const terr = terrainAt(s, tu.x, tu.y);
   if (!tacticTerrainOk(element, terr)) return res;
 
+  if (!nonLethalOnly) {
+    // Bit-exact MAIN.EXE 1cb6:e91a (kind=3) -> 1cb6:ec82: sets Visible, calls setMorale (confusion + RNG), computes mustLeave.
+    const h = fight(s, userSlot, targetSlot, 3, (element << 4) | power);
+    o.items[itemIdx] = NONE;
+    u.flags |= UnitFlag.Acted;
+    res.hits.push(h);
+    res.left.push(...h.left);
+    res.ok = true;
+    return res;
+  }
+
   const ot = officerOf(s, targetSlot);
   const hpBefore = ot.hp;
+  if (hpBefore <= 1) return res;
   const dmgRaw = tacticDamage(s.rng, {
     kind: 3,
     element,
@@ -437,20 +449,18 @@ export function useTacticBookItem(
     weather: s.weather,
     targetHp: hpBefore,
   });
-  const dmg = nonLethalOnly ? Math.min(dmgRaw, Math.max(0, hpBefore - 1)) : dmgRaw;
-  if (nonLethalOnly && hpBefore <= 1) return res;
+  const dmg = Math.min(dmgRaw, Math.max(0, hpBefore - 1));
   const mLossRaw = moraleLoss(3, dmg, hpBefore, ot.level, tu.morale);
-  const mLoss = nonLethalOnly ? Math.min(mLossRaw, Math.max(0, tu.morale - 1)) : mLossRaw;
-  const killed = !nonLethalOnly && dmg === hpBefore;
-  const gained = combatExp(sideOf(userSlot), o.level, ot.level, killed, targetSlot);
+  const mLoss = Math.min(mLossRaw, Math.max(0, tu.morale - 1));
+  const gained = combatExp(sideOf(userSlot), o.level, ot.level, false, targetSlot);
 
-  ot.hp = Math.max(nonLethalOnly ? 1 : 0, hpBefore - dmg);
-  if (mLoss > 0) tu.morale = Math.max(nonLethalOnly ? 1 : 0, tu.morale - mLoss);
+  if (!(u.flags & UnitFlag.Visible)) u.flags |= UnitFlag.Visible;
+  ot.hp = Math.max(1, hpBefore - dmg);
+  if (mLoss > 0) setMorale(s.rng, tu, ot.lead, Math.max(1, tu.morale - mLoss));
   exp(s, userSlot, gained);
   o.items[itemIdx] = NONE;
   u.flags |= UnitFlag.Acted;
   res.hits.push({ attacker: userSlot, defender: targetSlot, damage: dmg, moraleLoss: mLoss, exp: gained, counter: null, left: [] });
-  if (!nonLethalOnly && mustLeave(ot, tu)) res.left.push(targetSlot);
   res.ok = true;
   return res;
 }

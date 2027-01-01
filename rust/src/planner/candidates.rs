@@ -164,8 +164,10 @@ pub fn generate_unit_candidates(
             let oid_tie = (0xffffu16.saturating_sub(sim.units[os as usize].officer)) as u64;
             return (base_k << 16) | oid_tie;
         }
+        let ew = inp.exp_weights[os as usize];
+        let ew_tier: u64 = if ew >= 2.2 { 2 } else if ew >= 1.1 { 1 } else { 0 };
         let has_4mp = oo.level >= 24 && matches!(oo.cls, 1 | 2 | 4 | 5 | 6 | 7 | 8 | 12 | 15);
-        let base_k = lv * lv * lv * 10 + lv * 100 + (oo.exp as u64) + if has_4mp { 18_000 } else { 0 };
+        let base_k = ew_tier * 50_000_000 + lv * lv * lv * 10 + lv * 100 + (oo.exp as u64) + if has_4mp { 18_000 } else { 0 };
         let oid_tie = (0xffffu16.saturating_sub(sim.units[os as usize].officer)) as u64;
         (base_k << 16) | oid_tie
     };
@@ -257,26 +259,51 @@ pub fn generate_unit_candidates(
             }
         }
     }
+    let is_cohort_climber = o.level < 99
+        && !(o.intel == 94 && o.level >= 98)
+        && (vip || inp.exp_weights[slot as usize] >= 2.2);
     let farm_funnel_mult = if is_farm && o.level < 99 && !(o.intel == 94 && o.level >= 98) {
         if (is_band || is_supply) && o.level < 24 {
-            2.95
-        } else if (is_band || is_supply) && o.level < max_field_lv {
-            2.50
-        } else if o.cls == CLASS_SORCERER && o.level < max_field_lv {
-            2.05
+            3.20
+        } else if (is_band || is_supply) && (is_cohort_climber || o.level < max_field_lv) {
+            if is_cohort_climber { 3.80 } else { 1.40 }
+        } else if o.cls == CLASS_SORCERER && (is_cohort_climber || o.level < max_field_lv) {
+            if is_cohort_climber { 3.40 } else { 1.40 }
+        } else if vip {
+            3.60
         } else {
             match lv99_rank {
                 0 => if o.level >= 35 { 6.20 } else { 4.20 },
-                1 => 2.40,
-                2 => 1.20,
+                1 => 2.80,
+                2 => 1.50,
                 _ => 0.30,
             }
         }
     } else if is_funnel_carry && o.level < 99 && !(o.intel == 94 && o.level >= 98) {
-        match lv99_rank {
-            0 => 3.20,
-            1 => 1.55,
-            _ => 0.70,
+        if vip || is_cohort_climber {
+            match lv99_rank {
+                0 => 3.40,
+                1 => 2.10,
+                _ => 1.75,
+            }
+        } else {
+            match lv99_rank {
+                0 => 2.60,
+                1 => 1.35,
+                _ => 0.55,
+            }
+        }
+    } else if !is_escape && o.level < 99 && !(o.intel == 94 && o.level >= 98) {
+        if is_cohort_climber {
+            match lv99_rank {
+                0 => 1.55,
+                1 => 1.35,
+                _ => 1.25,
+            }
+        } else if inp.exp_weights[slot as usize] < 0.75 && o.level >= 18 {
+            0.60
+        } else {
+            1.0
         }
     } else {
         1.0
@@ -508,6 +535,18 @@ pub fn generate_unit_candidates(
     } else {
         None
     };
+    let adj_other_band = |tx: usize, ty: usize| -> bool {
+        for dir in 0..4usize {
+            let Some((nx, ny)) = neighbour(st, tx, ty, dir) else {
+                continue;
+            };
+            let ns = sim.unit_at(st, nx, ny);
+            if ns != NONE && ns != slot && side_of(ns) && sim.officer_of(ns).cls == CLASS_BAND {
+                return true;
+            }
+        }
+        false
+    };
     let band_cross_bonus = |tx: usize, ty: usize| -> f32 {
         if is_escape
             || (is_boss_direct && my_dist > 6)
@@ -523,6 +562,9 @@ pub fn generate_unit_candidates(
             .filter(|&&es| es != ctx.sandbag_slot && !(!inp.rout_victory_only && es == ctx.boss_slot))
             .count();
         let farm_hub_active = is_farm && (alive_enemies.len() <= 2 || non_sb_cnt_pre == 0);
+        // During normal CLEAR_THREATS (non-farm), only grant marching Band cohesion when NOT retreating backward away from the frontline!
+        let nd_fwd = uctx.goal_dist.map_or(my_dist, |gd| gd[ty * st.width + tx]);
+        let fwd_march_ok = is_farm || nd_fwd <= my_dist || my_dist <= 8;
         for dir in 0..4usize {
             let Some((nx, ny)) = neighbour(st, tx, ty, dir) else {
                 continue;
@@ -540,23 +582,28 @@ pub fn generate_unit_candidates(
             let no = sim.officer_of(ns);
             let nmax = max_mp(no).min(255) as u8;
             let nmp = sim.units[ns as usize].mp;
+            let n_cohort = no.level < 99 && (ctx.is_vip(ns) || inp.exp_weights[ns as usize] >= 2.0);
             if is_band {
-                if is_farm && no.cls == CLASS_BAND {
-                    bonus += 1_650.0; // Perpetual Band-to-Band orthogonal MP battery!
+                if no.cls == CLASS_BAND {
+                    if is_farm {
+                        bonus += 1_650.0; // Perpetual Band-to-Band orthogonal MP battery!
+                    } else if fwd_march_ok {
+                        bonus += 290.0; // Keep Band #1 & #2 marching together in CLEAR_THREATS without camping behind the front!
+                    }
                 } else if is_farm && no.cls == CLASS_SUPPLY && nmp < 24 {
                     bonus += 1_150.0; // Keep Supply infinitely charged for #24/#33 heals!
                 } else if nmax >= 12 && nmp < 16 {
-                    bonus += if ctx.hold_boss_cleanup && !is_farm { 380.0 } else if is_farm { 720.0 } else { 190.0 };
+                    bonus += if ctx.hold_boss_cleanup && !is_farm { 380.0 } else if is_farm { 720.0 } else if fwd_march_ok { 210.0 } else { 90.0 };
                 } else if nmax >= 8 && (nmp < nmax || no.cls == CLASS_BAND || no.cls == CLASS_SUPPLY || no.cls == CLASS_SORCERER || is_farm) {
-                    bonus += if is_farm { 520.0 } else { 75.0 };
+                    bonus += if is_farm { 520.0 } else if fwd_march_ok && n_cohort { 130.0 } else if fwd_march_ok { 70.0 } else { 0.0 };
                 }
             } else if no.cls == CLASS_BAND {
                 if is_farm && is_supply && u.mp < 24 {
                     bonus += 1_350.0;
                 } else if my_mp_starved {
-                    bonus += if ctx.hold_boss_cleanup && !is_farm { 360.0 } else if is_farm { 1_150.0 } else { 180.0 };
+                    bonus += if ctx.hold_boss_cleanup && !is_farm { 360.0 } else if is_farm { 1_150.0 } else if fwd_march_ok { 200.0 } else { 80.0 };
                 } else if my_needs_mp || is_supply || o.cls == CLASS_SORCERER || (is_farm && my_max_mp >= 8) {
-                    bonus += if is_farm { 580.0 } else { 75.0 };
+                    bonus += if is_farm { 580.0 } else if fwd_march_ok && is_cohort_climber { 130.0 } else if fwd_march_ok { 70.0 } else { 0.0 };
                 }
             }
         }
@@ -3581,7 +3628,7 @@ pub fn generate_unit_candidates(
                     && !is_band
                     && !is_supply
                     && !vip
-                    && band_cross_bonus(tx, ty) <= 0.0
+                    && !adj_other_band(tx, ty)
                     && u.mp < TACTIC_MP[tid as usize].saturating_add(8);
                 let nf = units_in_range_into(st, sim, slot, p | 0x80, tx, ty, false, None, &mut range_buf);
                 for fi in 0..nf {
@@ -3593,7 +3640,7 @@ pub fn generate_unit_candidates(
                     if already_conf && keep_boss_mp {
                         continue;
                     }
-                    let vip_or_r0_safe_conf = (vip || lv99_rank == 0)
+                    let vip_or_r0_safe_conf = (vip || lv99_rank <= 2 || is_cohort_climber)
                         && o.level < 99
                         && !is_farm
                         && !is_escape
@@ -3602,8 +3649,8 @@ pub fn generate_unit_candidates(
                         && !is_boss_strike
                         && !lethal
                         && attackers == 0
-                        && prog >= (max_safe_prog - 1).max(1)
-                        && u.mp >= TACTIC_MP[tid as usize].saturating_add(if vip { 8 } else { 12 });
+                        && prog >= (max_safe_prog - 2).max(0)
+                        && u.mp >= TACTIC_MP[tid as usize].saturating_add(if vip || is_cohort_climber { 6 } else { 12 });
                     let safe_idle_conf = already_conf
                         && !is_farm
                         && !is_escape
@@ -3640,7 +3687,7 @@ pub fn generate_unit_candidates(
                         + 8.0 * (if is_farm || (is_survive_hold && !lethal && attackers == 0) { 44.0 } else if safe_idle_conf { 16.0 } else { 22.0 }) * w_exp
                         + (if is_farm || (is_survive_hold && safe_idle_conf) { 920.0 } else if safe_idle_conf { 180.0 } else { threat_val })
                         + (if is_safe_kite && !already_conf && !vip { 480.0 } else { 0.0 })
-                        + (if vip_or_r0_safe_conf && !already_conf { 220.0 } else if is_funnel_carry && vip && o.level < 35 && attackers == 0 && !lethal { 650.0 } else { 0.0 })
+                        + (if vip_or_r0_safe_conf && !already_conf { 260.0 } else if is_funnel_carry && vip && o.level < 35 && attackers == 0 && !lethal { 650.0 } else { 0.0 })
                         - (TACTIC_MP[tid as usize] as f32) * (if is_farm || is_survive_hold { 8.0 } else { 1.8 });
                     let needs_mobile_backup = is_farm
                         && farm_phase_b
@@ -3717,13 +3764,13 @@ pub fn generate_unit_candidates(
                     && !is_band
                     && !is_supply
                     && !vip
-                    && band_cross_bonus(tx, ty) <= 0.0
+                    && !adj_other_band(tx, ty)
                     && u.mp < TACTIC_MP[tid as usize].saturating_add(8);
                 let mdrop_pad: u8 = if !has_hp_heal_cap && !is_band && !is_supply { 4 } else { 12 };
-                let climber_mdrop = (lv99_rank == 0 || (o.level < 35 && (6..=8).contains(&o.cls)))
+                let climber_mdrop = (lv99_rank <= 2 || is_cohort_climber || (o.level < 35 && (6..=8).contains(&o.cls)))
                     && o.level < 99
                     && !ctx.hold_boss_cleanup
-                    && prog >= (max_safe_prog - 1).max(0)
+                    && prog >= (max_safe_prog - 2).max(0)
                     && u.mp >= TACTIC_MP[tid as usize].saturating_add(mdrop_pad);
                 let safe_combat_mdrop = !is_farm
                     && !is_escape
@@ -3755,8 +3802,8 @@ pub fn generate_unit_candidates(
                     let sc = pos_sc
                         + vip_pos_adj
                         + (if safe_combat_mdrop && !is_survive_hold { (prog as f32) * prog_mult } else { act_prog_bonus })
-                        + 8.0 * (if is_farm || is_survive_hold { 44.0 } else if climber_mdrop { 22.0 } else { 14.0 }) * w_exp
-                        + (if is_farm || is_survive_hold { 860.0 } else if climber_mdrop { 210.0 } else { 110.0 })
+                        + 8.0 * (if is_farm || is_survive_hold { 44.0 } else if climber_mdrop { 24.0 } else { 14.0 }) * w_exp
+                        + (if is_farm || is_survive_hold { 860.0 } else if climber_mdrop { 260.0 } else { 110.0 })
                         - (TACTIC_MP[tid as usize] as f32) * 1.1;
                     offer(ScoredAction {
                         action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Tactic, id: tid, target: es },
@@ -3779,7 +3826,7 @@ pub fn generate_unit_candidates(
                     && !is_band
                     && !is_supply
                     && !vip
-                    && band_cross_bonus(tx, ty) <= 0.0
+                    && !adj_other_band(tx, ty)
                     && u.mp < TACTIC_MP[tid as usize].saturating_add(8);
                 for ai in 0..na {
                     let aslot = range_buf[ai];
@@ -3855,6 +3902,8 @@ pub fn generate_unit_candidates(
                     let is_hp_heal_tac = (hkind & 1) != 0;
                     let half_mp: u8 = if is_supply && o.level < 24 {
                         ((max_mp(o) / 3).min(240) as u8).max(6)
+                    } else if is_cohort_climber && !is_supply && TACTIC_MP[tid as usize] <= 6 {
+                        8
                     } else {
                         ((max_mp(o) / 2).min(240) as u8).max(12)
                     };
@@ -3865,18 +3914,18 @@ pub fn generate_unit_candidates(
                     } else if !has_hp_heal_cap {
                         4
                     } else {
-                        12
+                        10
                     };
-                    let free_march_climber_sup = (vip || lv99_rank == 0 || is_band || is_supply)
+                    let free_march_climber_sup = (vip || lv99_rank <= 2 || is_cohort_climber || is_band || is_supply)
                         && o.level < 99
-                        && ctx.nearby_charging_enemies == 0
                         && !is_escape
                         && !ctx.pace_tight
                         && !ctx.hold_boss_cleanup
                         && !is_boss_strike
                         && !lethal
                         && attackers == 0
-                        && prog >= (max_safe_prog - 1).max(0)
+                        && (ctx.nearby_charging_enemies == 0 || TACTIC_MP[tid as usize] <= 6)
+                        && prog >= (max_safe_prog - 2).max(0)
                         && u.mp >= TACTIC_MP[tid as usize].saturating_add(free_march_mp_pad);
                     let advance_support = funnel_march_support
                         || free_march_climber_sup
@@ -3917,7 +3966,7 @@ pub fn generate_unit_candidates(
                     let mut sc = pos_sc
                         + (if vip { vip_pos_adj } else { 0.0 })
                         + (if pure_advance_idle { (prog as f32) * prog_mult } else { act_prog_bonus })
-                        + (exp_gain as f32) * (if farm_idle_ok { 44.0 } else if funnel_rank0_mp_drain && lv99_rank == 0 { 36.0 } else if useful_hp || useful_cure { 22.0 } else if funnel_march_support { 28.0 } else if free_march_climber_sup { 20.0 } else if vip_safe_support { 20.0 } else { 14.0 }) * w_exp
+                        + (exp_gain as f32) * (if farm_idle_ok { 44.0 } else if funnel_rank0_mp_drain && lv99_rank == 0 { 36.0 } else if useful_hp || useful_cure { 22.0 } else if funnel_march_support { 28.0 } else if free_march_climber_sup { 22.0 } else if vip_safe_support { 20.0 } else { 14.0 }) * w_exp
                         + (if is_tactic_burn && !lethal && attackers == 0 && o.level < 99 {
                             if hkind == 2 { 3_600.0 } else { 3_200.0 }
                         } else if farm_idle_ok || (is_survive_hold && !lethal && attackers == 0) {
@@ -3935,13 +3984,13 @@ pub fn generate_unit_candidates(
                         } else if funnel_march_support {
                             320.0
                         } else if free_march_climber_sup {
-                            160.0
+                            210.0
                         } else if advance_support {
                             95.0
                         } else {
                             0.0
                         })
-                        - (TACTIC_MP[tid as usize] as f32) * 1.1;
+                        - (TACTIC_MP[tid as usize] as f32) * (if is_farm { 28.0 } else if !a_danger && a_ratio >= 0.65 { 14.0 } else { 1.1 });
                     // Yield non-urgent #21/#24 support targets to unacted Rank #0 carry so Rank #0 drains MP first!
                     if (farm_phase_b || is_funnel_carry)
                         && lv99_rank >= 1
@@ -3997,6 +4046,7 @@ pub fn generate_unit_candidates(
                 }
                 let mut total_heal_val = 0.0f32;
                 let mut urgent_cnt = 0usize;
+                let mut vip_urgent = false;
                 for ai in 0..na {
                     let aslot = range_buf[ai];
                     let au = &sim.units[aslot as usize];
@@ -4010,27 +4060,41 @@ pub fn generate_unit_candidates(
                         if a_danger {
                             total_heal_val += if a_vip { 4_200.0 } else { 1_550.0 };
                             urgent_cnt += 1;
-                        } else if a_ratio < 0.55 || (a_vip && a_ratio < 0.74) {
+                            if a_vip {
+                                vip_urgent = true;
+                            }
+                        } else if a_ratio < 0.55 || (a_vip && a_ratio < 0.72) {
                             urgent_cnt += 1;
+                            if a_vip {
+                                vip_urgent = true;
+                            }
                         }
                     }
                     if (hkind & 2) != 0 && ((au.flags & unit_flag::CONFUSED) != 0 || au.morale < 65) {
                         if (au.flags & unit_flag::CONFUSED) != 0 {
                             total_heal_val += if a_vip { 6_200.0 } else { 420.0 };
                             urgent_cnt += 1;
+                            if a_vip {
+                                vip_urgent = true;
+                            }
                         } else {
                             total_heal_val += 340.0;
                         }
                     }
                 }
+                let adj_band_here = adj_other_band(tx, ty);
+                // NEVER waste 24-40 MP upgraded AoE (#31/#32/#34/#35) on 1 minor scratch; require >=2 urgent allies or VIP emergency!
+                if sub > 0 && !is_tactic_burn && urgent_cnt < 2 && !vip_urgent {
+                    continue;
+                }
                 let farm_keep_boss_mp = is_farm
                     && ctx.boss_on_rec
                     && ctx.sandbag_slot == ctx.boss_slot
-                    && ctx.rem_turns <= ctx.finish_buffer + 10
+                    && ctx.rem_turns <= ctx.finish_buffer + 12
                     && !is_band
                     && !is_supply
                     && !vip
-                    && band_cross_bonus(tx, ty) <= 0.0;
+                    && !adj_band_here;
                 let sorc_safe_farm_area = is_farm
                     && farm_phase_b
                     && o.cls == CLASS_SORCERER
@@ -4048,12 +4112,16 @@ pub fn generate_unit_candidates(
                 } else if is_area_hp_heal {
                     ((max_mp(o) / 2).min(240) as u8).max(20)
                 } else if is_band || is_supply {
-                    12
+                    16
                 } else {
                     16
                 };
                 let has_spare_mp = u.mp >= TACTIC_MP[tid as usize].saturating_add(area_mp_pad);
-                let idle_area_exp = !is_escape
+                let combat_idle_mp_ok = live_rem_turns <= 10
+                    || (adj_band_here && (u.mp as u16) >= ((max_mp(o) * 60) / 100))
+                    || (u.mp as u16) >= ((max_mp(o) * 82) / 100).max(TACTIC_MP[tid as usize] as u16 + 24);
+                let idle_area_exp = sub == 0
+                    && !is_escape
                     && !lethal
                     && attackers == 0
                     && o.level < 99
@@ -4061,11 +4129,13 @@ pub fn generate_unit_candidates(
                         || (is_farm && ((!farm_keep_boss_mp && (farm_phase_b || is_band || is_supply || sorc_safe_farm_area || vip)) || has_spare_mp))
                         || is_survive_hold
                         || (has_spare_mp
+                            && combat_idle_mp_ok
                             && !ctx.pace_tight
                             && !ctx.hold_boss_cleanup
                             && !is_boss_strike
                             && prog >= (max_safe_prog - 1).max(1)));
-                if urgent_cnt > 0 || total_heal_val > 250.0 || idle_area_exp {
+                let non_urgent_heal_ok = total_heal_val > 250.0 && (is_farm || urgent_cnt > 0 || combat_idle_mp_ok);
+                if urgent_cnt > 0 || non_urgent_heal_ok || idle_area_exp {
                     let is_farm_area = is_tactic_burn
                         || (is_farm
                             && ((!farm_keep_boss_mp && (non_sb_foes == 0 || is_band || is_supply || sorc_safe_farm_area || vip)) || has_spare_mp));
@@ -4077,7 +4147,7 @@ pub fn generate_unit_candidates(
                         + (if is_tactic_burn { 3_800.0 } else if is_farm_area || is_survive_hold { 620.0 } else if idle_area_exp { 160.0 } else { 0.0 })
                         + total_heal_val
                         + (urgent_cnt as f32) * 950.0
-                        - (TACTIC_MP[tid as usize] as f32) * 1.1;
+                        - (TACTIC_MP[tid as usize] as f32) * (if is_farm && urgent_cnt == 0 { 34.0 } else if urgent_cnt == 0 { 18.0 } else { 1.1 });
                     offer(ScoredAction {
                         action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Tactic, id: tid, target: NONE },
                         score: sc,
@@ -4177,6 +4247,9 @@ pub fn generate_unit_candidates(
                             continue;
                         }
                         if is_farm && !a_danger && (scarce_rec || (a_ratio >= 0.45 && (!ctx.all_rec_coords.is_empty() || ctx.has_heal_tactic))) {
+                            continue;
+                        }
+                        if (is_supply || is_band || o.cls == CLASS_SORCERER) && !a_danger && a_ratio >= 0.50 && ctx.has_heal_tactic {
                             continue;
                         }
                         let thresh = if scarce_rec {
@@ -5508,6 +5581,9 @@ pub fn generate_seed_plan_full_at_step(
     let early_snowball_ord = !our_slots.is_empty() && (sub99_lv_sum as f32) / (our_slots.len() as f32) < 16.0;
     for &s in &our_slots {
         let oo = sim.officer_of(s);
+        if oo.cls == CLASS_BAND || oo.cls == CLASS_SUPPLY {
+            continue;
+        }
         if oo.level < 99 && !(oo.intel == 94 && oo.level >= 98) {
             let lv = oo.level as u32;
             let key = if early_snowball_ord && oo.level < 24 {
@@ -5518,10 +5594,12 @@ pub fn generate_seed_plan_full_at_step(
                 let stat = (oo.force as u32) + (oo.lead as u32);
                 ew * 10_000 + lv * 200 + stat + (oo.exp as u32)
             } else {
+                let ew = inp.exp_weights[s as usize];
+                let ew_tier: u32 = if ew >= 2.2 { 2 } else if ew >= 1.1 { 1 } else { 0 };
                 let mmp = max_mp(oo) as u32;
                 let mp_b = if oo.level >= 24 && mmp >= 48 { mmp * 12 } else { 0 };
                 let cls_b = if oo.level >= 24 && oo.cls == 5 { 600 } else { 0 };
-                lv * lv * 6 + lv * 100 + (oo.exp as u32) + mp_b + cls_b
+                ew_tier * 2_000_000 + lv * lv * 6 + lv * 100 + (oo.exp as u32) + mp_b + cls_b
             };
             sub99_list[sub99_len] = (s, key);
             sub99_len += 1;

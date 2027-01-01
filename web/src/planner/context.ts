@@ -606,6 +606,44 @@ export function computeExpWeights(
   const secondaryLv = secondaryCarrySlot >= 0 ? (bs.ours.find((x) => x.slot === secondaryCarrySlot)?.level ?? 1) : 1;
   const secondaryCatchup = !earlyGrowth && primaryLv >= 8 && secondaryLv < 15 && primaryLv >= secondaryLv + 3;
 
+  // General 6-climber Lv.99 cohort (works identically in Classic Mode without hardcoded IDs!):
+  // Leader + Top-2 Elite Martial Carries (force>=90, force>=98 preferred) + #1 Band + #1 Supply + #1 Sorcerer!
+  let effCohort: ReadonlySet<number> | null = cohortOfficers && cohortOfficers.size > 0
+    ? cohortOfficers
+    : (() => {
+        const sub99 = bs.ours.filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98));
+        if (sub99.length <= 6) return null;
+        const set = new Set<number>();
+        const ldr = sub99.find((u) => u.slot === bs.leader);
+        if (ldr) set.add(ldr.officer);
+        const topBand = sub99
+          .filter((u) => u.cls === CLASS_BAND)
+          .sort((a, b) => b.level - a.level || b.exp - a.exp || a.slot - b.slot)[0];
+        if (topBand) set.add(topBand.officer);
+        const topSup = sub99
+          .filter((u) => u.cls === CLASS_SUPPLY)
+          .sort((a, b) => b.level - a.level || b.exp - a.exp || a.slot - b.slot)[0];
+        if (topSup) set.add(topSup.officer);
+        const topSorc = sub99
+          .filter((u) => u.cls === 15)
+          .sort((a, b) => b.level - a.level || b.exp - a.exp || a.slot - b.slot)[0];
+        if (topSorc) set.add(topSorc.officer);
+        const martial = sub99
+          .filter((u) => !set.has(u.officer) && u.cls !== CLASS_BAND && u.cls !== CLASS_SUPPLY && u.cls !== 15)
+          .sort((a, b) => {
+            const sc = (u: typeof a) =>
+              ((u.force ?? 0) >= 98 ? 45 : (u.force ?? 0) >= 95 ? 18 : 0) +
+              u.level * 1.4 +
+              ((u.force ?? 0) + (u.lead ?? 0)) * 0.2;
+            return sc(b) - sc(a) || a.slot - b.slot;
+          });
+        for (const u of martial) {
+          if (set.size >= 6) break;
+          set.add(u.officer);
+        }
+        return set;
+      })();
+
   for (const u of bs.ours) {
     if (u.level >= 99) {
       out.set(u.slot, 0.04);
@@ -638,25 +676,27 @@ export function computeExpWeights(
     } else if (earlySnowball && (u.force ?? 0) + (u.lead ?? 0) >= 165 && u.level < 18) {
       w += earlyGrowth ? 1.60 : 1.15;
     }
-    if (isLeader && (u.level < 28 || u.level < avgLv + 4 || u.level < 65)) {
+    if (isLeader && (u.level < 28 || u.level < avgLv + 4 || u.level < 99)) {
       if (earlyGrowth) {
         w += 0.45; // Let primary carry pull ahead first in #1-#3, then leader ramps from #4 onward
       } else {
-        w += u.level < 12 ? 3.45 : u.level < 16 ? 2.65 : u.level < 28 ? 1.65 : 0.85;
+        w += u.level < 12 ? 3.45 : u.level < 16 ? 2.65 : u.level < 28 ? 1.65 : 1.15;
         if (u.level + 6 <= maxLv && u.level < 20) w += 0.75;
       }
     }
     if (isSupport && u.level < 24) {
-      w += earlySnowball ? 1.65 : 0.65;
+      w += earlySnowball ? 1.65 : 0.85;
+    } else if (isSupport && effCohort?.has(u.officer)) {
+      w += 0.95; // Concentrate Band #1 & Supply #1 to Lv.99!
     }
-    if (u.cls === 15 && u.level < 20) w += 1.25;
+    if (u.cls === 15 && (u.level < 20 || effCohort?.has(u.officer))) w += u.level < 20 ? 1.25 : 0.85;
     if (u.cls === 14 && u.level < 14) w += 0.85;
     if (u.cls >= 3 && u.cls <= 5 && u.level < 12 && (u.intel ?? 0) >= 70) {
       w += 0.55;
     }
-    if (prio.has(u.officer) && !(earlyGrowth && isLeader)) w += earlyGrowth ? 0.35 : 0.30;
-    if (cohortOfficers && cohortOfficers.size > 0 && !earlyGrowth) {
-      w *= cohortOfficers.has(u.officer) ? 1.35 : 0.45;
+    if (prio.has(u.officer) && !(earlyGrowth && isLeader)) w += earlyGrowth ? 0.35 : 0.45;
+    if (effCohort && effCohort.size > 0 && !earlyGrowth) {
+      w *= effCohort.has(u.officer) ? 1.75 : 0.32;
     }
     out.set(u.slot, w);
   }
@@ -726,13 +766,18 @@ export function pickSandbagSlot(
   return bestSlot;
 }
 
-/** Exact MAIN.EXE start-of-turn recovery (1cb6:7cc8): terrain regen + Band MP adjacency. */
+/** Exact MAIN.EXE start-of-turn recovery (1cb6:7cc8): terrain regen + Band MP adjacency + empty-slot RNG parity. */
 export function applySideRegen(ai: AiState, playerSide: boolean): void {
   const start = playerSide ? 0 : PLAYER_SLOTS;
   const end = playerSide ? PLAYER_SLOTS : UNIT_SLOTS;
   for (let slot = start; slot < end; slot++) {
     const u = ai.units[slot];
-    if (u.status !== Status.Field) continue;
+    if (u.status !== Status.Field || u.officer >= ai.officers.length) {
+      // 1cb6:7cc8 ALWAYS draws rand(11) then rand(5) for every slot in 0..14 or 15..44, even empty/dead ones.
+      ai.rng.rand(11);
+      ai.rng.rand(5);
+      continue;
+    }
     const o = ai.officers[u.officer];
     const terr = terrainAt(ai, u.x, u.y);
     const r = regenerate(ai.rng, o, u.morale, true, terr, o.cls === CLASS_BAND ? o.level : undefined);

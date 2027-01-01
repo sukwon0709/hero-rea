@@ -171,6 +171,20 @@ export function bridgeFiles(): { path: string; contents: Uint8Array }[] {
   ];
 }
 
+/**
+ * Computes a collision-free fingerprint of an AISTATE.BIN dump using (seq, map, turn, DS:0x0CC8 RNG seed).
+ * Prevents reload seq=1 deadlocks and stale-order injection across battle restarts / key aborts.
+ */
+export function stateFingerprint(data: Uint8Array): string {
+  if (data.length < STATE_SIZE_WITH_TERRAIN) return '';
+  const seq = data[0];
+  const ds = data.subarray(1);
+  const map = ds[0xe196];
+  const turn = ds[0xe196 + 2];
+  const seed = (ds[0x0cc8] | (ds[0x0cc8 + 1] << 8) | (ds[0x0cc8 + 2] << 16) | (ds[0x0cc8 + 3] << 24)) >>> 0;
+  return `${seq}:${map}:${turn}:${seed.toString(16)}`;
+}
+
 /** Wires the 커스텀 AI toggle, speed selector, LLM Commander settings, and command log, answering AISTATE.BIN while on. */
 export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => BridgeCI | null) {
   const box = panel.querySelector<HTMLInputElement>('.aimain') ?? panel.querySelector<HTMLInputElement>('input[type=checkbox]')!;
@@ -204,7 +218,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   const chapterCache = new Map<number, Stage[] | null>();
   let workerPool: Worker[] = [];
   let workerReqId = 0;
-  let lastSeq = -1;
+  let lastStateKey = '';
   let busy = false;
 
   const syncAiState = () => {
@@ -683,7 +697,11 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     busy = true;
     try {
       const data = await read(ci);
-      if (!data || data.length !== STATE_SIZE_WITH_TERRAIN || data[0] === lastSeq || !on) {
+      if (!data || data.length !== STATE_SIZE_WITH_TERRAIN || data[0] === 0 || !on) {
+        return;
+      }
+      const fp = stateFingerprint(data);
+      if (fp === lastStateKey) {
         return;
       }
       const s = parseState(data);
@@ -752,9 +770,16 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         return;
       }
 
+      // Guard against battle/save reload or mid-plan abort: re-read AISTATE.BIN before writing
+      // AIORDER.BIN so a stale plan can never leak into a new turn or battle.
+      const fresh = await read(ci);
+      if (!fresh || fresh.length !== STATE_SIZE_WITH_TERRAIN || stateFingerprint(fresh) !== fp) {
+        return;
+      }
+
       const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
       await ci.fsWriteFile(ORDER_FILE, directOrderFile(s.seq, chosenActions));
-      lastSeq = s.seq;
+      lastStateKey = fp;
 
       const mpWarnings = s.ours
         .filter(hasMpOverflowRisk)

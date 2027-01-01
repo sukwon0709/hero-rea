@@ -111,50 +111,73 @@ fn check_combat_won(sim: &SimState, inp: &PlannerInput, ctx: &BattleCtx) -> bool
     true
 }
 
-fn run_side_turn_start(st: &StaticData, sim: &mut SimState, player_side: bool) {
-    let (lo, hi) = if player_side { (0usize, PLAYER_SLOTS) } else { (PLAYER_SLOTS, UNIT_SLOTS) };
-    // Band MP aura + regen + confusion cure
-    for s in lo..hi {
-        let u = sim.units[s];
-        let on_field = u.status == status::FIELD;
-        let oid = u.officer as usize;
-        if oid >= sim.officers.len() {
-            continue;
-        }
-        let o_snap = sim.officers[oid];
-        let terr = if on_field && (u.x as usize) < st.width && (u.y as usize) < st.height {
-            sim.terrain_at(st, u.x as usize, u.y as usize)
-        } else {
-            0
-        };
-        let cls12_lv = if on_field && o_snap.cls == CLASS_BAND { Some(o_snap.level) } else { None };
-        let reg = regenerate(&mut sim.rng, &o_snap, u.morale, on_field, terr, cls12_lv);
-        if on_field {
-            sim.officers[oid].hp = reg.hp;
-            if let Some(m) = reg.morale {
-                let mut u_mut = sim.units[s];
-                set_morale(&mut sim.rng, &mut u_mut, o_snap.lead, m);
-                sim.units[s] = u_mut;
-            }
-            if (sim.units[s].flags & unit_flag::CONFUSED) != 0 {
-                let mut u_mut = sim.units[s];
-                try_cure(&mut sim.rng, &mut u_mut, o_snap.lead);
-                sim.units[s] = u_mut;
-            }
-            if reg.band_mp > 0 {
-                for dir in 0..4usize {
-                    if let Some((nx, ny)) = neighbour(st, u.x as usize, u.y as usize, dir) {
-                        let ns = sim.unit_at(st, nx, ny);
-                        if ns != NONE && side_of(ns) == player_side {
-                            let no = sim.officer_of(ns);
-                            let cap = max_mp(no).min(255) as u8;
-                            let cur = sim.units[ns as usize].mp;
-                            sim.units[ns as usize].mp = cur.saturating_add(reg.band_mp).min(cap);
-                        }
-                    }
+#[inline]
+fn apply_regen_slot(st: &StaticData, sim: &mut SimState, s: usize) {
+    let u = sim.units[s];
+    let on_field = u.status == status::FIELD;
+    let oid = u.officer as usize;
+    if !on_field || oid >= sim.officers.len() {
+        // 1cb6:7cc8 ALWAYS draws rand(11) then rand(5) for every slot in 0..14 / 15..44, even empty/retreated.
+        sim.rng.rand(11);
+        sim.rng.rand(5);
+        return;
+    }
+    let o_snap = sim.officers[oid];
+    let terr = if (u.x as usize) < st.width && (u.y as usize) < st.height {
+        sim.terrain_at(st, u.x as usize, u.y as usize)
+    } else {
+        0
+    };
+    let cls12_lv = if o_snap.cls == CLASS_BAND { Some(o_snap.level) } else { None };
+    let reg = regenerate(&mut sim.rng, &o_snap, u.morale, true, terr, cls12_lv);
+    sim.officers[oid].hp = reg.hp;
+    if let Some(m) = reg.morale {
+        let mut u_mut = sim.units[s];
+        set_morale(&mut sim.rng, &mut u_mut, o_snap.lead, m);
+        sim.units[s] = u_mut;
+    }
+    if reg.band_mp > 0 {
+        // 1cb6:7e30..7e76: Band MP aura restores ALL adjacent units regardless of side!
+        for dir in 0..4usize {
+            if let Some((nx, ny)) = neighbour(st, u.x as usize, u.y as usize, dir) {
+                let ns = sim.unit_at(st, nx, ny);
+                if ns != NONE && sim.units[ns as usize].status == status::FIELD {
+                    let no = sim.officer_of(ns);
+                    let cap = max_mp(no).min(255) as u8;
+                    let cur = sim.units[ns as usize].mp;
+                    sim.units[ns as usize].mp = cur.saturating_add(reg.band_mp).min(cap);
                 }
             }
+        }
+    }
+}
+
+/// Exact MAIN.EXE start-of-side recovery & confusion cure:
+/// - `player_side = true`: 1cb6:3db2 clears Moved|Acted on 0..44, runs 7cc8 regen on 0..14, then 1cb6:458b tryCure on 0..14.
+/// - `player_side = false`: 1cb6:3f5c..3f7d runs 7cc8 regen then 8130 tryCure per slot 15..44.
+pub fn run_side_turn_start(st: &StaticData, sim: &mut SimState, player_side: bool) {
+    if player_side {
+        for s in 0..UNIT_SLOTS {
             sim.units[s].flags &= !(unit_flag::MOVED | unit_flag::ACTED);
+            if s < PLAYER_SLOTS {
+                apply_regen_slot(st, sim, s);
+            }
+        }
+        for s in 0..PLAYER_SLOTS {
+            let oid = sim.units[s].officer as usize;
+            let lead = if oid < sim.officers.len() { sim.officers[oid].lead } else { 0 };
+            let mut u_mut = sim.units[s];
+            try_cure(&mut sim.rng, &mut u_mut, lead);
+            sim.units[s] = u_mut;
+        }
+    } else {
+        for s in PLAYER_SLOTS..UNIT_SLOTS {
+            apply_regen_slot(st, sim, s);
+            let oid = sim.units[s].officer as usize;
+            let lead = if oid < sim.officers.len() { sim.officers[oid].lead } else { 0 };
+            let mut u_mut = sim.units[s];
+            try_cure(&mut sim.rng, &mut u_mut, lead);
+            sim.units[s] = u_mut;
         }
     }
 }
@@ -681,13 +704,16 @@ pub fn finish_turn_after_player(
     let st = &inp.st;
     let depth = next.depth;
 
-    // 2) Allied non-controllable NPCs (plus exact green-NPC escort exit victory detection!)
+    // 2) Allied non-controllable NPCs in ascending slot order (aiblob.asm .fill_rest + green-NPC escort exit detection!)
     if next.won_turn == 0 && next.vip_dead_turn == 0 {
-        let mut order = [0u8; 30];
-        let n_ord = action_order(st, &mut next.sim, true, &mut order);
-        for i in 0..n_ord {
-            let s = order[i];
-            if st.is_controllable(s) || next.sim.units[s as usize].status != status::FIELD {
+        for s_idx in 0..PLAYER_SLOTS {
+            let s = s_idx as u8;
+            let u = next.sim.units[s_idx];
+            if st.is_controllable(s)
+                || u.status != status::FIELD
+                || u.mode == ai_mode::PLAYER
+                || (u.flags & (unit_flag::ACTED | unit_flag::CONFUSED)) != 0
+            {
                 continue;
             }
             let (_, left) = ai_take_turn(st, &mut next.sim, sc, s);

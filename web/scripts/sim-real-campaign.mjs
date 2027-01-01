@@ -336,41 +336,54 @@ try {
       9: { minLv: 15, next: 10, itemId: 0x19 }, // 산적 -> 흉적 (무술교본 200g)
       10: { minLv: 30, next: 11, itemId: 0x1a }, // 흉적 -> 의적 (의협교본 400g)
     };
-    for (const o of roster) {
-      const pr = promoTable[o.dyn.cls];
-      if (!pr || o.dyn.level < pr.minLv) continue;
-      if (consumeOwnedItem(pr.itemId)) {
-        o.dyn.cls = pr.next;
-      } else {
-        const cost = buyPrice(pr.itemId);
-        // In zeroitem mode, promotions remain legal once gold suffices; in smart mode, require real town shop stock (or promo town visited)
-        const canBuyPromo = !buyItems || (allowShop && visitedShopStock.has(pr.itemId));
-        if (canBuyPromo && cost > 0 && state.progress.money >= cost) {
-          state.progress.money -= cost;
-          totalGoldSpent += cost;
-          totalItemsBought++;
+    const promoOrder = [...roster].sort((a, b) => {
+      const ra = a.index === 1 ? 0 : a.index === 2 ? 1 : a.index === 0 ? 2 : 10;
+      const rb = b.index === 1 ? 0 : b.index === 2 ? 1 : b.index === 0 ? 2 : 10;
+      return ra - rb || b.dyn.level - a.dyn.level || a.index - b.index;
+    });
+    for (const o of promoOrder) {
+      while (true) {
+        const pr = promoTable[o.dyn.cls];
+        if (!pr || o.dyn.level < pr.minLv) break;
+        if (consumeOwnedItem(pr.itemId)) {
           o.dyn.cls = pr.next;
+        } else {
+          const cost = buyPrice(pr.itemId);
+          // In zeroitem mode, promotions remain legal once gold suffices; in smart mode, require real town shop stock (or promo town visited)
+          const canBuyPromo = !buyItems || (allowShop && visitedShopStock.has(pr.itemId));
+          if (canBuyPromo && cost > 0 && state.progress.money >= cost) {
+            state.progress.money -= cost;
+            totalGoldSpent += cost;
+            totalItemsBought++;
+            o.dyn.cls = pr.next;
+          } else {
+            break;
+          }
         }
       }
     }
-    // 2) Convert up to 5 군악대 using legally owned 고취구 (0x02) — prefer highest-level <90 non-titan so #30..#32 unlock immediately!
-    while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 5) {
+    // 2) Convert up to 3 군악대 using legally owned 고취구 (0x02) so 9-12+ slot battles always field a Dual-Band MP battery!
+    while (roster.filter((o) => o.dyn.cls === m.CLASS_BAND).length < 3) {
       const candidate = roster
         .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || a.strength - b.strength)[0];
       if (!candidate || !consumeOwnedItem(0x02)) break;
       candidate.dyn.cls = m.CLASS_BAND;
     }
-    // 2b) Convert up to 4 수송대 using legally owned 청랑서 (0x01) (+12 EXP/turn & #33@24)!
-    while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < 4) {
+    // 2b) Convert up to 2 수송대 (3rd only once #1 Supply >= Lv.85) so #1 Supply concentrates +12 EXP -> Lv.99!
+    const topSupLvNow = Math.max(0, ...roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).map((o) => o.dyn.level));
+    const maxSupsConv = topSupLvNow >= 85 ? 3 : 2;
+    while (roster.filter((o) => o.dyn.cls === m.CLASS_SUPPLY).length < maxSupsConv) {
       const candidate = roster
         .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || a.strength - b.strength)[0];
       if (!candidate || !consumeOwnedItem(0x01)) break;
       candidate.dyn.cls = m.CLASS_SUPPLY;
     }
-    // 2c) Convert high-level/high-intel non-caster into 요술사 (cls 15) using legally owned 둔갑천서 (0x00) for AoE & #30@18/#33@20!
-    while (roster.filter((o) => o.dyn.cls === 15).length < 5) {
+    // 2c) Convert extra 요술사 (cls 15) ONLY after #1 Sorcerer (제갈량) reaches Lv.85+ so Sorcerer EXP isn't split!
+    const topSorcLvNow = Math.max(0, ...roster.filter((o) => o.dyn.cls === 15).map((o) => o.dyn.level));
+    const maxSorcsConv = topSorcLvNow >= 85 ? 3 : 1;
+    while (roster.filter((o) => o.dyn.cls === 15).length < maxSorcsConv) {
       const candidate = roster
         .filter((o) => o.index !== 0 && o.index !== 1 && o.index !== 2 && o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && o.dyn.cls !== 15 && o.intelligence >= 65 && o.strength < 90 && o.dyn.level < 90)
         .sort((a, b) => b.dyn.level - a.dyn.level || b.intelligence - a.intelligence)[0];
@@ -430,19 +443,31 @@ try {
     const countHeals = (o) => o.dyn.items.filter((id) => id === 0x1e || id === 0x1f || id === 0x20).length;
     const countBooks = (o) => o.dyn.items.filter((id) => id >= 0x22 && id <= 0x2a).length;
 
-    // Sort priority for 콩/보리: Core Trio (관우 -> 장비 -> 유비) then low-level roster allies (e.g. 간옹/신규 합류) for 0-retreat survival + +8 EXP!
+    // Sort priority for 콩/보리: Core Trio (관우 -> 장비 -> 유비) then low-level roster allies (e.g. 간옹/신규 합류) for 0-retreat survival!
     const prioOrder = [...roster].sort((a, b) => {
       const rankOf = (o) => (o.index === 1 ? 0 : o.index === 2 ? 1 : o.index === 0 ? 2 : o.dyn.level <= 5 ? 3 : 10);
       return rankOf(a) - rankOf(b) || a.dyn.level - b.dyn.level || a.index - b.index;
     });
 
-    // Reserve gold for imminent Lv.15/Lv.30 promo only when someone is Lv.14+ and shop sells promo items
-    const needPromoReserve =
-      roster.some((o) => o.dyn.level >= 14 && promoTable[o.dyn.cls] && visitedShopStock.has(promoTable[o.dyn.cls].itemId)) ? 400 : 0;
+    // Reserve gold for imminent Lv.15/Lv.30 Core Trio / roster promo so 마개(400g)/근위개(800g) are never missed!
+    const coreNeedsPromo = roster.some(
+      (o) =>
+        (o.index === 0 || o.index === 1 || o.index === 2) &&
+        promoTable[o.dyn.cls] &&
+        o.dyn.level >= promoTable[o.dyn.cls].minLv - 2,
+    );
+    const needPromoReserve = coreNeedsPromo
+      ? 800
+      : roster.some((o) => o.dyn.level >= 14 && promoTable[o.dyn.cls] && visitedShopStock.has(promoTable[o.dyn.cls].itemId))
+        ? 400
+        : 0;
 
-    // Round A: Ensure every frontliner/VIP has at least 1 콩 (or 보리/쌀 if high level & stocked), then 2 on 관우/장비/유비!
+    // Round A: Keep frontliners/VIP stocked with emergency heals; in Ch2+, skip 0-EXP beans on Band/Supply/Sorcerer so they cast +12/+8 EXP tactics!
     for (const targetMin of [1, 2, 3]) {
       for (const o of prioOrder) {
+        if (state.progress.chapter >= 2 && (o.dyn.cls === m.CLASS_BAND || o.dyn.cls === m.CLASS_SUPPLY || o.dyn.cls === 15)) {
+          continue;
+        }
         if (targetMin >= 2 && o.index !== 0 && o.index !== 1 && o.index !== 2 && o.index !== 13 && state.progress.chapter <= 1 && state.progress.money < 250) {
           continue;
         }
@@ -462,46 +487,73 @@ try {
       }
     }
 
-    // Round B: Spend remaining early-game gold (50g increments!) on 초열서 (0x28, 50g) for safe 0-counter EXP on low-level officers!
-    if (visitedShopStock.has(0x28)) {
+    // Round B: Spend surplus gold on legally stocked tactic books (초열서/낙석서/탁류서/화계서) for unmaxed Core Trio & top Lv.99 cohort climbers!
+    const bookIds = [0x28, 0x22, 0x25, 0x29].filter((id) => visitedShopStock.has(id));
+    if (bookIds.length > 0) {
+      const cohortSet = selectLv99Cohort(state);
       const bookOrder = [...roster]
-        .filter((o) => o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY && (o.index === 0 || o.dyn.level < 18))
+        .filter(
+          (o) =>
+            o.dyn.cls !== m.CLASS_BAND &&
+            o.dyn.cls !== m.CLASS_SUPPLY &&
+            o.dyn.level < 99 &&
+            (o.index === 0 || o.index === 1 || o.index === 2 || o.dyn.level < 18 || cohortSet.has(o.index)),
+        )
         .sort((a, b) => {
-          const r = (o) => (o.index === 0 ? 0 : o.index === 2 ? 1 : o.index === 1 ? 2 : 3);
-          return r(a) - r(b) || a.dyn.level - b.dyn.level || a.index - b.index;
+          const r = (o) => (o.index === 1 ? 0 : o.index === 2 ? 1 : o.index === 0 ? 2 : cohortSet.has(o.index) ? 3 : 4);
+          return r(a) - r(b) || b.dyn.level - a.dyn.level || a.index - b.index;
         });
-      for (const maxB of [1, 2, 3]) {
+      const keepGold = state.progress.chapter <= 1 ? needPromoReserve : needPromoReserve + 400;
+      for (const maxB of [1, 2, 3, 4]) {
         for (const o of bookOrder) {
+          if (maxB >= 4 && o.index !== 0 && o.index !== 1 && o.index !== 2) continue;
           if (countBooks(o) >= maxB) continue;
-          if (state.progress.money < buyPrice(0x28) + needPromoReserve) break;
-          giveBuy(o, 0x28);
+          const bid = bookIds.find((id) => buyPrice(id) > 0 && state.progress.money >= buyPrice(id) + keepGold);
+          if (bid === undefined) break;
+          giveBuy(o, bid);
         }
       }
     }
     visitedShopStock.clear();
   }
 
-  /** Dynamic Lv.99 cohort selector: concentrates EXP on 유비/관우/장비 + closest <Lv.99 officers to push them over Lv.99 and rotate out! */
+  /** Dynamic Lv.99 cohort selector: focused 6-officer rolling wave (Core Trio + #1 Band + #1 Supply + #1 Sorcerer, rotating next closest climber in immediately on Lv.99!). */
   function selectLv99Cohort(state) {
     const roster = m.rosterOfficers(state);
     const coreTrio = new Set([0, 1, 2]);
+    const topBand = roster
+      .filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level < 99)
+      .sort((a, b) => b.dyn.level - a.dyn.level || a.index - b.index)[0];
+    const topSupply = roster
+      .filter((o) => o.dyn.cls === m.CLASS_SUPPLY && o.dyn.level < 99)
+      .sort((a, b) => b.dyn.level - a.dyn.level || a.index - b.index)[0];
+    const topSorc = roster
+      .filter((o) => o.dyn.cls === 15 && o.dyn.level < 99)
+      .sort((a, b) => b.dyn.level - a.dyn.level || a.index - b.index)[0];
+    const cohort = new Set();
+    for (const cid of [0, 1, 2]) {
+      const co = roster.find((o) => o.index === cid);
+      if (co && co.dyn.level < 99) cohort.add(cid);
+    }
+    if (topBand) cohort.add(topBand.index);
+    if (topSupply) cohort.add(topSupply.index);
+    if (topSorc) cohort.add(topSorc.index);
     const eligible = roster
-      .filter((o) => o.dyn.level < 99 && !(o.intelligence === 94 && o.dyn.level >= 98))
+      .filter((o) => !cohort.has(o.index) && o.dyn.level < 99 && !(o.intelligence === 94 && o.dyn.level >= 98))
       .sort((a, b) => {
         const score = (o) =>
           o.dyn.level * 2.5 +
-          (coreTrio.has(o.index) ? 60 : 0) +
-          (o.dyn.cls === m.CLASS_BAND || o.dyn.cls === m.CLASS_SUPPLY ? 34 : 0) +
-          (o.dyn.cls === 15 ? 22 : o.dyn.cls === 14 ? 14 : 0) +
+          (coreTrio.has(o.index) ? 75 : 0) +
+          (o.dyn.cls === m.CLASS_BAND || o.dyn.cls === m.CLASS_SUPPLY ? 28 : 0) +
+          (o.dyn.cls === 15 ? 24 : o.dyn.cls === 14 ? 14 : 0) +
           (o.dyn.level >= 35 ? (o.dyn.level - 34) * 2.5 : 0) +
           (o.dyn.level >= 55 ? (o.dyn.level - 54) * 5.0 : 0) +
           (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
         return score(b) - score(a) || b.strength + b.intelligence - (a.strength + a.intelligence) || a.index - b.index;
       });
-    const cohort = new Set(eligible.slice(0, 6).map((o) => o.index));
-    for (const cid of [0, 1, 2]) {
-      const co = roster.find((o) => o.index === cid);
-      if (co && co.dyn.level < 99) cohort.add(cid);
+    for (const o of eligible) {
+      if (cohort.size >= 6) break;
+      cohort.add(o.index);
     }
     return cohort;
   }
@@ -538,9 +590,10 @@ try {
         const allRoster = m.rosterOfficers(g.state);
         const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_BAND).length;
         const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.dyn.cls === m.CLASS_SUPPLY).length;
-        const maxBands = totalSlots >= 11 ? 3 : totalSlots >= 8 ? 2 : 1;
-        const maxSupplies = totalSlots >= 10 ? 2 : 1;
+        const maxBands = totalSlots >= 12 ? 3 : totalSlots >= 8 && needPicks >= 3 ? 2 : 1;
+        const maxSupplies = totalSlots >= 12 ? 2 : 1;
         const pool = allRoster.filter((o) => !fixedSet.has(o.index));
+        const activeCohort = selectLv99Cohort(g.state);
         const bestArcher = pool
           .filter((o) => o.dyn.cls >= 3 && o.dyn.cls <= 5 && o.dyn.level < 99)
           .sort(
@@ -556,10 +609,11 @@ try {
           if (aCap !== bCap) return aCap - bCap;
           const scoreOf = (o) =>
             (o.dyn.level + (o.dyn.exp ?? 0) / 100) * 2.5 +
-            (coreTrio.has(o.index) ? 120 : 0) +
+            (coreTrio.has(o.index) ? 140 : 0) +
+            (activeCohort.has(o.index) ? 55 : 0) +
             (o.dyn.cls === 14 ? 3.8 : o.dyn.cls >= 3 && o.dyn.cls <= 5 ? (bestArcher && o.index === bestArcher.index ? 4.2 : 0.4) : 0) +
             (o.strength + o.leadership >= 155 ? 2.4 : 0) +
-            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 26 : 0) +
+            (o.dyn.cls === 15 && o.dyn.level >= 18 ? 32 : 0) +
             (o.dyn.level >= 35 ? (o.dyn.level - 34) * 2.5 : 0) +
             (o.dyn.level >= 55 ? (o.dyn.level - 54) * 5.0 : 0) +
             (o.dyn.level >= 75 ? (o.dyn.level - 74) * 8.0 : 0);
@@ -569,8 +623,9 @@ try {
         };
         const trioUnmaxed = pool.filter((o) => coreTrio.has(o.index) && o.dyn.level < 99).sort((a, b) => a.index - b.index);
         const bandsUnmaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level < 99).sort(byLv99);
-        const bandsMaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level >= 99).sort(byLv99);
-        const bands = [...bandsUnmaxed, ...bandsMaxed].slice(0, maxBands);
+        const bandsMaxed = pool.filter((o) => o.dyn.cls === m.CLASS_BAND && o.dyn.level >= 99).sort((a, b) => b.dyn.level - a.dyn.level || a.index - b.index);
+        const powerBand = maxBands >= 2 ? bandsMaxed.slice(0, 1) : [];
+        const bands = [...powerBand, ...bandsUnmaxed, ...bandsMaxed.slice(powerBand.length)].slice(0, maxBands);
         const supplies = pool.filter((o) => o.dyn.cls === m.CLASS_SUPPLY && o.dyn.level < 99).sort(byLv99);
         const fighters = pool.filter((o) => o.dyn.cls !== m.CLASS_BAND && o.dyn.cls !== m.CLASS_SUPPLY).sort(byLv99);
 
@@ -851,21 +906,36 @@ try {
             });
           }
         }
-        const coreOrder = new Map([[1, 3], [2, 2], [0, 1]]);
+        const cohortOfficers = useSmartFormation ? selectLv99Cohort(g.state) : undefined;
+        const coreOrder = new Map([[1, 6], [2, 5], [0, 4]]);
+        const topBandOff = bs.ours
+          .filter((u) => u.cls === m.CLASS_BAND && u.level < 99)
+          .sort((a, b) => b.level - a.level || b.exp - a.exp || a.slot - b.slot)[0]?.officer;
+        const topSupOff = bs.ours
+          .filter((u) => u.cls === m.CLASS_SUPPLY && u.level < 99)
+          .sort((a, b) => b.level - a.level || b.exp - a.exp || a.slot - b.slot)[0]?.officer;
+        const topSorcOff = bs.ours
+          .filter((u) => u.cls === 15 && u.level < 99)
+          .sort((a, b) => b.level - a.level || b.exp - a.exp || a.slot - b.slot)[0]?.officer;
         const priorityOfficers = bs.ours
           .filter((u) => u.level < 99 && !(u.intel === 94 && u.level >= 98))
           .sort((a, b) => {
-            const aSupUnlock = (a.cls === m.CLASS_BAND || a.cls === m.CLASS_SUPPLY) && a.level < 24 ? 1 : 0;
-            const bSupUnlock = (b.cls === m.CLASS_BAND || b.cls === m.CLASS_SUPPLY) && b.level < 24 ? 1 : 0;
-            if (aSupUnlock !== bSupUnlock) return bSupUnlock - aSupUnlock;
-            const aCore = coreOrder.get(a.officer) ?? 0;
-            const bCore = coreOrder.get(b.officer) ?? 0;
-            if (aCore !== bCore) return bCore - aCore;
-            return b.level - a.level;
+            const rankOf = (u) => {
+              const c = coreOrder.get(u.officer);
+              if (c !== undefined) return c;
+              if (u.officer === topBandOff) return 3;
+              if (u.officer === topSupOff) return 2;
+              if (u.officer === topSorcOff) return 1;
+              if (cohortOfficers?.has(u.officer)) return 0.5;
+              return 0;
+            };
+            const ra = rankOf(a);
+            const rb = rankOf(b);
+            if (ra !== rb) return rb - ra;
+            return b.level - a.level || a.slot - b.slot;
           })
-          .slice(0, 4)
+          .slice(0, 6)
           .map((u) => u.officer);
-        const cohortOfficers = useSmartFormation ? selectLv99Cohort(g.state) : undefined;
         const planOpts = {
           stageIntel: intel,
           items: sc.b.s.items,
