@@ -720,8 +720,9 @@ fn rollout_continuation_score(r: &PlayoutResult, mode_hint: u8) -> f32 {
                     20_000.0 - (r.won_turn as f32) * 400.0
                 }
             }
-            2 => -2_500.0, // Farm mode prefers keeping sandbag/boss alive!
+            2 => -12_000.0, // Farm mode strictly penalizes ending the battle prematurely!
             3 => 42_000.0 - (r.won_turn as f32) * 800.0,
+            4 => -6_000.0,  // ClearNoEarlyWin: clear threats & earn EXP without prematurely ending battle!
             _ => 42_000.0,
         };
     }
@@ -729,7 +730,10 @@ fn rollout_continuation_score(r: &PlayoutResult, mode_hint: u8) -> f32 {
     sc += r.vip_min_hp_ratio * 1_400.0;
     sc += r.ally_hp_ratio * 650.0;
     if mode_hint == 2 {
-        sc += r.weighted_exp * 35.0;
+        sc += r.weighted_exp * 50.0;
+    } else if mode_hint == 4 {
+        sc += r.weighted_exp * 22.0;
+        sc -= r.enemy_hp_ratio * 1_200.0;
     } else {
         sc += r.weighted_exp * 8.0;
         sc -= r.enemy_hp_ratio * 1_500.0;
@@ -737,7 +741,7 @@ fn rollout_continuation_score(r: &PlayoutResult, mode_hint: u8) -> f32 {
     if mode_hint == 1 && r.final_escape_dist < 0xffff {
         sc -= (r.final_escape_dist.min(200) as f32) * 45.0;
     }
-    if r.duel_triggered && mode_hint != 2 {
+    if r.duel_triggered && mode_hint != 2 && mode_hint != 4 {
         sc += 900.0;
     }
     sc
@@ -780,6 +784,7 @@ pub fn eval_candidates_rollout(inp_bytes: &[u8], cand_bytes: &[u8], out_buf: &mu
         1 => (PlayoutMode::EscapeFlank, PlayoutMode::FightThenEscape),
         2 => (PlayoutMode::SafeFarm, PlayoutMode::SafeFarm),
         3 => (PlayoutMode::BossRush, PlayoutMode::Combat),
+        4 => (PlayoutMode::Combat, PlayoutMode::SafeFarm),
         _ => (PlayoutMode::Combat, PlayoutMode::Defense),
     };
 

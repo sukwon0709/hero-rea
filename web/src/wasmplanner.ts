@@ -712,7 +712,7 @@ export interface CandidateRolloutMetrics {
 /**
  * Evaluates a batch of Turn-0 candidate DirectAction lists `min(horizon, remTurns)` full turns ahead (default 5 turns)
  * in a single compiled Rust/WASM call (~3-8ms total for 6 candidates!).
- * modeHint: 0=Combat(Combat/Defense), 1=ExitCloseout, 2=Farm, 3=Boss/DuelCloseout.
+ * modeHint: 0=Combat(Combat/Defense), 1=ExitCloseout, 2=Farm, 3=Boss/DuelCloseout, 4=ClearNoEarlyWin.
  */
 export function evalCandidatesRolloutWasm(
   bs: BattleState,
@@ -721,7 +721,7 @@ export function evalCandidatesRolloutWasm(
   options: DirectPlanOptions = {},
   horizon = 5,
   seedCount = 2,
-  modeHint: 0 | 1 | 2 | 3 = 0,
+  modeHint: 0 | 1 | 2 | 3 | 4 = 0,
 ): CandidateRolloutMetrics[] | null {
   if (candidates.length === 0) return [];
   const exp = getWasmPlannerSync();

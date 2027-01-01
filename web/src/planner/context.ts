@@ -571,6 +571,7 @@ export function computeExpWeights(
   priorityOfficers?: readonly number[],
   cohortOfficers?: ReadonlySet<number>,
   duelAllySlots?: ReadonlySet<number>,
+  officerExpWeights?: ReadonlyMap<number, number>,
 ): Map<number, number> {
   const levels = bs.ours.filter((u) => u.level < 99).map((u) => u.level);
   const avgLv = levels.length ? levels.reduce((a, b) => a + b, 0) / levels.length : 1;
@@ -645,7 +646,8 @@ export function computeExpWeights(
       })();
 
   for (const u of bs.ours) {
-    if (u.level >= 99) {
+    const ledgerW = officerExpWeights?.get(u.officer);
+    if (u.level >= 99 || (ledgerW !== undefined && ledgerW <= 0)) {
       out.set(u.slot, 0.04);
       continue;
     }
@@ -697,6 +699,10 @@ export function computeExpWeights(
     if (prio.has(u.officer) && !(earlyGrowth && isLeader)) w += earlyGrowth ? 0.35 : 0.45;
     if (effCohort && effCohort.size > 0 && !earlyGrowth) {
       w *= effCohort.has(u.officer) ? 1.75 : 0.32;
+    }
+    // Keep Band/Supply below Rust's 2.5 frontline melee carry override once out of early snowball
+    if (isSupport && !earlySnowball && w > 2.4) {
+      w = 2.4;
     }
     out.set(u.slot, w);
   }
@@ -1455,6 +1461,7 @@ export function buildBattleContext(
       options.priorityOfficers,
       options.cohortOfficers,
       new Set(activeDuels.filter((d) => d.givesDuelExp).map((d) => d.allySlot)),
+      options.officerExpWeights,
     ),
     hasBandUnit,
     hasHealTactic,

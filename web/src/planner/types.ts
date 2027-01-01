@@ -33,6 +33,8 @@ export interface DirectPlanOptions {
   priorityOfficers?: readonly number[];
   /** Optional cohort set of officer IDs prioritized for Lv.99 EXP concentration. */
   cohortOfficers?: ReadonlySet<number>;
+  /** Optional continuous per-officer EXP urgency weights (0.0 for Lv.99/doomed, 0.35..5.0 by remaining-turn deficit). */
+  officerExpWeights?: ReadonlyMap<number, number>;
   /** Allow full-turn sandbag farming (default true). */
   allowFarm?: boolean;
   /** Verify safety against enemy counter-turn via multi-seed 2-turn rollout (default true). */
