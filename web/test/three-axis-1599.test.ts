@@ -33,6 +33,13 @@ import {
   optimizeActionRotation,
   type RotationVerifySummary,
 } from '../src/llm/rotation-search';
+import {
+  hasProtectedMoraleRoutRisk,
+  solveDirectiveTurn,
+  upgradePlanFreeCasts,
+  type SolverMenuEntry,
+  type StrategicDirective,
+} from '../src/llm/tactical-solver';
 
 function makeOff(level: number, cls: number, force = 80, intel = 70, lead = 80): Officer {
   const o: Officer = {
@@ -328,5 +335,213 @@ describe('Axis 3: Deterministic Legal Rotation Search', () => {
     expect(res.ver.vipDeaths).toBe(0);
     expect(res.ver.totalAllyDeaths).toBe(0);
     expect(res.actions.map((a) => a.slot)).toEqual([2, 1, 0]);
+  });
+});
+
+describe('Clock Recovery & Survival Guards', () => {
+  it('hasProtectedMoraleRoutRisk blocks Confused+morale-drop, mixed Confuse+morale-drop, and stacked <30 morale drops while allowing Zombie #18', () => {
+    const ai = makeSimpleAi(10, 8);
+    ai.officers = [makeOff(20, 6), makeOff(20, 6), makeOff(20, 0)];
+    ai.units[0] = { ...ai.units[0], slot: 0, officer: 0, status: Status.Field, x: 2, y: 2, mp: 40 };
+    ai.units[1] = { ...ai.units[1], slot: 1, officer: 1, status: Status.Field, x: 3, y: 2, mp: 40 };
+    ai.units[15] = { ...ai.units[15], slot: 15, officer: 2, status: Status.Field, x: 2, y: 3, morale: 55, flags: 0 };
+    rebuildUnitMap(ai);
+
+    const prot = new Set([15]);
+    const act18By0: DirectAction = { slot: 0, destX: 2, destY: 2, kind: DirectKind.Tactic, id: 18, target: 15, text: 't18' };
+    const act19By1: DirectAction = { slot: 1, destX: 3, destY: 2, kind: DirectKind.Tactic, id: 19, target: 15, text: 't19' };
+    const act15By1: DirectAction = { slot: 1, destX: 3, destY: 2, kind: DirectKind.Tactic, id: 15, target: 15, text: 't15' };
+
+    // Single #18 on morale=55 (drop=20 -> 35 >= 30): SAFE
+    expect(hasProtectedMoraleRoutRisk(ai, [act18By0], prot)).toBe(false);
+    // Stacked #18 + #19 on morale=55 (55 - 20 - 30 = 5 < 30): BLOCKED!
+    expect(hasProtectedMoraleRoutRisk(ai, [act18By0, act19By1], prot)).toBe(true);
+    // Mixed #18 + #15 (Confuse + Morale drop same turn): BLOCKED!
+    expect(hasProtectedMoraleRoutRisk(ai, [act18By0, act15By1], prot)).toBe(true);
+
+    // Already-Confused protected unit + #18: BLOCKED!
+    ai.units[15].flags = UnitFlag.Confused;
+    ai.units[15].morale = 70;
+    expect(hasProtectedMoraleRoutRisk(ai, [act18By0], prot)).toBe(true);
+
+    // Clean Zombie (morale=0, !Confused): #18 ALLOWED, #15 BLOCKED!
+    ai.units[15].flags = 0;
+    ai.units[15].morale = 0;
+    expect(hasProtectedMoraleRoutRisk(ai, [act18By0], prot)).toBe(false);
+    expect(hasProtectedMoraleRoutRisk(ai, [act15By1], prot)).toBe(true);
+  });
+
+  it('upgradePlanFreeCasts unlocks backline 5x5 #25 heal for high-MP non-Band/non-Supply officers and never stacks risky #18 on protected foes', () => {
+    const ai = makeSimpleAi(10, 8);
+    // Teach Chariot (cls 16) wide-range #25 (5x5 HP heal) and #18 (3x3 morale drop)
+    ai.learn[25 * 19 + 16] = 10;
+    ai.learn[18 * 19 + 16] = 1;
+    const liuBei = makeOff(30, 16, 75, 75, 85);
+    const injuredAlly = makeOff(30, 6, 95, 70, 90);
+    injuredAlly.hp = Math.floor(maxHp(injuredAlly) * 0.6);
+    const protBoss = makeOff(30, 0, 80, 60, 80);
+    ai.officers = [liuBei, injuredAlly, protBoss];
+    // Liu Bei sits 2 tiles behind injured ally -> out of 3x3 (#24), inside 5x5 (#25)!
+    ai.units[0] = { ...ai.units[0], slot: 0, officer: 0, status: Status.Field, x: 1, y: 2, mp: 80 };
+    ai.units[1] = { ...ai.units[1], slot: 1, officer: 1, status: Status.Field, x: 3, y: 2, mp: 0 };
+    ai.units[15] = { ...ai.units[15], slot: 15, officer: 2, status: Status.Field, x: 6, y: 2, morale: 50, flags: 0 };
+    rebuildUnitMap(ai);
+
+    const res = upgradePlanFreeCasts(
+      ai,
+      [
+        { slot: 0, destX: 1, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: 'wait' },
+        { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: 'wait' },
+      ],
+      { protectedSlots: new Set([15]) },
+    );
+    expect(res.upgradedCount).toBe(1);
+    const a0 = res.actions.find((a) => a.slot === 0)!;
+    expect(a0.kind).toBe(DirectKind.Tactic);
+    expect(a0.id).toBe(25);
+    expect(a0.target).toBe(1);
+
+    // Also verify two adjacent casters cannot stack #18 to drop protected foe morale 50 -> 10 (<30)
+    ai.officers[1].hp = maxHp(ai.officers[1]);
+    ai.units[0].x = 5;
+    ai.units[0].y = 2;
+    ai.units[1] = { ...ai.units[1], slot: 1, officer: 0, status: Status.Field, x: 6, y: 1, mp: 80 };
+    rebuildUnitMap(ai);
+    const res2 = upgradePlanFreeCasts(
+      ai,
+      [
+        { slot: 0, destX: 5, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: 'wait' },
+        { slot: 1, destX: 6, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: 'wait' },
+      ],
+      { protectedSlots: new Set([15]) },
+    );
+    const morCasts = res2.actions.filter((a) => a.kind === DirectKind.Tactic && a.id >= 18 && a.id <= 20 && a.target === 15);
+    expect(morCasts.length).toBeLessThanOrEqual(1);
+    expect(hasProtectedMoraleRoutRisk(ai, res2.actions, new Set([15]))).toBe(false);
+  });
+
+  it('solveDirectiveTurn never walks VIP into danger to use morale-only wine (0x1c) on an HP-injured ally', () => {
+    const ai = makeSimpleAi(12, 10);
+    const vip = makeOff(15, 0, 75, 70, 85);
+    vip.items[0] = 0x1c; // 미주 (morale-only wine, NOT an HP heal!)
+    const hurtAlly = makeOff(15, 6, 95, 50, 85);
+    hurtAlly.hp = Math.floor(maxHp(hurtAlly) * 0.45);
+    const foe = makeOff(15, 0, 85, 60, 80);
+    ai.officers = [vip, hurtAlly, foe];
+    ai.units[0] = { ...ai.units[0], slot: 0, officer: 0, status: Status.Field, x: 2, y: 2, mp: 0 };
+    ai.units[1] = { ...ai.units[1], slot: 1, officer: 1, status: Status.Field, x: 5, y: 2, mp: 0 };
+    ai.units[15] = { ...ai.units[15], slot: 15, officer: 2, status: Status.Field, x: 6, y: 2, morale: 100 };
+    rebuildUnitMap(ai);
+
+    const bs = {
+      turn: 5,
+      maxTurns: 30,
+      weather: 0,
+      width: ai.width,
+      height: ai.height,
+      ours: [
+        { slot: 0, officer: 0, name: '유비', cls: 0, level: 15, x: 2, y: 2, troops: vip.hp, maxTroops: maxHp(vip), mp: 0, maxMp: 0, morale: 100, acted: false, confused: false },
+        { slot: 1, officer: 1, name: '장비', cls: 6, level: 15, x: 5, y: 2, troops: hurtAlly.hp, maxTroops: maxHp(hurtAlly), mp: 0, maxMp: 0, morale: 100, acted: false, confused: false },
+      ],
+      enemies: [
+        { slot: 15, officer: 2, name: '적장', cls: 0, level: 15, x: 6, y: 2, troops: foe.hp, maxTroops: maxHp(foe), mp: 0, maxMp: 0, morale: 100, acted: false, confused: false, mode: AiMode.Charge },
+      ],
+    };
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      summary: 'Test VIP morale-wine safety',
+      winMethod: 'boss',
+      closeoutTurn: 28,
+      forbidEarlyEnd: true,
+      focusTargets: [],
+      keepAliveSlots: [15],
+      sandbagSlot: null,
+      sandbagRecoveryTile: null,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      allowAmbush: false,
+      collectTreasures: false,
+      saveConsumables: false,
+      killPrioritySlots: [1, 0],
+    };
+    const menus = new Map<number, SolverMenuEntry[]>([
+      [
+        0,
+        [
+          {
+            id: 's0_wine_dive',
+            action: { slot: 0, destX: 4, destY: 2, kind: DirectKind.Item, id: 0, target: 1, text: '미주 → 장비' },
+            desc: `ITEM 미주 -> s1 from (4,2), exp=+8, thr=${Math.floor(vip.hp * 0.6)}`,
+            tags: ['ITEM-HEAL'],
+            scoreHint: 50,
+          },
+          {
+            id: 's0_safe_wait',
+            action: { slot: 0, destX: 1, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+            desc: 'WAIT at (1,2), thr=0',
+            tags: ['SAFE'],
+            scoreHint: 10,
+          },
+        ],
+      ],
+      [
+        1,
+        [
+          {
+            id: 's1_wait',
+            action: { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+            desc: 'WAIT at (3,2), thr=0',
+            tags: ['SAFE'],
+            scoreHint: 10,
+          },
+        ],
+      ],
+    ]);
+    const res = solveDirectiveTurn({
+      bs: bs as any,
+      ai,
+      menus,
+      activeSlots: [0, 1],
+      directive: dir,
+      intel: null,
+      rustActions: [
+        { slot: 0, destX: 1, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+        { slot: 1, destX: 3, destY: 2, kind: DirectKind.Wait, id: 0, target: NONE, text: '대기' },
+      ],
+      bossSlot: 15,
+      vipSlot: 0,
+      exitCoords: [],
+      exitBonus: 0,
+      combatBonus: 0,
+      exitDeadlineUrgent: false,
+      unvisitedTreasures: [],
+      priorityOfficers: [1, 0],
+      autoOrder: (_ai, acts) => [...acts],
+      computeExitMp: () => 999,
+      verifyFn: (acts) => {
+        const vipDive = acts.some((a) => a.slot === 0 && a.kind === DirectKind.Item);
+        return {
+          valid: true,
+          errors: [],
+          vipDeaths: 0,
+          vipWorstHp: vipDive ? Math.floor(vip.hp * 0.45) : vip.hp,
+          vipWorstHpPct: vipDive ? 45 : 100,
+          totalAllyDeaths: 0,
+          allyWorstHpBySlot: { 0: vipDive ? Math.floor(vip.hp * 0.45) : vip.hp, 1: hurtAlly.hp },
+          expAvg: vipDive ? 8 : 0,
+          killsAvg: 0,
+          killedEnemySlots: [],
+          itemsUsed: vipDive ? 1 : 0,
+          bossKilledInSim: false,
+          triggeredEndingDuel: false,
+          triggeredExit: false,
+          triggeredAmbush: false,
+          npcBossStealRisk: false,
+        };
+      },
+    });
+    expect(res.solved).toBe(true);
+    const vipAct = res.actions.find((a) => a.slot === 0)!;
+    expect(vipAct.kind).toBe(DirectKind.Wait);
   });
 });

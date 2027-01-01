@@ -51,6 +51,8 @@ export interface DirectPlanResult {
   expectedExp: number;
   sandbagSlot: number;
   summary: string;
+  /** Full-battle (up to 50-turn) win percentage reported by Rust WASM search (0..100). */
+  winPct?: number;
 }
 
 export type PolicyId = 'TERRAIN_PHALANX' | 'BAIT_ONE' | 'ASSAULT' | 'REGROUP_HEAL' | 'BOSS_STRIKE' | 'FARM' | 'ESCAPE';

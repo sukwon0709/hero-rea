@@ -955,7 +955,7 @@ export function buildBattleContext(
       if (eSlot === NONE) continue;
       const routsSlots = resolveRoutSlots(ev.routsOfficers);
       for (const aSlot of matchingAllySlots(ev.actorOfficer, false)) {
-        const ends = Boolean(ev.endsBattle);
+        const ends = Boolean(ev.endsBattle || ev.kind === 'victory');
         const prio = ev.kind === 'defect' || ev.kind === 'item' || ev.kind === 'victory' || Boolean(ev.unlocksMap) || (routsSlots?.length ?? 0) >= 2;
         activeDuels.push({
           allySlot: aSlot,

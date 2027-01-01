@@ -590,6 +590,7 @@ export function planDirectTurnWasm(
       phase,
       expectedExp,
       sandbagSlot,
+      winPct,
       summary: `[WASM·${label}] ${actions.length}부대 · 좌표상승+7시드(${simsRun}회)${mTag} · 승률 ${winPct}% · 예상 +${expectedExp} EXP`,
     };
   } finally {
