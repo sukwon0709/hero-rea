@@ -1328,7 +1328,7 @@ export function evaluateDirectiveTransition(
         exitBonus > combatBonus &&
         bs.enemies.length >= 18 &&
         bs.enemies.length >= bs.ours.length * 2.2 &&
-        ((bs.enemies.length >= 24 && bs.turn >= 2) || (bs.turn >= 4 && bs.ours.length <= 8))) ||
+        ((bs.enemies.length >= 24 && bs.turn >= 2) || (bs.turn >= 4 && (bs.ours.length <= 8 || bs.enemies.length >= 20)))) ||
       (Boolean(intel?.routVictoryOnly) &&
         bs.ours.length <= 6 &&
         (bs.enemies.length >= Math.max(15, Math.ceil(bs.ours.length * 2.5)) ||
@@ -1455,8 +1455,8 @@ export function evaluateDirectiveTransition(
     !intel?.routVictoryOnly &&
     dir.winMethod === 'boss' &&
     bossUnitSwarm !== null &&
-    bossUnitSwarm.mode !== 2 &&
-    bs.enemies.length >= Math.max(14, Math.ceil(bs.ours.length * 1.45)) &&
+    (bossUnitSwarm.mode === 0 || bossUnitSwarm.mode === 1) &&
+    bs.enemies.length >= Math.max(14, Math.ceil(bs.ours.length * 1.25)) &&
     bossMinAllyDist <= 10;
 
   const activeEndingAdjOrDuel =
@@ -1550,7 +1550,7 @@ export function evaluateDirectiveTransition(
 
   const activeChargingNow = bs.enemies.filter((e) => {
     const eu = ai.units[e.slot];
-    return Boolean(eu && eu.status === Status.Field && eu.mode !== 2 && !(eu.flags & UnitFlag.Confused));
+    return Boolean(eu && eu.status === Status.Field && (eu.mode === 0 || eu.mode === 1) && !(eu.flags & UnitFlag.Confused));
   }).length;
   const ourTotalHpNow = bs.ours.reduce((sum, u) => sum + u.troops, 0);
   const foeTotalHpNow = bs.enemies.reduce((sum, e) => sum + e.troops, 0);
@@ -3771,10 +3771,6 @@ export function upgradePlanFreeCasts(
           if (remTurnsOpt <= 12) return u.mp >= cost;
           if (adjBandMp >= 4) return u.mp >= cost;
           if (adjBandMp > 0 && u.mp + adjBandMp >= capMp) return u.mp >= cost + 4;
-          if (bandEntries.length >= 2 && adjBandMp === 0 && remTurnsOpt > 14) {
-            const linkRes = Math.min(Math.floor(capMp * 0.45), 48) + (preserveHealMp ? 4 : 0);
-            return u.mp >= cost + linkRes;
-          }
           const drain = Math.max(0, 4 - adjBandMp);
           const soloRes = Math.min(12, remTurnsOpt * drain + 4) + (preserveHealMp ? 4 : 0);
           return u.mp >= cost + soloRes;
@@ -4925,7 +4921,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         ? bfsDist(distCacheBoss, bossAdjCoords, o.cls, u.x, u.y)
         : bfsDist(distCacheFocus, focusCoords, o.cls, u.x, u.y);
       if (objMp >= 999) return false;
-      const uTurns = objMp === 0 ? 0 : Math.ceil(objMp / Math.max(2, movePoints(o, ai.items)));
+      const uTurns = (objMp === 0 ? 0 : Math.ceil(objMp / Math.max(2, movePoints(o, ai.items)))) + (bossSubgoalIsGate ? 6 : 0);
       return remTurns <= uTurns + 3;
     })();
     const tileFitsDuelClock = (tx: number, ty: number): boolean => {
@@ -5454,11 +5450,12 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           : bs.ours.filter((ou) => ou.slot !== slot && ou.cls === CLASS_BAND).map((ou): [number, number] => [ou.x, ou.y])
         : [];
 
+      const thrScale = mode === 'closeout' && objClockTight ? 500 / Math.max(500, maxHp(o)) : 1;
       waits.sort((a, b) => {
         const da = bfsDist(targetCache, targetGoals, o.cls, a.action.destX, a.action.destY);
         const db = bfsDist(targetCache, targetGoals, o.cls, b.action.destX, b.action.destY);
-        const ta = parseThreatFromDesc(a.desc) + sbWakeThreatAt(slot, a.action.destX, a.action.destY);
-        const tb = parseThreatFromDesc(b.desc) + sbWakeThreatAt(slot, b.action.destX, b.action.destY);
+        const ta = (parseThreatFromDesc(a.desc) + sbWakeThreatAt(slot, a.action.destX, a.action.destY)) * thrScale;
+        const tb = (parseThreatFromDesc(b.desc) + sbWakeThreatAt(slot, b.action.destX, b.action.destY)) * thrScale;
         const defA = terrainDefence(terrainAt(ai, a.action.destX, a.action.destY));
         const defB = terrainDefence(terrainAt(ai, b.action.destX, b.action.destY));
         const recA = onRecoveryTerrain(ai, a.action.destX, a.action.destY) && hpPct < 92 && !unitObjClockTight ? -40 : 0;
@@ -7126,7 +7123,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       let act = pickUtilityAction(slot, usedDest, simFoeHp, marchMode, healTracker);
       const lu = liveSim.units[slot];
       const lo = lu ? liveSim.officers[lu.officer] : null;
-      if (lu && lo && act.kind === DirectKind.Wait && ordered.length > 0) {
+      if (lu && lo && act.kind === DirectKind.Wait) {
         const curBestDist = bfsDist(marchCache, marchGoals, lo.cls, act.destX, act.destY);
         const liveGrid = computeReachGrid(liveSim, slot);
         const maxThr = lo.hp * (slot === vipSlot ? 0.35 : 0.55);
@@ -7144,14 +7141,17 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             if (directive.forbidEarlyEnd && exitSet.has(k)) continue;
             const d = bfsDist(marchCache, marchGoals, lo.cls, tx, ty);
             if (d >= curBestDist) continue;
-            // Fast threat estimate on live post-move board
+            // Fast threat estimate on live post-move board (respect Confused & Hold mode=2!)
             let thr = 0;
             for (let es = PLAYER_SLOTS; es < UNIT_SLOTS; es++) {
               const eu = liveSim.units[es];
-              if (!eu || eu.status !== Status.Field) continue;
+              if (!eu || eu.status !== Status.Field || (eu.flags & UnitFlag.Confused)) continue;
               const eo = liveSim.officers[eu.officer];
               const eRng = CLASS_ATTACK_TYPE[eo.cls] === 1 ? 2 : 1;
-              const eMov = movePoints(eo, liveSim.items);
+              const eMov =
+                eu.mode === 2 || (marchMode === 'closeout' && eu.mode === 3 && activeChargingFoes === 0)
+                  ? 0
+                  : movePoints(eo, liveSim.items);
               if (manhattan(eu.x, eu.y, tx, ty) <= eMov + eRng) {
                 thr += physicalDamage({
                   attack: attackPower(eo, eu.morale, liveSim.items),
@@ -7322,7 +7322,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             }
             if (!(onTargetSwitch && isFinalSwitch) && thr >= maxThr) continue;
             const hitBonus = onTargetSwitch ? -1_000_000 : 0;
-            const sc = hitBonus + Math.min(999, d) * 45 + thr * 1.8 + manhattan(tx, ty, sw.x, sw.y) * 0.1;
+            const thrNorm = (thr * 500) / Math.max(500, maxHp(lo));
+            const sc = hitBonus + Math.min(999, d) * 45 + thrNorm * 1.8 + manhattan(tx, ty, sw.x, sw.y) * 0.1;
             if (!foundReach || sc < bestScore) {
               bestScore = sc;
               bestX = tx;
@@ -8558,7 +8559,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     const swPlan = buildVictorySwitchPlan();
     if (swPlan) rawCandidates.push(swPlan);
     const runnerNearGate = [...switchRunnerPlan.values()].some((sw) => sw.curMp <= 10);
-    const allowHybridSw = activeVictorySwitches.length > 0 || activeChargingFoes <= 4 || runnerNearGate;
+    const allowHybridSw =
+      activeVictorySwitches.length > 0 || (isCloseout && objectiveBlockedByGate) || activeChargingFoes <= 4 || runnerNearGate;
     if (allowHybridSw && rustDirectiveActions && rustDirectiveActions.length > 0) {
       const rustDirSw = buildVictorySwitchPlan(rustDirectiveActions);
       if (rustDirSw) rawCandidates.push(rustDirSw);
@@ -8594,6 +8596,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       remTurns >= 7 &&
       !duelDeadlineUrgent &&
       !exitDeadlineUrgent &&
+      bs.enemies.length < bs.ours.length * 2 &&
       directive.winMethod !== 'boss' &&
       directive.winMethod !== 'rout'
     ) {
@@ -9369,16 +9372,33 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       if (entry.m2AllyTrapped > 0 && (!r5 || r5.allyDeathsAvg > 0)) {
         totalScore -= entry.m2AllyTrapped * 320;
       }
+      const isSurroundedExitEscape =
+        isCloseout &&
+        exitCoords.length > 0 &&
+        bs.enemies.length >= bs.ours.length * 2 &&
+        (directive.winMethod === 'exit' || Boolean(rustCombatAnchor && rustCombatAnchor.winPct >= 50));
       if (!isFarmModePre && hasRealRustMeta) {
         if (isRustCand && (!r5 || r5.vipDeadPct === 0)) {
           // Option A 50-Turn Full-Battle Horizon Authority: Rust Coordinate Ascent + 50-turn playouts
           // see full-map timing, wave pacing, and chokepoints beyond the 5-turn rollout horizon.
           const baseAnchor = entry.cand.name === 'RUST-DIR-SEARCH' ? 420 : 380;
-          const provenBonus = (candWinPct / 100) * (isCloseout && directive.winMethod === 'exit' && bs.enemies.length >= bs.ours.length * 2 ? 1600 : 600);
+          const provenBonus = (candWinPct / 100) * (isSurroundedExitEscape ? 1600 : 600);
           totalScore += baseAnchor + provenBonus;
         } else if (
           rustCombatAnchor &&
+          isCloseout &&
+          bossSubgoalIsGate &&
+          (entry.cand.name === 'RUST-GATE-RUNNER' || entry.cand.name === 'GATE-SWITCHES') &&
+          (!r5 ||
+            (r5.vipDeadPct === 0 &&
+              (!rustCombatAnchor.r5 || r5.allyDeathsAvg <= rustCombatAnchor.r5.allyDeathsAvg + 0.5)))
+        ) {
+          totalScore += 1100 + (rustCombatAnchor.winPct / 100) * 600;
+        } else if (
+          rustCombatAnchor &&
           entry.cand.name === 'CLEAR-BATTERY' &&
+          activeVictorySwitches.length === 0 &&
+          !(bs.enemies.length >= 14 && activeChargingFoes >= 6) &&
           (!r5 ||
             (r5.vipDeadPct === 0 &&
               (!rustCombatAnchor.r5 ||
@@ -9388,11 +9408,6 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           totalScore += 380 + (rustCombatAnchor.winPct / 100) * 450;
         }
       }
-      const isSurroundedExitEscape =
-        isCloseout &&
-        directive.winMethod === 'exit' &&
-        exitCoords.length > 0 &&
-        bs.enemies.length >= bs.ours.length * 2;
       if (r5) {
         const isFarmMode = rolloutModeHint === 2;
         totalScore -= (r5.vipDeadPct / 100) * 10000;
@@ -9417,8 +9432,13 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           // NEVER let passive 0-win defensive TS heuristics (EVADE-HEAL / SAFE-DEFENSE / PHALANX-HOLD) hijack
           // active combat over 5-turn HP/kill-timing noise unless Rust faces a genuine multi-ally wipe (>=2.0 dead)
           // that the passive plan cuts by >=1.5 deaths (never exempt on surrounded exit-escape where VIP exit is sole win)!
+          const rustProvenVsZeroKillStall = Boolean(
+            rustCombatAnchor && rustCombatAnchor.winPct >= 50 && r5.killsAvg < 0.5,
+          );
           const allowPassiveAllyExemption =
             !isSurroundedExitEscape &&
+            !rustProvenVsZeroKillStall &&
+            r5.allyDeathsAvg <= 1.0 &&
             Boolean(
               rustCombatAnchor?.r5 &&
                 rustCombatAnchor.r5.allyDeathsAvg >= 2.0 &&
@@ -9431,7 +9451,11 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             (entry.cand.name === 'EVADE-HEAL' ||
               entry.cand.name === 'SAFE-DEFENSE' ||
               entry.cand.name === 'PHALANX-HOLD' ||
-              (isSurroundedExitEscape && entry.cand.name === 'CLOSEOUT-MARCH')) &&
+              (isSurroundedExitEscape &&
+                (entry.cand.name === 'CLOSEOUT-MARCH' ||
+                  entry.cand.name === 'CLOSEOUT-FINISH' ||
+                  (rustCombatAnchor.winPct >= 50 &&
+                    (entry.cand.name === 'KILL-FUNNEL' || entry.cand.name === 'RUST-DIRECTIVE'))))) &&
             r5.wonPct === 0 &&
             !entry.ver.triggeredExit &&
             !entry.ver.triggeredEndingDuel &&
@@ -9439,7 +9463,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             r5.vipDeadPct >= rustCombatAnchor.r5.vipDeadPct &&
             !allowPassiveAllyExemption
           ) {
-            totalScore -= 2600;
+            totalScore -= rustProvenVsZeroKillStall ? 3600 : 2600;
           }
           if (!isCloseout && r5.vipDeadPct === 0 && r5.allyDeathsAvg === 0 && r5.vipMinHpPct >= 45) {
             let safeTacticBonus = 0;
@@ -9458,7 +9482,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             (entry.cand.name === 'EVADE-HEAL' ||
               ((directive.winMethod === 'boss' || directive.winMethod === 'rout') &&
                 entry.cand.name === 'SAFE-DEFENSE' &&
-                (r5.killsAvg < 0.5 || bossClockCritical))) &&
+                (r5.killsAvg < 0.5 || remTurns <= 12 || bossClockCritical))) &&
             remTurns <= 14 &&
             r5.wonPct === 0
           ) {
@@ -9591,14 +9615,25 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       if (!r5) continue;
       // Candidate MUST keep VIP alive on Turn 0 and NOT be worse on 5-turn VIP mortality!
       if (fb.ver.vipDeaths > 0 || r5.vipDeadPct > baseR5.vipDeadPct) continue;
-      // Never let passive EVADE-HEAL / SAFE-DEFENSE with 0% win override a VIP-safe boss/rout CLOSEOUT siege!
+      // Never let passive EVADE-HEAL / SAFE-DEFENSE with 0% win override a VIP-safe boss/rout CLOSEOUT siege
+      // OR regress VIP escape distance during a surrounded exit-escape closeout!
       if (
         isCloseout &&
-        (directive.winMethod === 'boss' || directive.winMethod === 'rout') &&
-        remTurns <= 12 &&
         baseR5.vipDeadPct === 0 &&
         r5.wonPct === 0 &&
-        (fb.cand.name === 'EVADE-HEAL' || fb.cand.name === 'SAFE-DEFENSE')
+        (((fb.cand.name === 'EVADE-HEAL' || fb.cand.name === 'SAFE-DEFENSE') &&
+          (((directive.winMethod === 'boss' || directive.winMethod === 'rout') && remTurns <= 12) ||
+            (directive.winMethod === 'exit' &&
+              exitCoords.length > 0 &&
+              bs.enemies.length >= bs.ours.length * 2 &&
+              baseR5.finalEscapeDist < 0xffff &&
+              (r5.finalEscapeDist >= 0xffff || r5.finalEscapeDist >= baseR5.finalEscapeDist)))) ||
+          ((fb.cand.name === 'CLOSEOUT-MARCH' || fb.cand.name === 'CLOSEOUT-FINISH') &&
+            exitCoords.length > 0 &&
+            bs.enemies.length >= bs.ours.length * 2 &&
+            Math.max(rustWinPct ?? 0, rustDirectiveWinPct ?? 0) >= 50 &&
+            baseR5.finalEscapeDist < 0xffff &&
+            (r5.finalEscapeDist >= 0xffff || r5.finalEscapeDist >= baseR5.finalEscapeDist)))
       ) {
         continue;
       }
@@ -9690,11 +9725,39 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       ) {
         continue;
       }
+      const ovSurroundedExit =
+        isCloseout &&
+        directive.winMethod === 'exit' &&
+        exitCoords.length > 0 &&
+        bs.enemies.length >= bs.ours.length * 2;
+      let ovRustBonus = 0;
+      if (rolloutModeHint !== 2 && (rustWinPct !== undefined || rustDirectiveWinPct !== undefined) && r5.vipDeadPct === 0) {
+        const ovSig = actionSignature(fb.cand.actions);
+        const ovDirSig = rustDirectiveActions && rustDirectiveActions.length > 0 ? actionSignature(rustDirectiveActions) : '';
+        const ovIsDir = fb.cand.name === 'RUST-DIR-SEARCH' || (ovDirSig !== '' && ovSig === ovDirSig);
+        const ovIsRaw = fb.cand.name === 'RUST-RAW' || (rustSig !== '' && ovSig === rustSig);
+        if (ovIsDir || ovIsRaw) {
+          const ovWp = Math.max(ovIsDir ? rustDirectiveWinPct ?? 0 : 0, ovIsRaw ? rustWinPct ?? 0 : 0);
+          ovRustBonus = (ovIsDir ? 420 : 380) + (ovWp / 100) * (ovSurroundedExit ? 1600 : 600);
+        }
+      }
+      let ovExitTerm = 0;
+      if (isCloseout && directive.winMethod === 'exit') {
+        ovExitTerm += (r5.wonByExitPct / 100) * 3500;
+        if (r5.finalEscapeDist < 0xffff) {
+          ovExitTerm -= Math.min(80, r5.finalEscapeDist) * (ovSurroundedExit ? 220 : 45);
+        }
+        if (ovSurroundedExit && (fb.cand.name === 'EVADE-HEAL' || fb.cand.name === 'SAFE-DEFENSE') && r5.wonPct === 0) {
+          ovExitTerm -= 1800;
+        }
+      }
       const ovScore =
-        (finalTurnWinRescue || closeoutClockWinRescue ? 25000 : 0) -
-        fb.ver.totalAllyDeaths * 1400 -
+        (finalTurnWinRescue || closeoutClockWinRescue ? 25000 : 0) +
+        ovRustBonus +
+        ovExitTerm -
+        fb.ver.totalAllyDeaths * (ovSurroundedExit ? 600 : 1400) -
         (r5.vipDeadPct / 100) * 12000 -
-        r5.allyDeathsAvg * 2000 -
+        r5.allyDeathsAvg * (ovSurroundedExit ? 500 : 2000) -
         (r5.vipMinHpPct < 35 ? (35 - r5.vipMinHpPct) * 80 : 0) +
         (r5.wonPct / 100) * 6500 +
         r5.vipMinHpPct * 12 +
@@ -9972,13 +10035,17 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     const bossNearNow = Boolean(
       bossUnitFb &&
         bossUnitFb.status === Status.Field &&
-        bs.ours.some((ou) => manhattan(ou.x, ou.y, bossUnitFb.x, bossUnitFb.y) <= 10),
+        bs.ours.some((ou) => manhattan(ou.x, ou.y, bossUnitFb.x, bossUnitFb.y) <= (bossUnitFb.mode === 0 || bossUnitFb.mode === 1 ? 16 : 10)),
     );
     const isSurroundedExitEscapeFb =
       isCloseout &&
       directive.winMethod === 'exit' &&
       exitCoords.length > 0 &&
       bs.enemies.length >= bs.ours.length * 2;
+    const isNoExitBossCloseoutFb =
+      isCloseout &&
+      (directive.winMethod === 'boss' || directive.winMethod === 'rout') &&
+      exitCoords.length === 0;
     const rustDirSigFbAll =
       rustDirectiveActions && rustDirectiveActions.length > 0 ? actionSignature(rustDirectiveActions) : '';
     let bestRustFbAnchor: { r5: FiveTurnRolloutMetrics; winPct: number } | null = null;
@@ -10090,8 +10157,10 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             a.target === bossSlot &&
             (a.kind === DirectKind.Attack || (a.kind === DirectKind.Tactic && a.id <= 14) || a.kind === DirectKind.Item),
         ).length;
-        fsc += bossHits * 450;
-        if (f.cand.name === 'EVADE-HEAL' || f.cand.name === 'SAFE-DEFENSE') fsc -= 1200;
+        fsc += bossHits * 650;
+        if (f.cand.name === 'EVADE-HEAL' || f.cand.name === 'SAFE-DEFENSE') {
+          fsc -= isNoExitBossCloseoutFb && (!r5 || r5.wonPct === 0) ? 2400 : 1200;
+        }
       }
       const fInstantWin =
         f.ver.vipDeaths === 0 &&
@@ -10129,7 +10198,9 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         } else if (
           anchorR5 &&
           anchorR5.vipDeadPct === 0 &&
-          (anchorR5.vipMinHpPct >= 45 || (isSurroundedExitEscapeFb && anchorWp >= 50)) &&
+          (anchorR5.vipMinHpPct >= 45 ||
+            (isSurroundedExitEscapeFb && anchorWp >= 50) ||
+            (isNoExitBossCloseoutFb && bossNearNow)) &&
           r5 &&
           r5.wonPct === 0 &&
           !fInstantWin &&
@@ -10138,9 +10209,12 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
             f.cand.name === 'PHALANX-HOLD' ||
             f.cand.name === 'CLOSEOUT-MARCH') &&
           r5.vipDeadPct >= anchorR5.vipDeadPct &&
-          (isSurroundedExitEscapeFb || !(anchorR5.allyDeathsAvg >= 2.5 && r5.allyDeathsAvg + 1.5 <= anchorR5.allyDeathsAvg))
+          (isSurroundedExitEscapeFb ||
+            isNoExitBossCloseoutFb ||
+            (anchorWp >= 50 && r5.killsAvg < 0.5) ||
+            !(anchorR5.allyDeathsAvg >= 2.5 && r5.allyDeathsAvg + 1.5 <= anchorR5.allyDeathsAvg))
         ) {
-          fsc -= 2400;
+          fsc -= anchorWp >= 50 && r5.killsAvg < 0.5 ? 3600 : 2400;
         }
       }
       if (r5 && !fInstantWin) {
@@ -10280,7 +10354,9 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
               rolloutModeHint !== 2 &&
               anchorR5 &&
               anchorR5.vipDeadPct === 0 &&
-              (anchorR5.vipMinHpPct >= 45 || (isSurroundedExitEscapeFb && anchorWp >= 50)) &&
+              (anchorR5.vipMinHpPct >= 45 ||
+                (isSurroundedExitEscapeFb && anchorWp >= 50) ||
+                (isNoExitBossCloseoutFb && bossNearNow)) &&
               r5 &&
               r5.wonPct === 0 &&
               !fInstantWin &&
@@ -10290,6 +10366,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
                 f.cand.name === 'CLOSEOUT-MARCH') &&
               r5.vipDeadPct >= anchorR5.vipDeadPct &&
               (isSurroundedExitEscapeFb ||
+                isNoExitBossCloseoutFb ||
                 !(anchorR5.allyDeathsAvg >= 2.5 && r5.allyDeathsAvg + 1.5 <= anchorR5.allyDeathsAvg))),
         );
         const rustDirBeatsRawEscape = Boolean(

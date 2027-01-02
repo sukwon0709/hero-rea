@@ -34,6 +34,8 @@ import {
   type RotationVerifySummary,
 } from '../src/llm/rotation-search';
 import {
+  buildExactEnemyThreatMask,
+  evaluateDirectiveTransition,
   hasProtectedMoraleRoutRisk,
   solveDirectiveTurn,
   upgradePlanFreeCasts,
@@ -544,4 +546,132 @@ describe('Clock Recovery & Survival Guards', () => {
     const vipAct = res.actions.find((a) => a.slot === 0)!;
     expect(vipAct.kind).toBe(DirectKind.Wait);
   });
+
+  it('selectLedgerFormation NEVER picks doomed 169/202 over leftover healthy Band/Supply when extraSupMinLv filters 2nd Supply', () => {
+    const roster: LedgerOfficerSnapshot[] = [
+      { index: 0, cls: 0, level: 50, exp: 0, strength: 75, leadership: 75, intelligence: 75 },
+      { index: 1, cls: 6, level: 50, exp: 0, strength: 97, leadership: 95, intelligence: 80 },
+      { index: 3, cls: CLASS_SUPPLY, level: 40, exp: 0, strength: 50, leadership: 60, intelligence: 85 },
+      { index: 9, cls: CLASS_SUPPLY, level: 10, exp: 0, strength: 50, leadership: 60, intelligence: 80 },
+      { index: 169, cls: 5, level: 70, exp: 0, strength: 95, leadership: 90, intelligence: 70 },
+      { index: 202, cls: 2, level: 70, exp: 0, strength: 88, leadership: 85, intelligence: 72 },
+    ];
+    // totalSlots=4, fixed=[0] -> needPicks=3 -> must pick 1, 3, and leftover healthy Supply 9 (NEVER doomed 169/202!)
+    const picks = selectLedgerFormation(roster, [0], 4, 3, 36);
+    expect(picks).toHaveLength(3);
+    expect(picks).toContain(1);
+    expect(picks).toContain(3);
+    expect(picks).toContain(9);
+    expect(picks).not.toContain(169);
+    expect(picks).not.toContain(202);
+  });
+
+  it('buildExactEnemyThreatMask respects impassable walls (no Manhattan X-ray) and ignores Confused enemies', () => {
+    const ai = makeSimpleAi(10, 6);
+    for (let y = 0; y < 6; y++) ai.terrain[y * 10 + 3] = 18; // full impassable wall at x=3
+    ai.officers = [makeOff(20, 6, 80, 50, 80), makeOff(20, 6, 80, 50, 80)]; // Cavalry (move=6, melee range=1)
+    // Awake enemy at (1,3) sealed west of wall x=3
+    ai.units[15] = { ...ai.units[15], slot: 15, officer: 0, status: Status.Field, x: 1, y: 3, mp: 0, mode: AiMode.AttackNearest };
+    // Confused enemy at (8,3) east of wall
+    ai.units[16] = {
+      ...ai.units[16],
+      slot: 16,
+      officer: 1,
+      status: Status.Field,
+      x: 8,
+      y: 3,
+      mp: 0,
+      flags: UnitFlag.Visible | UnitFlag.Confused,
+      mode: AiMode.AttackNearest,
+    };
+    rebuildUnitMap(ai);
+
+    const mask = buildExactEnemyThreatMask(ai);
+    expect(mask[3 * 10 + 1]).toBe(1); // own tile threatened
+    expect(mask[3 * 10 + 2]).toBe(1); // tile adjacent west of wall threatened
+    expect(mask[3 * 10 + 5]).toBe(0); // east of wall (d=4 < move+1=7 by X-ray, but wall blocks reach!)
+    expect(mask[3 * 10 + 8]).toBe(0); // confused enemy marks 0 threat
+  });
+
+  it('evaluateDirectiveTransition ignores passive AiMode.Wait garrisons so depletedObjectivePivot does not false-fire on Turn 1', () => {
+    const ai = makeSimpleAi(16, 12);
+    ai.officers = [
+      makeOff(10, 0, 75, 75, 75),
+      makeOff(10, 6, 97, 80, 95),
+      makeOff(10, 6, 98, 40, 85),
+      makeOff(8, 0, 70, 50, 70),
+    ];
+    for (let s = 0; s < 3; s++) {
+      ai.units[s] = { ...ai.units[s], slot: s, officer: s, status: Status.Field, x: 13 + s, y: 6, mp: 20, mode: AiMode.Player };
+    }
+    // 7 passive AiMode.Wait (mode=3) garrison enemies across the map
+    for (let i = 0; i < 7; i++) {
+      const es = 15 + i;
+      ai.units[es] = {
+        ...ai.units[es],
+        slot: es,
+        officer: 3,
+        status: Status.Field,
+        x: 2 + (i % 3),
+        y: 2 + Math.floor(i / 3),
+        mp: 0,
+        mode: AiMode.Wait,
+      };
+    }
+    rebuildUnitMap(ai);
+
+    const bs = {
+      turn: 0,
+      turnLimit: 30,
+      ours: [0, 1, 2].map((s) => ({
+        slot: s,
+        officer: s,
+        name: `a${s}`,
+        x: ai.units[s].x,
+        y: ai.units[s].y,
+        cls: ai.officers[s].cls,
+        level: 10,
+        exp: 0,
+        troops: ai.officers[s].hp,
+        maxTroops: maxHp(ai.officers[s]),
+        morale: 100,
+        mp: 20,
+        flags: 0,
+      })),
+      enemies: Array.from({ length: 7 }, (_, i) => ({
+        slot: 15 + i,
+        officer: 3,
+        name: `e${i}`,
+        x: ai.units[15 + i].x,
+        y: ai.units[15 + i].y,
+        cls: 0,
+        level: 8,
+        exp: 0,
+        troops: ai.officers[3].hp,
+        maxTroops: maxHp(ai.officers[3]),
+        morale: 100,
+        mp: 0,
+        flags: 0,
+        mode: AiMode.Wait,
+      })),
+    } as any;
+
+    const dir: StrategicDirective = {
+      phase: 'CLEAR_THREATS',
+      winMethod: 'boss',
+      closeoutTurn: 27,
+      sandbagSlot: null,
+      sandbagTile: null,
+      duelActorSlot: null,
+      duelTargetSlot: null,
+      focusTargets: [16, 17],
+      keepAliveSlots: [],
+      forbidEarlyEnd: true,
+      saveConsumables: true,
+      reason: 'initial clear',
+    };
+    const next = evaluateDirectiveTransition(dir, [], bs, ai, null, 15, 0, 0, false, false);
+    expect(next.directive.phase).toBe('CLEAR_THREATS');
+  });
 });
+

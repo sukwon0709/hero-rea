@@ -241,9 +241,9 @@ export function selectLedgerFormation(
       .filter((o) => o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY && !DOOMED_OFFICER_IDS.has(o.index) && !isOfficerMaxed(o))
       .map((o) => o.level)
       .sort((a, b) => b - a)[0] ?? 1;
-  // 2nd Supply deploys at Lv.24+ (NEVER benched by late-joining Lv.60+ fillers so 마량/법정 stay fielded in Ch4!);
-  // 3rd Band deploys only once combat-ready (prevents 5-support assault-map timeouts on 양평관/허창2!).
-  const extraSupMinLv = chapter >= 3 ? 24 : 20;
+  // 2nd Supply deploys only once combat-ready (within 15 levels of top fighters);
+  // 3rd Band deploys at Lv.40+ & combat-ready (keeps Dual-Band MP battery intact in Ch2-Ch3!).
+  const extraSupMinLv = Math.max(chapter >= 3 ? 45 : 24, topFighterLv - 10);
   const extraBandMinLv = Math.max(40, topFighterLv - 15);
   const cohortCombatReadyLv = Math.max(18, chapter * 10);
 
@@ -305,8 +305,12 @@ export function selectLedgerFormation(
   // Keep at most 1 maxed Band on 10+ slot maps purely as a +10 MP/turn battery once unmaxed Bands run out
   const bandCandidates = [...bandsUnmaxed, ...(totalSlots >= 10 ? bandsMaxed.slice(0, 1) : [])];
   const suppliesUnmaxed = pool.filter((o) => o.cls === CLASS_SUPPLY && !isOfficerMaxed(o) && !DOOMED_OFFICER_IDS.has(o.index)).sort(byLedger);
-  const fighters = pool
-    .filter((o) => o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY)
+  const suppliesMaxed = pool.filter((o) => o.cls === CLASS_SUPPLY && isOfficerMaxed(o) && !DOOMED_OFFICER_IDS.has(o.index)).sort((a, b) => b.level - a.level || a.index - b.index);
+  const fightersHealthy = pool
+    .filter((o) => o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY && !DOOMED_OFFICER_IDS.has(o.index))
+    .sort(byLedger);
+  const doomedFallback = pool
+    .filter((o) => DOOMED_OFFICER_IDS.has(o.index))
     .sort(byLedger);
 
   const picked: number[] = [];
@@ -323,7 +327,7 @@ export function selectLedgerFormation(
   };
 
   take(trioUnmaxed, trioUnmaxed.length);
-  // Primary Band/Supply core (up to 2 Bands + 1 Supply); 2nd Supply deploys at Lv.24+, 3rd Band only when combat-ready!
+  // Primary Band/Supply core (up to 2 Bands + 1 Supply); 2nd Supply & 3rd Band deploy once combat-ready!
   const baseBandCap = Math.max(0, Math.min(2, maxBands) - fixedBands);
   const extraBandCap = Math.max(0, maxBands - Math.max(2, fixedBands));
   take(bandCandidates, baseBandCap);
@@ -342,9 +346,9 @@ export function selectLedgerFormation(
       extraSupCap,
     );
   }
-  take(fighters, needPicks - picked.length);
-  // Fill any remaining slots with leftover unmaxed supports, then overflow/maxed units
-  take([...bandsUnmaxed, ...suppliesUnmaxed, ...bandsMaxed], needPicks - picked.length);
+  take(fightersHealthy, needPicks - picked.length);
+  // Fill any remaining slots with leftover healthy supports, then maxed supports, and ONLY doomed officers if zero healthy officers remain!
+  take([...bandsUnmaxed, ...suppliesUnmaxed, ...bandsMaxed, ...suppliesMaxed, ...doomedFallback], needPicks - picked.length);
   return picked;
 }
 
