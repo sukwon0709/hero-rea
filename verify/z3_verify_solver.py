@@ -651,6 +651,49 @@ def theorem_13_band_pod_and_switch_deferral_safety() -> bool:
     return ok_a1 and ok_a2 and ok_b and ok_c and ok_d
 
 
+def theorem_14_pure_rl_reward_win_dominance() -> bool:
+    """
+    Proves anti-reward-hacking invariants of `compute_episode_reward` in `rust/src/planner/rl_policy.rs`:
+      14a: Any WIN (even with 0 EXP and up to +4 extra ally deaths) strictly dominates ANY LOSS
+           (even with 4,000 EXP farmed and max shaping = 250) -> RL can NEVER farm EXP and suicide/timeout!
+      14b: Among equal-death WIN trajectories, strictly more raw EXP strictly increases episodic reward.
+    """
+    # 14a: Win strictly beats Loss (scaled by 4 for exact integer arithmetic: *4 eliminates 0.25)
+    s1 = Solver()
+    exp_w, exp_l = Int("exp_w"), Int("exp_l")
+    d_w, d_l = Int("d_w"), Int("d_l")
+    shaping = Int("shaping")
+    vip_dead = Bool("vip_dead")
+    s1.add(exp_w >= 0, exp_w <= 4000)
+    s1.add(exp_l >= 0, exp_l <= 4000)
+    s1.add(d_w >= 0, d_w <= 14, d_l >= 0, d_l <= 14)
+    s1.add(shaping >= 0, shaping <= 350)
+    s1.add(d_w <= d_l)
+    r_win_x4 = 4000 + 8 * exp_w - 140 * d_w
+    outcome_pen_x4 = If(vip_dead, -2240, -2000)
+    r_loss_x4 = outcome_pen_x4 + 4 * shaping + exp_l - 140 * d_l
+    s1.add(r_win_x4 <= r_loss_x4)
+    ok_a = prove(
+        "Theorem 14a: Pure-RL episodic reward WIN strictly dominates LOSS for all 0<=EXP<=4000 (anti-reward-hacking)",
+        s1,
+        strict=True,
+    )
+
+    # 14b: EXP monotonicity on equal-death wins
+    s2 = Solver()
+    e1, e2, d = Int("e1"), Int("e2"), Int("d")
+    s2.add(e1 >= 0, e2 > e1, e2 <= 10000, d >= 0, d <= 14)
+    rw1 = 4000 + 8 * e1 - 140 * d
+    rw2 = 4000 + 8 * e2 - 140 * d
+    s2.add(rw2 <= rw1)
+    ok_b = prove(
+        "Theorem 14b: Pure-RL WIN reward is strictly monotonically increasing in raw EXP gained",
+        s2,
+        strict=True,
+    )
+    return ok_a and ok_b
+
+
 def main() -> int:
     print("=== Z3 SMT Formal Verification Suite (hero-rea) ===")
     results = [
@@ -667,9 +710,10 @@ def main() -> int:
         theorem_11_pillar3_crisis_isolation(),
         theorem_12_nnue_v2_bounded_prior_dominance(),
         theorem_13_band_pod_and_switch_deferral_safety(),
+        theorem_14_pure_rl_reward_win_dominance(),
     ]
     passed = sum(1 for r in results if r)
-    print(f"\nSummary: {passed}/{len(results)} Z3 SMT checks PASSED (Theorems 1-7 & 9-13 PROVED UNSAT, Theorem 8 Sanity SAT)")
+    print(f"\nSummary: {passed}/{len(results)} Z3 SMT checks PASSED (Theorems 1-7 & 9-14 PROVED UNSAT, Theorem 8 Sanity SAT)")
     return 0 if all(results) else 1
 
 

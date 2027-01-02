@@ -14,6 +14,7 @@ interface WasmExports {
   alloc(len: number): number;
   dealloc(ptr: number, len: number): void;
   plan_direct_turn_abi(inPtr: number, inLen: number, outPtr: number, outCap: number): number;
+  plan_rl_turn_abi(inPtr: number, inLen: number, outPtr: number, outCap: number): number;
   parity_step_abi(
     inPtr: number,
     inLen: number,
@@ -592,6 +593,56 @@ export function planDirectTurnWasm(
       sandbagSlot,
       winPct,
       summary: `[WASM·${label}] ${actions.length}부대 · 좌표상승+7시드(${simsRun}회)${mTag} · 승률 ${winPct}% · 예상 +${expectedExp} EXP`,
+    };
+  } finally {
+    exp.dealloc(inPtr, bytes.length);
+    exp.dealloc(outPtr, outCap);
+  }
+}
+
+/** Runs the Pure-RL zero-teacher neural policy (`plan_rl_turn_abi`) in Rust/WASM. */
+export function planRlTurnWasm(
+  bs: BattleState,
+  mapTerrain: Uint8Array | null,
+  options: DirectPlanOptions = {},
+): DirectPlanResult | null {
+  const exp = getWasmPlannerSync();
+  if (!exp || typeof exp.plan_rl_turn_abi !== 'function') return null;
+
+  const { bytes, officerNames } = encodePlannerInput(bs, mapTerrain, options);
+  const outCap = 256;
+  const inPtr = exp.alloc(bytes.length);
+  const outPtr = exp.alloc(outCap);
+  try {
+    new Uint8Array(exp.memory.buffer, inPtr, bytes.length).set(bytes);
+    const outLen = exp.plan_rl_turn_abi(inPtr, bytes.length, outPtr, outCap);
+    if (outLen < 12) return null;
+    const out = new Uint8Array(exp.memory.buffer, outPtr, outLen);
+    const dv = new DataView(exp.memory.buffer, outPtr, outLen);
+    const phase = PHASE_NAMES[out[0]] ?? 'COMBAT';
+    const expectedExp = dv.getInt32(4, true);
+    const winPct = out[8];
+    const count = out[9];
+    const actions: DirectAction[] = [];
+    for (let i = 0; i < count; i++) {
+      const o = 12 + i * 6;
+      const base = {
+        slot: out[o],
+        destX: out[o + 1],
+        destY: out[o + 2],
+        kind: out[o + 3] as DirectKind,
+        id: out[o + 4],
+        target: out[o + 5],
+      };
+      actions.push({ ...base, text: formatActionText(bs, base, officerNames) });
+    }
+    return {
+      actions,
+      phase,
+      expectedExp,
+      sandbagSlot: NONE,
+      winPct,
+      summary: `[WASM·PURE-RL] ${actions.length}부대 · Zero-Teacher Residual Policy (52→24→1)`,
     };
   } finally {
     exp.dealloc(inPtr, bytes.length);

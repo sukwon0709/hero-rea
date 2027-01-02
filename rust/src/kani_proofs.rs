@@ -224,3 +224,50 @@ fn proof_nnue_v2_activation_sigmoid_and_prior_bounded() {
     // Max possible swing (2 * 113_001 = 226_002) is strictly less than 1 win out of 7 seeds (342_857)!
     assert!(pp.abs() * 2.0 < 342_857.0);
 }
+
+#[kani::proof]
+fn proof_rl_policy_reward_win_dominance_and_finite() {
+    use crate::planner::rl_policy::{compute_episode_reward, RlEpisodeStats};
+
+    let exp_w: i32 = kani::any();
+    let exp_l: i32 = kani::any();
+    let deaths: u16 = kani::any();
+    let vip_dead: bool = kani::any();
+    let exit_hi: bool = kani::any();
+    let turns: u16 = kani::any();
+    let limit: u16 = kani::any();
+    kani::assume(exp_w >= 0 && exp_w <= 4000);
+    kani::assume(exp_l >= 0 && exp_l <= 4000);
+    kani::assume(deaths <= 14);
+    kani::assume(limit >= 1 && limit <= 60 && turns <= limit);
+
+    let win_st = RlEpisodeStats {
+        won: true,
+        won_by_exit: false,
+        vip_dead: false,
+        turns_played: turns,
+        turn_limit: limit,
+        raw_exp_gained: exp_w,
+        ally_deaths: deaths,
+        ..Default::default()
+    };
+    let loss_st = RlEpisodeStats {
+        won: false,
+        won_by_exit: false,
+        vip_dead,
+        turns_played: turns,
+        turn_limit: limit,
+        raw_exp_gained: exp_l,
+        ally_deaths: deaths,
+        enemy_hp_removed_frac: 1.0,
+        exit_progress_frac: 1.0,
+        ..Default::default()
+    };
+
+    let r_win = compute_episode_reward(&win_st, exit_hi);
+    let r_loss = compute_episode_reward(&loss_st, exit_hi);
+    assert!(r_win.is_finite());
+    assert!(r_loss.is_finite());
+    assert!(r_win > r_loss);
+}
+
