@@ -55,6 +55,23 @@ pub unsafe extern "C" fn plan_rl_turn_abi(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn plan_alphazero_turn_abi(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let in_slice = slice::from_raw_parts(in_ptr, in_len);
+    let out_slice = slice::from_raw_parts_mut(out_ptr, out_cap);
+    let Some(inp) = abi::decode_planner_input(in_slice) else {
+        return 0;
+    };
+    let net = planner::rl_policy::RlPolicyNet::from_compiled_weights();
+    let res = planner::rl_search::plan_alphazero_turn(&net, &inp, planner::rl_search::AzSearchConfig::fast());
+    abi::encode_planner_output(&res, out_slice)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn parity_step_abi(
     in_ptr: *const u8,
     in_len: usize,
@@ -1009,6 +1026,26 @@ mod proptests {
                 ..Default::default()
             };
             prop_assert!(compute_episode_reward(&win_st, exit_hi) > compute_episode_reward(&loss_st, exit_hi));
+        }
+
+        #[test]
+        fn prop_alphazero_horizon_3tier_invariants(
+            exp_w in 0i32..=6000i32,
+            exp_a in 0i32..=6000i32,
+            exp_v in 0i32..=6000i32,
+            d_w in 0u16..=14u16,
+            d_a in 0u16..=14u16,
+            d_v in 0u16..=14u16,
+            exit_hi in any::<bool>(),
+        ) {
+            use crate::planner::rl_search::compute_horizon_eval;
+            let r_win = compute_horizon_eval(true, false, false, false, exit_hi, exp_w, d_w, 0.0, 0.0, 0.0, 0.0);
+            let r_alive = compute_horizon_eval(false, false, false, false, exit_hi, exp_a, d_a, 1.0, 1.0, 1.0, 1.0);
+            let r_alive_min = compute_horizon_eval(false, false, false, false, exit_hi, 0, d_a, 0.0, 0.0, 0.0, 0.0);
+            let r_vip_dead = compute_horizon_eval(false, false, true, false, exit_hi, exp_v, d_v, 1.0, 1.0, 1.0, 0.0);
+            prop_assert!(r_win.is_finite() && r_alive.is_finite() && r_vip_dead.is_finite());
+            prop_assert!(r_win > r_alive);
+            prop_assert!(r_alive_min > r_vip_dead);
         }
     }
 }

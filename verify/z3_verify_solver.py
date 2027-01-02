@@ -694,6 +694,43 @@ def theorem_14_pure_rl_reward_win_dominance() -> bool:
     return ok_a and ok_b
 
 
+def theorem_15_alphazero_horizon_3tier_dominance() -> bool:
+    """
+    Proves the 3-tier pure physics invariants of `compute_horizon_eval` in `rust/src/planner/rl_search.rs`:
+      15a: ANY terminal WIN (even 0 EXP, 14 deaths) STRICTLY dominates ANY in-progress alive state
+           (even at max capped raw_pos = 1400, 0 deaths).
+      15b: ANY in-progress alive state (even raw_pos = 0, 14 deaths -> -770) STRICTLY dominates
+           ANY VIP-dead terminal loss (even max shaping = 300, max exp_term = 300, 0 deaths -> -900).
+      15c: Among equal-death terminal WINs, strictly higher EXP strictly increases evaluation.
+    """
+    # 15a: WIN > ALIVE universally
+    s1 = Solver()
+    exp_w, d_w, d_a, raw_pos = Int("exp_w"), Int("d_w"), Int("d_a"), Int("raw_pos")
+    s1.add(exp_w >= 0, exp_w <= 10000, d_w >= 0, d_w <= 14, d_a >= 0, d_a <= 14, raw_pos >= 0, raw_pos <= 1400)
+    r_win = 2000 + 2 * exp_w - 35 * d_w
+    r_alive = raw_pos - 55 * d_a
+    s1.add(r_win <= r_alive)
+    ok_a = prove("Theorem 15a: AlphaZero terminal WIN strictly dominates ANY in-progress alive horizon state", s1, strict=True)
+
+    # 15b: ALIVE > VIP_DEAD universally
+    s2 = Solver()
+    raw_pos2, d_a2, shaping, exp_c, d_v = Int("raw_pos2"), Int("d_a2"), Int("shaping"), Int("exp_c"), Int("d_v")
+    s2.add(raw_pos2 >= 0, raw_pos2 <= 1400, d_a2 >= 0, d_a2 <= 14)
+    s2.add(shaping >= 0, shaping <= 300, exp_c >= 0, exp_c <= 1200, d_v >= 0, d_v <= 14)
+    r_alive_x4 = 4 * raw_pos2 - 220 * d_a2
+    r_vip_dead_x4 = -6000 + 4 * shaping + exp_c - 140 * d_v
+    s2.add(r_alive_x4 <= r_vip_dead_x4)
+    ok_b = prove("Theorem 15b: AlphaZero surviving horizon state strictly dominates ANY VIP-dead loss", s2, strict=True)
+
+    # 15c: EXP monotonicity on equal-death WINs
+    s3 = Solver()
+    e1, e2, d = Int("e1"), Int("e2"), Int("d")
+    s3.add(e1 >= 0, e2 > e1, e2 <= 10000, d >= 0, d <= 14)
+    s3.add((2000 + 2 * e2 - 35 * d) <= (2000 + 2 * e1 - 35 * d))
+    ok_c = prove("Theorem 15c: AlphaZero terminal WIN score is strictly monotonic in raw EXP", s3, strict=True)
+    return ok_a and ok_b and ok_c
+
+
 def main() -> int:
     print("=== Z3 SMT Formal Verification Suite (hero-rea) ===")
     results = [
@@ -711,9 +748,10 @@ def main() -> int:
         theorem_12_nnue_v2_bounded_prior_dominance(),
         theorem_13_band_pod_and_switch_deferral_safety(),
         theorem_14_pure_rl_reward_win_dominance(),
+        theorem_15_alphazero_horizon_3tier_dominance(),
     ]
     passed = sum(1 for r in results if r)
-    print(f"\nSummary: {passed}/{len(results)} Z3 SMT checks PASSED (Theorems 1-7 & 9-14 PROVED UNSAT, Theorem 8 Sanity SAT)")
+    print(f"\nSummary: {passed}/{len(results)} Z3 SMT checks PASSED (Theorems 1-7 & 9-15 PROVED UNSAT, Theorem 8 Sanity SAT)")
     return 0 if all(results) else 1
 
 

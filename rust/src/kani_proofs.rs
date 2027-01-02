@@ -271,3 +271,30 @@ fn proof_rl_policy_reward_win_dominance_and_finite() {
     assert!(r_win > r_loss);
 }
 
+#[kani::proof]
+fn proof_alphazero_horizon_3tier_dominance() {
+    use crate::planner::rl_search::compute_horizon_eval;
+
+    let exp_w: i32 = kani::any();
+    let exp_a: i32 = kani::any();
+    let exp_v: i32 = kani::any();
+    let d_w: u16 = kani::any();
+    let d_a: u16 = kani::any();
+    let d_v: u16 = kani::any();
+    let exit_hi: bool = kani::any();
+    kani::assume(exp_w >= 0 && exp_w <= 6000);
+    kani::assume(exp_a >= 0 && exp_a <= 6000);
+    kani::assume(exp_v >= 0 && exp_v <= 6000);
+    kani::assume(d_w <= 14 && d_a <= 14 && d_v <= 14);
+
+    let r_win = compute_horizon_eval(true, false, false, false, exit_hi, exp_w, d_w, 0.0, 0.0, 0.0, 0.0);
+    let r_alive_max = compute_horizon_eval(false, false, false, false, exit_hi, exp_a, d_a, 1.0, 1.0, 1.0, 1.0);
+    let r_alive_min = compute_horizon_eval(false, false, false, false, exit_hi, 0, d_a, 0.0, 0.0, 0.0, 0.0);
+    let r_vip_dead = compute_horizon_eval(false, false, true, false, exit_hi, exp_v, d_v, 1.0, 1.0, 1.0, 0.0);
+
+    assert!(r_win.is_finite() && r_alive_max.is_finite() && r_alive_min.is_finite() && r_vip_dead.is_finite());
+    assert!(r_win > r_alive_max);
+    assert!(r_alive_min > r_vip_dead);
+}
+
+
