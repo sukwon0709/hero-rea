@@ -6,6 +6,7 @@ pub mod nnue_weights;
 pub mod playout;
 pub mod rl_policy;
 pub mod rl_policy_weights;
+pub mod rl_search;
 pub mod roles;
 pub mod search;
 pub mod sim;
