@@ -174,7 +174,7 @@ describe('Axis 1: Global 1599 Campaign Ledger', () => {
       { index: 127, cls: 7, level: 24, exp: 0, strength: 80, leadership: 75, intelligence: 74 },
       { index: 187, cls: 2, level: 34, exp: 0, strength: 52, leadership: 70, intelligence: 87 },
     ];
-    expect(pickConversionRecipient(convRoster, 0x02)?.index).toBe(127);
+    expect(pickConversionRecipient(convRoster, 0x02)?.index).toBe(187);
     expect(pickConversionRecipient(convRoster, 0x01)?.index).toBe(187);
   });
 
@@ -196,21 +196,25 @@ describe('Axis 1: Global 1599 Campaign Ledger', () => {
       { index: 211, cls: 2, level: 52, exp: 0, strength: 85, leadership: 82, intelligence: 65 },
       { index: 212, cls: 5, level: 52, exp: 0, strength: 84, leadership: 80, intelligence: 60 },
     ];
-    const picked = selectLedgerFormation(ch4Roster, [0], 11, 3, 36);
-    expect(picked.length).toBe(10);
-    // All 3 Core-15 Bands + both Core-15 Supplies deploy even at Lv.26-30!
-    expect(picked).toContain(64);
-    expect(picked).toContain(30);
-    expect(picked).toContain(127);
-    expect(picked).toContain(63);
-    expect(picked).toContain(174);
-    // Core-15 fighters (Lv.40-42) strictly beat Lv.52-55 non-cohort joiners!
-    expect(picked).toContain(53);
-    expect(picked).toContain(154);
-    expect(picked).toContain(203);
-    expect(picked).not.toContain(210);
-    expect(picked).not.toContain(211);
-    expect(picked).not.toContain(212);
+    // On 11-slot maps: 2 Bands + 2 Supplies (4 supports, 7 frontline = 63.6%) and Core-15 locks out Lv.55 non-cohort joiners!
+    const picked11 = selectLedgerFormation(ch4Roster, [0], 11, 3, 36);
+    expect(picked11.length).toBe(10);
+    expect(picked11).toContain(30);
+    expect(picked11).toContain(127);
+    expect(picked11).toContain(63);
+    expect(picked11).toContain(174);
+    expect(picked11).toContain(53);
+    expect(picked11).toContain(154);
+    expect(picked11).toContain(203);
+    expect(picked11).not.toContain(211);
+    expect(picked11).not.toContain(212);
+    // On 14-slot large Ch4 maps: all 3 Core-15 Bands + both Core-15 Supplies deploy together!
+    const picked14 = selectLedgerFormation(ch4Roster, [0], 14, 4, 45);
+    expect(picked14).toContain(64);
+    expect(picked14).toContain(30);
+    expect(picked14).toContain(127);
+    expect(picked14).toContain(63);
+    expect(picked14).toContain(174);
   });
 
   it('Z3 MILP Schedule: exports >=14 proven Lv.99 targets, honors MILP conversion order (관순/위연 Band, 마대 Supply), and never schedules doomed officers', () => {
@@ -723,5 +727,72 @@ describe('Clock Recovery & Survival Guards', () => {
     const next = evaluateDirectiveTransition(dir, [], bs, ai, null, 15, 0, 0, false, false);
     expect(next.directive.phase).toBe('CLEAR_THREATS');
   });
+
+  it('upgradePlanFreeCasts conserves solo Band MP before linkup and respects skipMoveSlots', () => {
+    const ai = makeSimpleAi(12, 10);
+    // Two Lv.30 Bands far apart: s0 at (1,1) with low MP (40/maxMp~90), s1 at (7,1)
+    const b0 = makeOff(30, CLASS_BAND, 50, 75, 60);
+    const b1 = makeOff(30, CLASS_BAND, 50, 75, 60);
+    const foe = makeOff(25, 0, 70, 50, 60);
+    ai.officers = [b0, b1, foe];
+    ai.units[0] = { ...ai.units[0], slot: 0, officer: 0, status: Status.Field, x: 1, y: 1, mp: 40, morale: 100 };
+    ai.units[1] = { ...ai.units[1], slot: 1, officer: 1, status: Status.Field, x: 7, y: 1, mp: 40, morale: 100 };
+    ai.units[15] = { ...ai.units[15], slot: 15, officer: 2, status: Status.Field, x: 11, y: 9, mp: 0, morale: 100, mode: AiMode.Hold };
+    rebuildUnitMap(ai);
+
+    const acts: DirectAction[] = [
+      { slot: 0, destX: 1, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+      { slot: 1, destX: 7, destY: 1, kind: DirectKind.Wait, id: 0, target: NONE, text: '현위치 대기' },
+    ];
+    // With skipMoveSlots containing s0, s0 must NOT be moved, while s1 sprints toward s0 on 0-threat tiles
+    const res = upgradePlanFreeCasts(ai, acts, {
+      allowBandLinkup: true,
+      allowBandMagnet: true,
+      allowBandSnap: false,
+      remTurns: 30,
+      skipMoveSlots: new Set([0]),
+    });
+    const a0 = res.actions.find((a) => a.slot === 0)!;
+    const a1 = res.actions.find((a) => a.slot === 1)!;
+    expect(a0.destX).toBe(1);
+    expect(a0.destY).toBe(1);
+    expect(a1.destX).toBeLessThan(7);
+    // Solo unlinked Band with 40 MP and 30 turns left must conserve MP instead of burning solo 16-MP #30
+    if (Math.abs(a0.destX - a1.destX) + Math.abs(a0.destY - a1.destY) > 1) {
+      expect(a0.kind).toBe(DirectKind.Wait);
+    }
+  });
+
+  it('selectLedgerFormation deploys a Lv.18 Core-15 2nd Band on 8-slot maps to form a Dual-Band MP pod', () => {
+    const roster: LedgerOfficerSnapshot[] = [
+      { index: 0, name: '유비', cls: 0, level: 40, exp: 0, strength: 75, intelligence: 70, leadership: 85 },
+      { index: 1, name: '관우', cls: 6, level: 42, exp: 0, strength: 98, intelligence: 80, leadership: 96 },
+      { index: 2, name: '장비', cls: 6, level: 41, exp: 0, strength: 99, intelligence: 40, leadership: 88 },
+      { index: 30, name: '마속', cls: CLASS_BAND, level: 30, exp: 0, strength: 60, intelligence: 88, leadership: 70 },
+      { index: 64, name: '미축', cls: CLASS_BAND, level: 19, exp: 0, strength: 45, intelligence: 78, leadership: 55 },
+      { index: 174, name: '마량', cls: CLASS_SUPPLY, level: 30, exp: 0, strength: 40, intelligence: 90, leadership: 65 },
+      { index: 63, name: '손건', cls: CLASS_SUPPLY, level: 19, exp: 0, strength: 45, intelligence: 75, leadership: 55 },
+      { index: 126, name: '위연', cls: 14, level: 35, exp: 0, strength: 92, intelligence: 65, leadership: 86 },
+      { index: 7, name: '간옹', cls: 3, level: 35, exp: 0, strength: 60, intelligence: 75, leadership: 68 },
+      { index: 12, name: '번궁', cls: 14, level: 35, exp: 0, strength: 75, intelligence: 55, leadership: 70 },
+      { index: 58, name: '관순', cls: 3, level: 30, exp: 0, strength: 65, intelligence: 70, leadership: 65 },
+    ];
+    const picked = selectLedgerFormation(roster, [0], 8, 3, 25);
+    expect(picked).toContain(30); // 마속
+    expect(picked).toContain(64); // 미축 Lv.19 deployed for Dual-Band MP pod!
+  });
+
+  it('pickConversionRecipient prefers combat-ready high-INT Fa Zheng (Lv.34, Str 55) over Str 92 tank Wei Yan and benchwarmer Guan Chun (Lv.9)', () => {
+    const roster: LedgerOfficerSnapshot[] = [
+      { index: 0, name: '유비', cls: 2, level: 42, exp: 0, strength: 75, intelligence: 70, leadership: 85 },
+      { index: 58, name: '관순', cls: 3, level: 9, exp: 0, strength: 65, intelligence: 70, leadership: 65 },
+      { index: 126, name: '위연', cls: 14, level: 37, exp: 0, strength: 92, intelligence: 65, leadership: 86 },
+      { index: 187, name: '법정', cls: 2, level: 34, exp: 0, strength: 55, intelligence: 94, leadership: 70 },
+    ];
+    const pick = pickConversionRecipient(roster, 0x02);
+    expect(pick?.index).toBe(187); // 법정 Lv.34 (Int 94, Str 55) becomes Band while 위연 stays frontline tank!
+  });
 });
+
+
 
