@@ -1198,7 +1198,8 @@ pub fn extract_action_features(
     f[40] = ((99.0 - (o.level as f32).min(99.0)) / 99.0).clamp(0.0, 1.0);
     f[41] = ((facts.cur_turn as f32) / (facts.turn_limit as f32)).clamp(0.0, 1.0);
     let rem_t = facts.turn_limit.saturating_sub(facts.cur_turn) as f32;
-    f[42] = (1.0 - rem_t / 8.0).clamp(0.0, 1.0);
+    let pace_urg = (obj_dist_norm * 30.0) / (rem_t * 3.5).max(1.0);
+    f[42] = (1.0 - rem_t / 12.0).max(pace_urg).clamp(0.0, 1.0);
     f[43] = (((facts.alive_allies as f32) / (facts.alive_enemies.max(1) as f32)) * 0.5).clamp(0.0, 1.0);
 
     // 44..51: Objective type, Band recharge physics, duel approach, VIP state, stay-vs-move

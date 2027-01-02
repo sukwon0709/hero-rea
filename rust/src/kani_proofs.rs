@@ -297,4 +297,21 @@ fn proof_alphazero_horizon_3tier_dominance() {
     assert!(r_alive_min > r_vip_dead);
 }
 
+#[kani::proof]
+fn proof_value_net_mcts_leaf_3tier_dominance() {
+    use crate::planner::rl_value::blend_alive_value_eval;
+
+    let p_alive: f64 = kani::any();
+    let v_pred: f32 = kani::any();
+    let alpha: f64 = kani::any();
+
+    let blended = blend_alive_value_eval(p_alive, v_pred, alpha);
+    assert!(blended.is_finite());
+    assert!(blended >= -770.0 && blended <= 1400.0);
+    // Universal separation from WIN (>= +1510) and VIP_DEAD (<= -900) even under NaN/Inf inputs!
+    assert!(1510.0 > blended);
+    assert!(blended > -900.0);
+}
+
+
 
