@@ -55,9 +55,9 @@
               <option value="10">10x (초고속)</option>
             </select>
           </label>
-          <label class="ai-chip" title="Option A v2.5 계층형 LLM 전략가 + 50ms 2-Ply 전술 솔버를 사용합니다 (개인 Gemini API 키 필요)">
-            <input type="checkbox" class="aillm" />
-            <span>LLM 지휘관</span>
+          <label class="ai-chip" title="순수 로컬 1599 전술 솔버(Rust WASM + 5턴 롤아웃, API 호출 없음)를 사용합니다">
+            <input type="checkbox" class="aillm" checked />
+            <span>1599 전술 솔버</span>
           </label>
         </div>
       </div>
@@ -65,8 +65,8 @@
       <span class="ailive" aria-live="polite"></span>
 
       <div class="ai-tabs">
-        <button type="button" class="ui-tab" data-drawer="llm" aria-expanded="false" title="Gemini API 키 및 LLM 모델 설정">
-          <span>LLM 설정</span>
+        <button type="button" class="ui-tab" data-drawer="llm" aria-expanded="false" title="1599 전술 솔버 및 선택적 LLM 설정">
+          <span>솔버 설정</span>
           <span class="aillm-badge" hidden></span>
         </button>
         <button type="button" class="ui-tab" data-drawer="log" aria-expanded="false">
@@ -79,7 +79,7 @@
 
     <div class="ai-drawer ai-llm-drawer" data-panel="llm" hidden>
       <div class="drawer-head">
-        <span class="drawer-title">LLM 지휘관 설정 (Option B · Rust 지시탐색 + 5턴 WASM)</span>
+        <span class="drawer-title">1599 전술 솔버 설정 (기본: 순수 로컬 Rust WASM · API 호출 0회)</span>
         <div class="drawer-actions">
           <button type="button" class="ui-btn ui-btn-sm aillm-test">연결 테스트</button>
           <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost aillm-clear">키 삭제</button>
@@ -87,30 +87,31 @@
       </div>
       <div class="llm-grid">
         <label class="llm-row">
-          <span class="llm-label">Gemini API 키</span>
-          <div class="llm-key-wrap">
-            <input type="password" class="aillm-key ui-input" placeholder="AIza... (본인 브라우저 localStorage에만 저장)" autocomplete="off" spellcheck="false" />
-            <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost aillm-reveal" aria-pressed="false">표시</button>
-          </div>
-        </label>
-        <label class="llm-row">
-          <span class="llm-label">모델 프리셋</span>
-          <select class="aillm-preset ui-select" aria-label="LLM 모델 프리셋">
-            <option value="neon">Option B 최적 — gemini-4-neon (LOW) + Rust 지시탐색·5턴 WASM</option>
-            <option value="flash25">표준 공개키 추천 — gemini-2.5-flash (빠름 · 무료/유료 키 호환)</option>
-            <option value="pro25">고성능 공개키 — gemini-2.5-pro + gemini-2.5-flash</option>
+          <span class="llm-label">엔진 모드</span>
+          <select class="aillm-preset ui-select" aria-label="전술 엔진 프리셋">
+            <option value="local" selected>순수 로컬 1599 솔버 (기본 · API 호출 없음 · Rust WASM + 5턴 롤아웃)</option>
+            <option value="flash25">선택(외부 API): gemini-2.5-flash (API 키 필요)</option>
+            <option value="pro25">선택(외부 API): gemini-2.5-pro + gemini-2.5-flash</option>
+            <option value="neon">선택(외부 API): gemini-4-neon (LOW)</option>
             <option value="custom">직접 입력 (커스텀 모델)</option>
           </select>
+        </label>
+        <label class="llm-row">
+          <span class="llm-label">Gemini API 키 (선택)</span>
+          <div class="llm-key-wrap">
+            <input type="password" class="aillm-key ui-input" placeholder="로컬 솔버 모드에서는 불필요 (선택 시 AIza...)" autocomplete="off" spellcheck="false" />
+            <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost aillm-reveal" aria-pressed="false">표시</button>
+          </div>
         </label>
       </div>
       <div class="llm-custom-row" hidden>
         <label class="llm-custom-field">
           <span class="llm-label">전략 모델 (Planner)</span>
-          <input type="text" class="aillm-planner ui-input" placeholder="gemini-4-neon" autocomplete="off" spellcheck="false" />
+          <input type="text" class="aillm-planner ui-input" placeholder="gemini-2.5-flash" autocomplete="off" spellcheck="false" />
         </label>
         <label class="llm-custom-field">
           <span class="llm-label">전술 보조 (Fast)</span>
-          <input type="text" class="aillm-fast ui-input" placeholder="gemini-4-neon" autocomplete="off" spellcheck="false" />
+          <input type="text" class="aillm-fast ui-input" placeholder="gemini-2.5-flash" autocomplete="off" spellcheck="false" />
         </label>
         <label class="llm-custom-field llm-thinking-field">
           <span class="llm-label">사고 수준</span>
@@ -122,7 +123,7 @@
         </label>
       </div>
       <div class="aillm-status" aria-live="polite"></div>
-      <p class="llm-note">API 키는 이 브라우저의 <b>localStorage</b>에만 저장되며 외부 서버를 거치지 않고 브라우저에서 Google Gemini API로 직접 요청합니다. 1턴에 마스터 플랜을 세운 뒤 대부분 턴은 로컬 5턴 Rust WASM 롤아웃 솔버로 즉시 처리하며, 키가 없거나 API 오류 시 자동으로 순수 Rust WASM AI로 안전 대체됩니다.</p>
+      <p class="llm-note">기본값은 <b>순수 로컬 1599 전술 솔버(Rust WASM + 5턴 롤아웃)</b>로 외부 LLM API를 전혀 호출하지 않으며 API 키 없이 즉시 동작합니다. 외부 Gemini API를 쓰려면 엔진 모드를 변경하고 API 키를 입력할 수 있습니다.</p>
     </div>
 
     <div class="ai-drawer" data-panel="log" hidden>

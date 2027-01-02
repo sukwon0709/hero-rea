@@ -8,25 +8,33 @@ describe('Classic Mode LLM Bridge config & API probe', () => {
     vi.restoreAllMocks();
   });
 
-  it('resolves neon, flash25, pro25, and custom presets with safe defaults', () => {
+  it('defaults to pure local solver (solverOnly=true, 0 API calls) and resolves optional presets safely', () => {
     const def = resolveLlmBridgeConfig({});
     expect(def).toEqual({
       enabled: false,
+      solverOnly: true,
       apiKey: '',
-      preset: 'neon',
-      plannerModel: LLM_PRESETS.neon.plannerModel,
-      turnModel: LLM_PRESETS.neon.plannerModel,
-      fastModel: LLM_PRESETS.neon.fastModel,
+      preset: 'local',
+      plannerModel: LLM_PRESETS.local.plannerModel,
+      turnModel: LLM_PRESETS.local.plannerModel,
+      fastModel: LLM_PRESETS.local.fastModel,
       thinkingLevel: 'LOW',
     });
 
+    // Even if an API key is present, local preset strictly keeps solverOnly=true and suppresses API calls
+    const localWithKey = resolveLlmBridgeConfig({ enabled: true, apiKey: 'AIzaShouldNotBeUsed', preset: 'local' });
+    expect(localWithKey.solverOnly).toBe(true);
+    expect(localWithKey.apiKey).toBe('');
+
     const flash = resolveLlmBridgeConfig({ enabled: true, apiKey: '  AIzaTest123  ', preset: 'flash25' });
     expect(flash.enabled).toBe(true);
+    expect(flash.solverOnly).toBe(false);
     expect(flash.apiKey).toBe('AIzaTest123');
     expect(flash.plannerModel).toBe('gemini-2.5-flash');
     expect(flash.fastModel).toBe('gemini-2.5-flash');
 
     const pro = resolveLlmBridgeConfig({ enabled: true, apiKey: 'key', preset: 'pro25' });
+    expect(pro.solverOnly).toBe(false);
     expect(pro.plannerModel).toBe('gemini-2.5-pro');
     expect(pro.fastModel).toBe('gemini-2.5-flash');
 
@@ -38,14 +46,16 @@ describe('Classic Mode LLM Bridge config & API probe', () => {
       customFast: 'gemini-3-flash',
       customThinking: 'MEDIUM',
     });
+    expect(custom.solverOnly).toBe(false);
     expect(custom.plannerModel).toBe('gemini-3-pro');
     expect(custom.fastModel).toBe('gemini-3-flash');
     expect(custom.thinkingLevel).toBe('MEDIUM');
 
-    // Invalid preset falls back cleanly to neon
+    // Invalid preset falls back cleanly to local pure solver
     const fallback = resolveLlmBridgeConfig({ preset: 'unknown-id' });
-    expect(fallback.preset).toBe('neon');
-    expect(fallback.plannerModel).toBe('gemini-4-neon');
+    expect(fallback.preset).toBe('local');
+    expect(fallback.solverOnly).toBe(true);
+    expect(fallback.plannerModel).toBe('local-solver');
   });
 
   it('stateFingerprint distinguishes same-seq states across battle/save reloads', () => {

@@ -1242,6 +1242,8 @@ export function evaluateDirectiveTransition(
     if (turnsList.length > 0) {
       turnsList.sort((a, b) => a - b);
       bossApproachTurns = turnsList.length >= 2 ? turnsList[1] : turnsList[0];
+      // Note: bossKillBuffer already includes guardBuf = min(6, (enemies-1)*2); do NOT double-count
+      // unbounded (enemies-1)*2 in FARM_CLOCK (which previously triggered CLOSEOUT 18-21 turns early!).
       const rawEffBossBuf =
         dir.phase === 'CLEAR_THREATS' && bs.enemies.length >= 3
           ? baseKillBuf +
@@ -1250,9 +1252,14 @@ export function evaluateDirectiveTransition(
               ? Math.min(8, Math.ceil((bs.enemies.length - 1) * 0.6))
               : Math.min(2, bs.enemies.length - 1))
           : dir.phase === 'FARM_CLOCK' && bs.enemies.length >= 2
-            ? bossKillBuffer + (bs.enemies.length - 1) * 2
+            ? bossKillBuffer + Math.min(3, bs.enemies.length - 1)
             : bossKillBuffer;
-      const effBossBuf = largeSquad && bs.enemies.length <= 2 ? Math.min(8, rawEffBossBuf) : rawEffBossBuf;
+      const effBossBuf =
+        largeSquad && bs.enemies.length <= 2
+          ? Math.min(8, rawEffBossBuf)
+          : largeSquad && dir.phase === 'FARM_CLOCK' && bossApproachTurns <= 4
+            ? Math.min(12, rawEffBossBuf)
+            : rawEffBossBuf;
       if (remTurns <= bossApproachTurns + effBossBuf) {
         bossDeadlineUrgent = true;
       }
@@ -1324,11 +1331,17 @@ export function evaluateDirectiveTransition(
     !exitUnreachable &&
     ((bs.ours.length === 1 && bs.enemies.length >= 2) ||
       (effBaseWinMethod === 'exit' && bs.ours.length <= 2 && bs.enemies.length >= 2) ||
+      (effBaseWinMethod === 'exit' && !hasBandOrSupply && bs.ours.length <= 3 && bs.enemies.length >= bs.ours.length * 2) ||
       (effBaseWinMethod === 'exit' &&
         exitBonus > combatBonus &&
         bs.enemies.length >= 18 &&
         bs.enemies.length >= bs.ours.length * 2.2 &&
-        ((bs.enemies.length >= 24 && bs.turn >= 2) || (bs.turn >= 4 && (bs.ours.length <= 8 || bs.enemies.length >= 20)))) ||
+        ((bs.enemies.length >= 24 && bs.turn >= 2) ||
+          (bs.turn >= 4 &&
+            (bs.ours.length <= 6 ||
+              avgAllyHpPct < 74 ||
+              vipHpPct < 68 ||
+              (bs.turn >= 8 && (bs.ours.length <= 8 || bs.enemies.length >= 20)))))) ||
       (Boolean(intel?.routVictoryOnly) &&
         bs.ours.length <= 6 &&
         (bs.enemies.length >= Math.max(15, Math.ceil(bs.ours.length * 2.5)) ||
@@ -1449,6 +1462,15 @@ export function evaluateDirectiveTransition(
     bossUnitSwarm && bs.ours.length > 0
       ? Math.min(...bs.ours.map((u) => manhattan(u.x, u.y, bossUnitSwarm.x, bossUnitSwarm.y)))
       : 999;
+  // Pillar 2 safety gate: do NOT panic-closeout a 100%-healthy healer army on a 1.3x-1.8x fight with ample clock;
+  // immediately fire survival closeout whenever HP drops, VIP is pressured, clock is tight, or foes are >= 2x swarm!
+  const underSwarmPressure =
+    avgAllyHpPct < 68 ||
+    vipHpPct < 60 ||
+    bs.ours.length < 6 ||
+    !hasBandOrSupply ||
+    remTurns < 14 ||
+    bs.enemies.length >= Math.max(20, bs.ours.length * 2);
   const chargingBossSwarmPivot =
     !hasExits &&
     !hasActiveVicSwitchesEv &&
@@ -1457,7 +1479,8 @@ export function evaluateDirectiveTransition(
     bossUnitSwarm !== null &&
     (bossUnitSwarm.mode === 0 || bossUnitSwarm.mode === 1) &&
     bs.enemies.length >= Math.max(14, Math.ceil(bs.ours.length * 1.25)) &&
-    bossMinAllyDist <= 10;
+    bossMinAllyDist <= 10 &&
+    underSwarmPressure;
 
   const activeEndingAdjOrDuel =
     (intel?.duels ?? []).find((d) => {
@@ -1773,7 +1796,12 @@ export function evaluateDirectiveTransition(
       return eu && (eu.mode === 2 || eu.mode === 3);
     });
   const minBossRelockHpPct =
-    hasBandOrSupply && bs.ours.length >= 4 && bs.ours.length >= bs.enemies.length * 2 ? 55 : 75;
+    hasBandOrSupply && bs.ours.length >= 4 && bs.ours.length >= bs.enemies.length * 2
+      ? 55
+      : hasBandOrSupply && bs.ours.length >= 6 && vipHpPct >= 65
+        ? 68
+        : 75;
+  const maxBossRelockEnemies = hasBandOrSupply && bs.ours.length >= 6 && avgAllyHpPct >= 72 && vipHpPct >= 65 ? 18 : 12;
   if (
     !intel?.routVictoryOnly &&
     !bossNotSpawnedYet &&
@@ -1783,11 +1811,12 @@ export function evaluateDirectiveTransition(
     !dir.keepAliveSlots.includes(bossSlot) &&
     remTurns >= 10 &&
     !exitDeadlineUrgent &&
+    !bossDeadlineUrgent &&
     nextTurnNum < dir.closeoutTurn &&
     bs.enemies.length >= 2 &&
-    bs.enemies.length <= 12 &&
+    bs.enemies.length <= maxBossRelockEnemies &&
     (bs.ours.length >= bs.enemies.length ||
-      (bs.ours.length >= 6 && hasBandOrSupply && avgAllyHpPct >= 70) ||
+      (bs.ours.length >= 6 && hasBandOrSupply && avgAllyHpPct >= 68 && vipHpPct >= 65) ||
       (allEnemiesPassiveNow && bs.ours.length >= 4)) &&
     avgAllyHpPct >= minBossRelockHpPct &&
     (hasBandOrSupply || hasZeroDmgCaster || openRecCount > 0) &&
@@ -1886,8 +1915,8 @@ export function evaluateDirectiveTransition(
 
   // 1B-passive) Passive-Garrison Battery Farm (100% general): once ALL charging enemies are wiped out and ONLY
   // passive castle guards + passive boss (mode=2/3) remain, enter FARM_CLOCK immediately when our healthy
-  // battery squad (>=1 Band + >=2 Band/Supply/Sorcerer who ACTUALLY KNOW unconditional #30/#33 AoE) has
-  // ample clock margin above boss closeout and NO AI-controlled allied NPCs can kill-steal the garrison!
+  // battery squad (>=1 Band + Supply or unconditional #30/#33 AoE caster) has ample clock margin above boss
+  // closeout and NO AI-controlled allied NPCs can kill-steal the garrison!
   const ourSlotSetPassive = new Set(bs.ours.map((u) => u.slot));
   let hasAlliedNpcsPassive = false;
   for (let s = 0; s < PLAYER_SLOTS; s++) {
@@ -1903,7 +1932,7 @@ export function evaluateDirectiveTransition(
     const kn = castableTactics(o, 255, ai.learn);
     return kn.includes(30) || kn.includes(33);
   }).length;
-  const maxPassiveGarrison = bs.ours.length >= 6 ? 5 : 3;
+  const maxPassiveGarrison = bs.ours.length >= 8 ? 7 : bs.ours.length >= 6 ? 5 : 3;
   const ambushesSafeForFarm = (intel?.ambushes?.length ?? 0) === 0 || dir.allowAmbush;
   if (
     !bossNotSpawnedYet &&
@@ -1917,18 +1946,18 @@ export function evaluateDirectiveTransition(
     bs.enemies.length >= 2 &&
     bs.enemies.length <= maxPassiveGarrison &&
     bs.ours.length >= 5 &&
-    avgAllyHpPct >= 75 &&
+    avgAllyHpPct >= 72 &&
     hasLiveBandPassive &&
-    uncondAoeBatteryCount >= 2 &&
+    uncondAoeBatteryCount >= 1 &&
     bossSlot !== NONE &&
     aliveEnemies.has(bossSlot) &&
     !bossDeadlineUrgent &&
     !exitDeadlineUrgent &&
     !duelDeadlineUrgent
   ) {
-    const safePassiveCloseBuf = Math.max(bossKillBuffer, 9) + bossApproachTurns + bs.enemies.length * 2;
+    const safePassiveCloseBuf = Math.max(bossKillBuffer, 9) + bossApproachTurns + Math.min(4, bs.enemies.length - 1);
     if (
-      bossApproachTurns <= 6 &&
+      bossApproachTurns <= 9 &&
       remTurns >= safePassiveCloseBuf + 5 &&
       nextTurnNum < effLimit - safePassiveCloseBuf
     ) {
@@ -8660,6 +8689,11 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     rawCandidates.push(buildSanitizedRustPlan());
   }
 
+  const isOutnumberedSurviveVictory = Boolean(
+    ((intel?.surviveVictoryTurn && bs.turn + 1 <= intel.surviveVictoryTurn) ||
+      (intel?.npcExits && intel.npcExits.length > 0)) &&
+      bs.enemies.length >= Math.max(8, Math.ceil(bs.ours.length * 1.5)),
+  );
   if (!isCloseout && directive.phase !== 'HERD_SANDBAG' && directive.phase !== 'FARM_CLOCK') {
     const kf0 = buildKillFunnelPlan(false);
     const sanRust = buildSanitizedRustPlan();
@@ -8671,11 +8705,13 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           ? sanRust.actions
           : kf0.actions;
     pushSwitchPlans();
-    const clearBattPlan = buildClearBatteryPlan(clearBattBase);
-    if (clearBattPlan) rawCandidates.push(clearBattPlan);
-    if (activeChargingFoes >= 4 && activeChargingFoes <= 7) {
-      const clearBattSafe = buildClearBatteryPlan(evadePlan.actions);
-      if (clearBattSafe) rawCandidates.push({ ...clearBattSafe, name: 'CLEAR-BATTERY-SAFE' });
+    if (!isOutnumberedSurviveVictory) {
+      const clearBattPlan = buildClearBatteryPlan(clearBattBase);
+      if (clearBattPlan) rawCandidates.push(clearBattPlan);
+      if (activeChargingFoes >= 4 && activeChargingFoes <= 7) {
+        const clearBattSafe = buildClearBatteryPlan(evadePlan.actions);
+        if (clearBattSafe) rawCandidates.push({ ...clearBattSafe, name: 'CLEAR-BATTERY-SAFE' });
+      }
     }
     rawCandidates.push(kf0);
     rawCandidates.push(buildKillFunnelPlan(true));
@@ -9478,6 +9514,14 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           }
           totalScore += (r5.duelPct / 100) * 450;
           if (
+            isOutnumberedSurviveVictory &&
+            (entry.cand.name === 'RUST-RAW' || (rustSig !== '' && actionSignature(entry.cand.actions) === rustSig)) &&
+            (rustWinPct ?? 0) >= 50 &&
+            r5.vipDeadPct === 0
+          ) {
+            totalScore += 4800 + ((rustWinPct ?? 0) / 100) * 1600;
+          }
+          if (
             isCloseout &&
             (entry.cand.name === 'EVADE-HEAL' ||
               ((directive.winMethod === 'boss' || directive.winMethod === 'rout') &&
@@ -9707,21 +9751,35 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           : r5.allyDeathsAvg + 0.75 <= baseR5.allyDeathsAvg);
       const winsIn5t =
         !fbEndsEarly &&
-        r5.wonPct >= 50 &&
+        r5.wonPct >= (r5.allyDeathsAvg >= 2.5 && r5.allyDeathsAvg + 1.0 > baseR5.allyDeathsAvg ? 100 : 50) &&
         baseR5.wonPct === 0 &&
         r5.vipDeadPct === 0 &&
         r5.allyDeathsAvg <= baseR5.allyDeathsAvg &&
         r5.vipMinHpPct >= Math.min(45, baseR5.vipMinHpPct) &&
         (!fbTurn0Dead || (baseR5.allyDeathsAvg >= 1.5 && r5.allyDeathsAvg + 0.75 <= baseR5.allyDeathsAvg));
+      const fbVipActOv = fb.cand.actions.find((a) => a.slot === vipSlot);
+      const baseVipActOv = bestWin.cand.actions.find((a) => a.slot === vipSlot);
+      const fbTurn1ExitDist = fbVipActOv ? navExitMp(fbVipActOv.destX, fbVipActOv.destY) : 0xffff;
+      const baseTurn1ExitDist = baseVipActOv ? navExitMp(baseVipActOv.destX, baseVipActOv.destY) : 0xffff;
+      const exitCloseoutRegress =
+        isCloseout &&
+        directive.winMethod === 'exit' &&
+        exitCoords.length > 0 &&
+        bestWin.ver.vipDeaths === 0 &&
+        baseR5.vipDeadPct === 0 &&
+        r5.wonPct === 0 &&
+        ((baseR5.finalEscapeDist < 0xffff && r5.finalEscapeDist > baseR5.finalEscapeDist) ||
+          (remTurns <= 10 && baseTurn1ExitDist < 0xffff && fbTurn1ExitDist > baseTurn1ExitDist));
       if (
-        !savesVip &&
-        !finalTurnWinRescue &&
-        !closeoutClockWinRescue &&
-        !closeoutEvadeAbortRescue &&
-        !strictlyFewer5tDeaths &&
-        !winsIn5t &&
-        !cleanExitCorridorEscape &&
-        !cleanCollapseRescue
+        exitCloseoutRegress ||
+        (!savesVip &&
+          !finalTurnWinRescue &&
+          !closeoutClockWinRescue &&
+          !closeoutEvadeAbortRescue &&
+          !strictlyFewer5tDeaths &&
+          !winsIn5t &&
+          !cleanExitCorridorEscape &&
+          !cleanCollapseRescue)
       ) {
         continue;
       }
@@ -9881,12 +9939,16 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     const isCalmClearSnap = directive.phase === 'CLEAR_THREATS' && !isHeavyOutnumberedClear && activeChargingFoes <= 10;
     const clearForwardGoal: [number, number] | undefined =
       !isFarmSnapOk && !isCloseout && focusCoords.length > 0 ? focusCoords[0] : undefined;
+    const isOutnumberedCloseoutCrisis =
+      isOutnumberedSurviveVictory ||
+      (isCloseout && bs.enemies.length >= Math.max(8, Math.ceil(bs.ours.length * 1.5)));
     const tryUpgrade = (
       allowBandSnap: boolean,
       allowReorder: boolean,
       allowBandMagnet = allowBandSnap,
       allowBandLinkup = false,
     ): boolean => {
+      if (isOutnumberedCloseoutCrisis) return false;
       const canMoveOrReorder = !isHeavyOutnumberedClear;
       const effBandSnap = !isCloseout && canMoveOrReorder && allowBandSnap;
       const effBandMagnet = !isCloseout && canMoveOrReorder && allowBandMagnet;
@@ -10075,6 +10137,15 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       // On surrounded exit-escape closeouts, VIP survival & escape distance strictly dominate rear-guard screen losses.
       const t0AllyDeathW = isSurroundedExitEscapeFb ? 600 : 2400;
       let fsc = -f.ver.totalAllyDeaths * t0AllyDeathW + f.ver.vipWorstHpPct * 12 + f.ver.expAvg * 8;
+      if (
+        isOutnumberedSurviveVictory &&
+        isRustCand(f.cand) &&
+        (rustWinPct ?? 0) >= 50 &&
+        f.ver.vipDeaths === 0 &&
+        (!r5 || r5.vipDeadPct === 0)
+      ) {
+        fsc += 4800 + ((rustWinPct ?? 0) / 100) * 1600;
+      }
       for (const kSlot of keyEventActorSlots) {
         if ((f.ver.allyWorstHpBySlot[kSlot] ?? 1) <= 0) fsc -= 3200;
       }

@@ -46,6 +46,7 @@ const continueOnFail = args['continue-on-fail'] !== undefined;
 const dumpSelfplayPath = args['dump-selfplay'] ? String(args['dump-selfplay']) : '';
 const dumpNnue = args['dump-nnue'] !== undefined;
 const dumpSnapshotsPath = args['dump-snapshots'] ? String(args['dump-snapshots']) : '';
+const dumpCampaignMetaPath = args['dump-campaign-meta'] ? String(args['dump-campaign-meta']) : '';
 const verbose = args.verbose !== undefined;
 const trace = args.trace !== undefined;
 const useLlm = args.llm !== undefined;
@@ -53,9 +54,9 @@ const llmFromBattle = Number(args['llm-from'] ?? 1);
 const llmPlannerModel = args['llm-planner'] ? String(args['llm-planner']) : 'gemini-4-neon';
 const llmTurnModel = args['llm-turn'] ? String(args['llm-turn']) : llmPlannerModel;
 const llmFastModel = args['llm-fast-model'] ? String(args['llm-fast-model']) : llmPlannerModel;
-const llmAdaptive = args['llm-adaptive'] !== undefined;
-const llmSolverOnly = args['llm-solver-only'] !== undefined;
-const llmThinking = args['llm-thinking'] ? String(args['llm-thinking']) : 'HIGH';
+const llmAdaptive = args['llm-adaptive'] !== undefined || args.llm !== undefined;
+const llmSolverOnly = args['llm-api'] === undefined;
+const llmThinking = args['llm-thinking'] ? String(args['llm-thinking']) : 'LOW';
 const llmCachePath = args['llm-cache'] ? String(args['llm-cache']) : '';
 const timeBudgetSec = Number(args['time-budget-sec'] ?? 0);
 const livePort = Number(args['live-port'] ?? 0);
@@ -553,10 +554,14 @@ try {
                       : 5;
           return r(a) - r(b) || b.dyn.level - a.dyn.level || a.index - b.index;
         });
-      const keepGold = state.progress.chapter <= 1 ? needPromoReserve : needPromoReserve + 400;
+      // Always keep a healing/promo gold reserve so VIP & frontliners never enter Ch2-Ch4 with 0 beans!
+      const keepGold =
+        needPromoReserve + (state.progress.chapter >= 2 ? 700 : state.progress.chapter >= 1 ? 350 : 0);
+      const bookCapOther = state.progress.chapter >= 1 ? 2 : 3;
       for (const maxB of [1, 2, 3, 4]) {
         for (const o of bookOrder) {
           if (maxB >= 4 && o.index !== 0 && o.index !== 1 && o.index !== 2) continue;
+          if (maxB > bookCapOther && o.index !== 0 && o.index !== 1 && o.index !== 2) continue;
           if (countBooks(o) >= maxB) continue;
           const bid = bookIds.find((id) => buyPrice(id) > 0 && state.progress.money >= buyPrice(id) + keepGold);
           if (bid === undefined) break;
@@ -583,10 +588,12 @@ try {
 
   /** Axis 1 focused Wave-1 Lv.99 cohort selector (<=8 unmaxed climbers, auto-promoting Wave-2 as Wave-1 hits Lv.99). */
   function selectLv99Cohort(state) {
-    return m.selectWave1Cohort(toLedgerList(state), 6);
+    return m.selectWave1Cohort(toLedgerList(state), 8);
   }
 
   // Optional smart Lv.99 pre-battle formation & promotion prep (zeroitem = 0 items; smart = +beans/books)
+  const capturedCampaignMeta = [];
+  let pendingFormationMeta = null;
   const useSmartFormation = prepMode === 'smart' || prepMode === 'zeroitem';
   const buyPrepItems = prepMode === 'smart';
   if (useSmartFormation) {
@@ -609,6 +616,20 @@ try {
         if (!u || u.officer === 0xffff) continue;
         totalSlots++;
         if (u.officer < 0x400) fixedOfficers.push(u.officer);
+      }
+      if (dumpCampaignMetaPath) {
+        pendingFormationMeta = {
+          totalSlots,
+          fixedOfficers: [...fixedOfficers],
+          availableRoster: m.rosterOfficers(g.state).map((o) => ({
+            id: o.index,
+            name: o.name,
+            cls: o.dyn.cls,
+            level: o.dyn.level,
+            strength: o.strength,
+            intelligence: o.intelligence,
+          })),
+        };
       }
       const needPicks = totalSlots - fixedOfficers.length;
       if (needPicks > 0) {
@@ -659,10 +680,11 @@ try {
   let hitTimeBudget = false;
   const llmCmd = useLlm
     ? m.createLlmHybridCommander({
+        solverOnly: llmSolverOnly,
         apiKey: llmSolverOnly ? '' : undefined,
-        plannerModel: llmPlannerModel,
-        turnModel: llmTurnModel,
-        fastModel: llmFastModel,
+        plannerModel: llmSolverOnly ? 'local-solver' : llmPlannerModel,
+        turnModel: llmSolverOnly ? 'local-solver' : llmTurnModel,
+        fastModel: llmSolverOnly ? 'local-solver' : llmFastModel,
         adaptive: llmAdaptive,
         plannerThinkingLevel: llmThinking,
         turnThinkingLevel: llmThinking,
@@ -842,6 +864,11 @@ try {
     sc.aiUnit = async (slot) => {
       rec.turns = sc.b.info.turn + 1;
       if (sc.b.info.result) return;
+      if (aiMode === 'meta-probe' && dumpCampaignMetaPath && !forcedAdvance) {
+        forcedAdvance = true;
+        await p.forceWin(sc, rec);
+        return;
+      }
 
       // Once per player turn: run Classic DOS AI (tryCure -> analyzeStageIntel -> planTurn -> apply items/tactics/orders)
       if (slot < m.PLAYER_SLOTS && lastPlannedTurn !== sc.b.info.turn) {
@@ -1158,6 +1185,46 @@ try {
           }))
           .sort((a, b) => b.lv - a.lv || b.exp - a.exp || a.id - b.id);
       }
+      if (dumpCampaignMetaPath) {
+        const deployedIds = sc.units
+          .slice(0, m.PLAYER_SLOTS)
+          .filter((u) => u.officer !== 0xffff)
+          .map((u) => u.officer);
+        const fmeta = pendingFormationMeta ?? {
+          totalSlots: deployedIds.length,
+          fixedOfficers: deployedIds,
+          availableRoster: m.rosterOfficers(g.state).map((o) => ({
+            id: o.index,
+            name: o.name,
+            cls: o.dyn.cls,
+            level: o.dyn.level,
+            strength: o.strength,
+            intelligence: o.intelligence,
+          })),
+        };
+        pendingFormationMeta = null;
+        capturedCampaignMeta.push({
+          idx: report.idx,
+          name: report.name,
+          chapter: report.chapter,
+          stage: report.stage,
+          block: report.block,
+          map: report.map,
+          turnLimit: report.turnLimit,
+          turnsPlayed: report.turns,
+          expGained: report.expGained,
+          totalSlots: fmeta.totalSlots,
+          fixedOfficers: fmeta.fixedOfficers,
+          deployedOfficers: deployedIds,
+          availableRoster: fmeta.availableRoster,
+        });
+      }
+      const startOurCount = Math.max(1, sc.units.slice(0, m.PLAYER_SLOTS).filter((u) => u.officer !== 0xffff).length);
+      const effectiveRetreats = wonByAi
+        ? report.allyRetreats
+        : Math.max(report.allyRetreats, aiFailedReason.startsWith('시간초과') ? 0 : 1);
+      const ySurv = Math.max(0, Math.min(1, (startOurCount - effectiveRetreats) / startOurCount));
+      const yExp = Math.max(0, Math.min(1, report.expGained / Math.max(1, report.turnLimit * startOurCount * 9)));
       if (dumpNnue && selfplaySamples.length > 0) {
         const y = wonByAi ? 1 : 0;
         const isTimeout = !wonByAi && aiFailedReason.startsWith('시간초과');
@@ -1166,15 +1233,40 @@ try {
           const healthyTimeout = isTimeout && sp.f[3] > 0.72 && sp.f[0] >= 0.35;
           const timeW = 0.35 + 0.65 * Math.min(1, sp.turn / totalT);
           const w = Math.round((healthyTimeout ? timeW * 0.25 : timeW) * 1000) / 1000;
-          console.log(`NNUE_ROW ${JSON.stringify({ b: report.idx, y, w, f: sp.f })}`);
+          console.log(
+            `NNUE_ROW ${JSON.stringify({
+              b: report.idx,
+              y,
+              y_surv: Math.round(ySurv * 1000) / 1000,
+              y_exp: Math.round(yExp * 1000) / 1000,
+              w,
+              f: sp.f,
+            })}`,
+          );
         }
       }
       if (dumpSelfplayPath && selfplaySamples.length > 0) {
         const battleKey = `${prepMode}:${seed}:b${report.idx}:m${report.map}`;
         const y = wonByAi ? 1 : 0;
-        const lines = selfplaySamples.map((sp) =>
-          JSON.stringify({ battleKey, seed, prep: prepMode, idx: report.idx, turn: sp.turn, y, f: sp.f }),
-        );
+        const isTimeout = !wonByAi && aiFailedReason.startsWith('시간초과');
+        const totalT = Math.max(1, report.turns);
+        const lines = selfplaySamples.map((sp) => {
+          const healthyTimeout = isTimeout && sp.f[3] > 0.72 && sp.f[0] >= 0.35;
+          const timeW = 0.35 + 0.65 * Math.min(1, sp.turn / totalT);
+          const w = Math.round((healthyTimeout ? timeW * 0.25 : timeW) * 1000) / 1000;
+          return JSON.stringify({
+            battleKey,
+            seed,
+            prep: prepMode,
+            idx: report.idx,
+            turn: sp.turn,
+            y,
+            y_surv: Math.round(ySurv * 1000) / 1000,
+            y_exp: Math.round(yExp * 1000) / 1000,
+            w,
+            f: sp.f,
+          });
+        });
         appendFileSync(dumpSelfplayPath, lines.join('\n') + '\n', 'utf8');
       }
       const statusStr = wonByAi ? 'WIN ' : `FAIL(${aiFailedReason})`;
@@ -1251,8 +1343,11 @@ try {
     const tierStr = Object.entries(stL.tierCounts ?? {})
       .map(([k, v]) => `${k}:${v}`)
       .join(', ');
+    const modeLabel = llmSolverOnly
+      ? 'Pure Local 1599 Solver (Rust WASM + 5T Tactical Solver, 0 LLM API calls)'
+      : `LLM Hybrid (${llmAdaptive ? `adaptive ${llmPlannerModel}+${llmFastModel}` : `${llmPlannerModel}/${llmTurnModel}`})`;
     console.log(
-      `LLM Hybrid (${llmAdaptive ? `adaptive ${llmPlannerModel}+${llmFastModel}` : `${llmPlannerModel}/${llmTurnModel}`}): calls=${stL.llmCalls}, cacheHits=${stL.cacheHits}, retries=${stL.llmRetries}, fallbacks=${stL.fallbacks}, totalApi=${(stL.totalLlmMs / 1000).toFixed(1)}s${tierStr ? ` | tiers=[${tierStr}]` : ''}`,
+      `${modeLabel}: calls=${stL.llmCalls}, cacheHits=${stL.cacheHits}, retries=${stL.llmRetries}, fallbacks=${stL.fallbacks}, totalApi=${(stL.totalLlmMs / 1000).toFixed(1)}s${tierStr ? ` | tiers=[${tierStr}]` : ''}`,
     );
   }
   const gSnap = finalGoldSnap ?? { spent: totalGoldSpent, bought: totalItemsBought, remaining: p.game.state.progress.money };
@@ -1272,6 +1367,10 @@ try {
   if (dumpSnapshotsPath && capturedSnapshots.length > 0) {
     writeFileSync(dumpSnapshotsPath, JSON.stringify({ version: 1, prep: prepMode, seed, snapshots: capturedSnapshots }));
     console.log(`\nSaved ${capturedSnapshots.length} battle snapshots to ${dumpSnapshotsPath}`);
+  }
+  if (dumpCampaignMetaPath && capturedCampaignMeta.length > 0) {
+    writeFileSync(dumpCampaignMetaPath, JSON.stringify({ version: 1, route: routeMode, battles: capturedCampaignMeta }, null, 2));
+    console.log(`\nSaved ${capturedCampaignMeta.length} battles campaign metadata to ${dumpCampaignMetaPath}`);
   }
   if (live) {
     live.finishCampaign(

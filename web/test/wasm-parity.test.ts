@@ -326,7 +326,7 @@ describe('Rust/WASM MAIN.EXE Bit-Exact Parity & Planner', () => {
 
     const feats = extractNnueFeaturesWasm(bs, terrain);
     expect(feats).not.toBeNull();
-    expect(feats!.length).toBe(32);
+    expect(feats!.length).toBe(48);
     expect(feats![0]).toBeGreaterThan(0);
 
     // 5-turn batched Rust WASM rollout: killing enemy s15 vs standing idle

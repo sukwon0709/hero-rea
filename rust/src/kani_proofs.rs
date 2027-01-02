@@ -191,3 +191,36 @@ fn proof_terrain_tables_and_tactic_terrain_no_oob() {
         assert_eq!(td, 0xff);
     }
 }
+
+#[kani::proof]
+fn proof_nnue_v2_activation_sigmoid_and_prior_bounded() {
+    use crate::planner::nnue::{leaky_relu, nnue_leaf_prior, nnue_playout_prior, NnueEval};
+
+    // 1) LeakyReLU is always finite (even on NaN / +-Inf!) and preserves sign
+    let x: f32 = kani::any();
+    let r = leaky_relu(x);
+    assert!(r.is_finite());
+    if x.is_finite() && x >= 0.0 {
+        assert!(r >= 0.0);
+    }
+
+    // 2) Bounded leaf & playout priors are ALWAYS finite & strictly inside proven safety intervals
+    //    even if fed arbitrary NaN, +-Inf, or out-of-range f32 values!
+    let w: f32 = kani::any();
+    let s: f32 = kani::any();
+    let e: f32 = kani::any();
+    let nv = NnueEval {
+        win_prob: w,
+        surv_ratio: s,
+        exp_norm: e,
+    };
+    let lp = nnue_leaf_prior(nv);
+    assert!(lp.is_finite());
+    assert!(lp >= -7_401.0 && lp <= 7_401.0);
+
+    let pp = nnue_playout_prior(nv);
+    assert!(pp.is_finite());
+    assert!(pp >= -113_001.0 && pp <= 113_001.0);
+    // Max possible swing (2 * 113_001 = 226_002) is strictly less than 1 win out of 7 seeds (342_857)!
+    assert!(pp.abs() * 2.0 < 342_857.0);
+}
