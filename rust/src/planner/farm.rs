@@ -1453,7 +1453,10 @@ pub fn generate_rec_shuttle_turn(
                         if ((dead_mask >> es) & 1) != 0 || (cur_sim.units[es as usize].flags & unit_flag::CONFUSED) != 0 {
                             continue;
                         }
+                        let is_clean_zombie = cur_sim.units[es as usize].morale == 0
+                            && (cur_sim.units[es as usize].flags & unit_flag::CONFUSED) == 0;
                         if tid >= 18
+                            && !is_clean_zombie
                             && should_protect_sandbag_now_masked(inp, &cur_sim, ctx, es, sb, dead_mask, awake_wait_mask)
                             && cur_sim.units[es as usize].morale <= 28
                         {
@@ -2443,7 +2446,9 @@ fn run_phase_b_farm(
     // Priority order:
     // 0) Healthy units sitting ON a recovery tile vacate FIRST when a wounded ally needs the bed!
     // 1) Wounded allies shuttle to recovery tiles
-    // 2) Highest exp_weights carries (< Lv.99) get FIRST pick of sandbag/boss HP budget!
+    // 2) Healthy melee pokers act BEFORE Band/Supply/Sorcerer healers so a safe counterattack scratch
+    //    unlocks same-turn 4-MP #21 (+12 EXP) & 6-MP #24 (+12 EXP) heals (6x EXP/MP vs 16/24-MP #30/#33)!
+    // 3) Highest exp_weights carries (< Lv.99) get priority within each bucket!
     actors.sort_by_key(|&s| {
         let u = &sim.units[s as usize];
         let o = sim.officer_of(s);
@@ -2453,12 +2458,14 @@ fn run_phase_b_farm(
         let on_rec_now = on_recovery_terrain_sim(st, sim, u.x as usize, u.y as usize);
         let vacate_first = if any_wounded_b && on_rec_now && hp_r >= 0.85 { 0u8 } else { 1u8 };
         let wounded = if (vip && hp_r < vip_phase_b_thr) || (!vip && hp_r < ally_phase_b_thr) { 0u8 } else { 1u8 };
+        let is_support_caster = matches!(o.cls, CLASS_BAND | CLASS_SUPPLY | CLASS_SORCERER);
+        let poke_before_heal = if is_support_caster { 1u8 } else { 0u8 };
         let ew_key = if o.level >= 99 {
             0i32
         } else {
             -((inp.exp_weights[s as usize].clamp(0.0, 10.0) * 100.0) as i32)
         };
-        (vacate_first, wounded, ew_key, o.level, o.exp, s)
+        (vacate_first, wounded, poke_before_heal, ew_key, o.level, o.exp, s)
     });
 
     let mut cur_sim = sim.clone();
@@ -2816,21 +2823,75 @@ fn run_phase_b_farm(
             }
 
             // Option B: 0-damage EXP tactics (#15..#35) & safe ranged offensive tactics (#0/#5)
+            let is_unmaxed_farm = o.level < 99 && inp.exp_weights[slot as usize] > 0.0;
+            // Infinite-MP Band-pod attraction: casters snap orthogonally next to a Band (+360),
+            // and Bands snap orthogonally next to unmaxed MP casters (+320 each, cap 4) so MP never runs dry!
+            let band_pod_bonus: f32 = if o.cls == CLASS_BAND {
+                let mut adj_casters = 0i32;
+                for &os in &ctx.tracked_ours {
+                    if os == slot {
+                        continue;
+                    }
+                    let ou = &cur_sim.units[os as usize];
+                    if ou.status != status::FIELD {
+                        continue;
+                    }
+                    let oo = cur_sim.officer_of(os);
+                    if oo.level < 99
+                        && inp.exp_weights[os as usize] > 0.0
+                        && crate::engine::rules::max_mp(oo) >= 8
+                        && manhattan(tx, ty, ou.x as usize, ou.y as usize) == 1
+                    {
+                        adj_casters += 1;
+                    }
+                }
+                (adj_casters.min(4) as f32) * 320.0
+            } else if is_unmaxed_farm && crate::engine::rules::max_mp(o) >= 8 {
+                let adj_band = ctx.tracked_ours.iter().any(|&bs| {
+                    bs != slot
+                        && cur_sim.units[bs as usize].status == status::FIELD
+                        && cur_sim.officer_of(bs).cls == CLASS_BAND
+                        && manhattan(tx, ty, cur_sim.units[bs as usize].x as usize, cur_sim.units[bs as usize].y as usize) == 1
+                });
+                if adj_band { 360.0 } else { 0.0 }
+            } else {
+                0.0
+            };
             for ci in 0..castable_len {
                 let tid = castable[ci];
                 let p = TACTIC_POWER[tid as usize];
                 if (15..=20).contains(&tid) {
+                    if !is_unmaxed_farm && tid >= 18 {
+                        continue;
+                    }
                     let nf = units_in_range_into(st, &cur_sim, slot, p | 0x80, tx, ty, false, None, &mut range_buf);
                     for fi in 0..nf {
                         let es = range_buf[fi];
-                        if tid >= 18 && rem_mor[es as usize] <= 26 {
-                            continue; // Never morale-rout sandbag with #18!
+                        let eu = &cur_sim.units[es as usize];
+                        let is_clean_zombie = eu.morale == 0 && (eu.flags & unit_flag::CONFUSED) == 0;
+                        if tid >= 18 && !is_clean_zombie && rem_mor[es as usize] <= 26 {
+                            continue; // Never morale-rout non-zombie sandbag with #18!
                         }
-                        if tid <= 17 && rem_mor[es as usize] <= 8 {
-                            continue;
+                        if tid <= 17 && (is_clean_zombie || rem_mor[es as usize] <= 8) {
+                            continue; // Never confuse a Clean Zombie (morale==0 && Confused => instant rout!)
                         }
+                        // When a Band/Supply/Sorcerer battery is present, avoid unnecessary #15 Confuse on a safe
+                        // sandbag so it keeps scratching our tank for 4-MP #21 / 6-MP #24 (+12 EXP) heals; on early
+                        // Ch0-Ch1 maps without supports, preserve the +600 confuse safety bonus!
+                        let has_support_battery = ctx.has_band_unit
+                            || ctx.tracked_ours.iter().any(|&os| {
+                                cur_sim.units[os as usize].status == status::FIELD
+                                    && matches!(cur_sim.officer_of(os).cls, CLASS_BAND | CLASS_SUPPLY | CLASS_SORCERER)
+                            });
+                        let confuse_adj = if es == sb && tid <= 17 && !sb_confused {
+                            if has_support_battery && total_inc == 0 { -220.0 } else if !has_support_battery { 600.0 } else { 0.0 }
+                        } else {
+                            0.0
+                        };
                         let sc_t = 12_800.0
-                            + (if es == sb && tid <= 17 && !sb_confused { 600.0 } else { 0.0 })
+                            + band_pod_bonus
+                            + (if is_clean_zombie && tid >= 18 { 420.0 } else { 0.0 })
+                            + confuse_adj
                             + (if is_rec { 450.0 } else { 0.0 })
                             - (total_inc as f32) * 3.0;
                         if sc_t > best_sc {
@@ -2856,19 +2917,27 @@ fn run_phase_b_farm(
                         let au = &cur_sim.units[aslot as usize];
                         let ao = cur_sim.officer_of(aslot);
                         let valid = if tid <= 23 {
-                            au.morale < 100
+                            au.morale < 100 || (au.flags & unit_flag::CONFUSED) != 0
                         } else if tid <= 26 {
                             ao.hp < max_hp(ao)
                         } else {
-                            (au.flags & unit_flag::CONFUSED) != 0
+                            ao.hp < max_hp(ao) || au.morale < 100 || (au.flags & unit_flag::CONFUSED) != 0
                         };
                         if valid {
+                            let is_urgent_heal = ao.hp * 10 < max_hp(ao) * 7 || (au.flags & unit_flag::CONFUSED) != 0;
+                            if !is_unmaxed_farm && !is_urgent_heal {
+                                continue;
+                            }
+                            let is_band_or_sup = o.cls == CLASS_BAND || o.cls == CLASS_SUPPLY;
                             let heal_prio = if (24..=26).contains(&tid) {
                                 ((max_hp(ao).saturating_sub(ao.hp)) as f32) * 0.8 + inp.exp_weights[aslot as usize] * 120.0
                             } else {
                                 0.0
                             };
-                            let sc_t = 12_600.0 + heal_prio + (if is_rec { 450.0 } else { 0.0 }) - (total_inc as f32) * 3.0;
+                            let base_sc = if is_band_or_sup { 13_400.0 } else { 12_700.0 };
+                            let sc_t = base_sc + band_pod_bonus + heal_prio + (if is_rec { 450.0 } else { 0.0 })
+                                - (TACTIC_MP[tid as usize] as f32) * 35.0
+                                - (total_inc as f32) * 3.0;
                             if sc_t > best_sc {
                                 best_sc = sc_t;
                                 best_act = Some(DirectAction {
@@ -2884,9 +2953,14 @@ fn run_phase_b_farm(
                     }
                 } else if (30..=35).contains(&tid) {
                     let sub = (tid - 30) % 3;
+                    if sub > 0 || !is_unmaxed_farm {
+                        continue; // Conservation of MP: never waste 24-40 MP upgraded AoE (#31/#32/#34/#35) in SafeFarm!
+                    }
                     let na = units_in_range_into(st, &cur_sim, slot, sub | 0x80, tx, ty, true, None, &mut range_buf);
                     if na > 0 {
-                        let sc_t = 12_600.0 + (if is_rec { 450.0 } else { 0.0 }) - (total_inc as f32) * 3.0;
+                        let sc_t = 12_400.0 + band_pod_bonus + (if is_rec { 450.0 } else { 0.0 })
+                            - (TACTIC_MP[tid as usize] as f32) * 20.0
+                            - (total_inc as f32) * 3.0;
                         if sc_t > best_sc {
                             best_sc = sc_t;
                             best_act = Some(DirectAction {
@@ -3169,6 +3243,37 @@ fn run_phase_b_farm(
                 let m_loss = morale_loss(1, dmg as u16, rh.max(1) as u16, eo.level, rem_mor[es as usize].max(1) as u8) as i32;
                 rem_hp[es as usize] = (rem_hp[es as usize] - dmg).max(0);
                 rem_mor[es as usize] = (rem_mor[es as usize] - m_loss).max(0);
+                // Propagate exact counterattack HP/morale scratch onto `slot` in `cur_sim` when a Band/Supply/Sorcerer
+                // battery is present so subsequent 4-MP #21 (+12 EXP) & 6-MP #24 (+12 EXP) heals unlock same-turn!
+                let has_support_battery = ctx.has_band_unit
+                    || ctx.tracked_ours.iter().any(|&os| {
+                        cur_sim.units[os as usize].status == status::FIELD
+                            && matches!(cur_sim.officer_of(os).cls, CLASS_BAND | CLASS_SUPPLY | CLASS_SORCERER)
+                    });
+                let e_at = CLASS_ATTACK_TYPE[eo.cls as usize];
+                let e_zero_cnt = e_at != 0 || eo.cls == CLASS_BAND || eo.cls == CLASS_SUPPLY || eo.cls == 17;
+                if has_support_battery
+                    && rem_hp[es as usize] > 0
+                    && my_can_be_countered
+                    && !e_zero_cnt
+                    && (eu.flags & unit_flag::CONFUSED) == 0
+                {
+                    let cnt_d = physical_damage(
+                        attack_power(eo, eu.morale, &st.items),
+                        defence_power(o, u.morale, &st.items),
+                        eo.cls,
+                        o.cls,
+                        cur_sim.terrain_at(st, act.dest_x as usize, act.dest_y as usize),
+                        o.hp,
+                        true,
+                    );
+                    if cnt_d > 0 {
+                        let cnt_m = morale_loss(1, cnt_d, o.hp.max(1), o.level, u.morale);
+                        let new_hp = o.hp.saturating_sub(cnt_d).max(1);
+                        cur_sim.officer_of_mut(slot).hp = new_hp;
+                        cur_sim.units[slot as usize].morale = cur_sim.units[slot as usize].morale.saturating_sub(cnt_m);
+                    }
+                }
             } else if act.kind == DirectKind::Tactic && act.target != NONE {
                 let es = act.target;
                 if act.id <= 14 {
@@ -3180,6 +3285,20 @@ fn run_phase_b_farm(
                     rem_mor[es as usize] = (rem_mor[es as usize] - (max_d / 100).max(1)).max(0);
                 } else if (18..=20).contains(&act.id) {
                     rem_mor[es as usize] = (rem_mor[es as usize] - 18).max(0);
+                } else if (21..=29).contains(&act.id) && (es as usize) < PLAYER_SLOTS {
+                    // Reflect conservative heal in cur_sim so two healers don't double-target an already-topped ally!
+                    let p = TACTIC_POWER[act.id as usize] as u16;
+                    if act.id <= 23 || act.id >= 27 {
+                        let m_gain = ((p + 2) * 15).min(100) as u8;
+                        cur_sim.units[es as usize].morale = cur_sim.units[es as usize].morale.saturating_add(m_gain).min(100);
+                        cur_sim.units[es as usize].flags &= !unit_flag::CONFUSED;
+                    }
+                    if act.id >= 24 {
+                        let amh = max_hp(cur_sim.officer_of(es));
+                        let hp_gain = (amh / 3).max(200);
+                        let ao = cur_sim.officer_of_mut(es);
+                        ao.hp = ao.hp.saturating_add(hp_gain).min(amh);
+                    }
                 }
             } else if act.kind == DirectKind::Item && act.target != NONE && act.id < 8 {
                 let item_id = o.items[act.id as usize];

@@ -3805,9 +3805,10 @@ pub fn generate_unit_candidates(
                     && !vip
                     && !adj_other_band(tx, ty)
                     && u.mp < TACTIC_MP[tid as usize].saturating_add(8);
-                let mdrop_pad: u8 = if !has_hp_heal_cap && !is_band && !is_supply { 4 } else { 12 };
-                let climber_mdrop = (lv99_rank <= 2 || is_cohort_climber || (o.level < 35 && (6..=8).contains(&o.cls)))
-                    && o.level < 99
+                let mdrop_pad: u8 = if !has_hp_heal_cap && !is_band && !is_supply { 4 } else { 10 };
+                let unmaxed_mdrop = o.level < 99 && inp.exp_weights[slot as usize] > 0.0;
+                let climber_mdrop = o.level < 99
+                    && (lv99_rank <= 2 || is_cohort_climber || (o.level < 35 && (6..=8).contains(&o.cls)))
                     && !ctx.hold_boss_cleanup
                     && prog >= (max_safe_prog - 2).max(0)
                     && u.mp >= TACTIC_MP[tid as usize].saturating_add(mdrop_pad);
@@ -3822,7 +3823,7 @@ pub fn generate_unit_candidates(
                         || (!ctx.hold_boss_cleanup
                             && prog >= (max_safe_prog - 1).max(1)
                             && u.mp >= TACTIC_MP[tid as usize].saturating_add(mdrop_pad)));
-                if (!is_farm || keep_boss_mp) && !safe_combat_mdrop {
+                if (!is_farm || keep_boss_mp || !unmaxed_mdrop) && !safe_combat_mdrop {
                     continue;
                 }
                 let nf = units_in_range_into(st, sim, slot, p | 0x80, tx, ty, false, None, &mut range_buf);
@@ -3830,19 +3831,26 @@ pub fn generate_unit_candidates(
                     let es = range_buf[fi];
                     let eu = &sim.units[es as usize];
                     let eo = sim.officer_of(es);
+                    let is_clean_zombie = is_farm && eu.morale == 0 && (eu.flags & unit_flag::CONFUSED) == 0;
                     let is_protected_boss = !inp.rout_victory_only && es == ctx.boss_slot;
                     let protected_sb = spare_sb && (es == ctx.sandbag_slot || is_protected_boss || alive_enemies.len() <= 1);
-                    // Never morale-rout the sandbag! (must_leave only triggers at morale == 0; exact morale_drop guarantees post-morale >= 6!)
+                    // Clean Zombies (morale == 0 && !Confused) NEVER rout from #18/#19/#20 -> infinite +8 EXP punching bag in SafeFarm!
+                    // For non-zombie protected sandbags, guarantee post-morale >= 6 so it never hits 0 while confused!
                     let md = crate::engine::rules::morale_drop(o, eo, p, eu.morale);
                     let has_confuse_alt = castable[..castable_len].iter().any(|&t| (15..=17).contains(&t));
-                    if protected_sb && (eu.morale <= md.saturating_add(5) || eu.morale <= 15 || (is_farm && has_confuse_alt && eu.morale <= 22)) {
+                    if !is_clean_zombie
+                        && protected_sb
+                        && (eu.morale <= md.saturating_add(5) || eu.morale <= 15 || (is_farm && has_confuse_alt && eu.morale <= 22))
+                    {
                         continue;
                     }
+                    let zombie_bonus = if is_clean_zombie { 450.0 } else { 0.0 };
                     let sc = pos_sc
                         + vip_pos_adj
                         + (if safe_combat_mdrop && !is_survive_hold { (prog as f32) * prog_mult } else { act_prog_bonus })
                         + 8.0 * (if is_farm || is_survive_hold { 44.0 } else if climber_mdrop { 24.0 } else { 14.0 }) * w_exp
                         + (if is_farm || is_survive_hold { 860.0 } else if climber_mdrop { 260.0 } else { 110.0 })
+                        + zombie_bonus
                         - (TACTIC_MP[tid as usize] as f32) * 1.1;
                     offer(ScoredAction {
                         action: DirectAction { slot, dest_x: tx as u8, dest_y: ty as u8, kind: DirectKind::Tactic, id: tid, target: es },
@@ -3955,6 +3963,7 @@ pub fn generate_unit_candidates(
                     } else {
                         10
                     };
+                    let unmaxed_sup = o.level < 99 && inp.exp_weights[slot as usize] > 0.0;
                     let free_march_climber_sup = (vip || lv99_rank <= 2 || is_cohort_climber || is_band || is_supply)
                         && o.level < 99
                         && !is_escape
@@ -3977,7 +3986,8 @@ pub fn generate_unit_candidates(
                             && attackers == 0
                             && prog >= (max_safe_prog - 1).max(0)
                             && u.mp >= TACTIC_MP[tid as usize].saturating_add(if is_hp_heal_tac { half_mp } else if !has_hp_heal_cap { 4 } else { 10 }));
-                    let farm_idle_ok = (is_farm || is_tactic_burn)
+                    let farm_idle_ok = unmaxed_sup
+                        && (is_farm || is_tactic_burn)
                         && !keep_boss_mp
                         && (is_tactic_burn
                             || farm_phase_b
@@ -4143,7 +4153,7 @@ pub fn generate_unit_candidates(
                 let area_mp_pad: u8 = if is_tactic_burn {
                     0
                 } else if is_farm && !farm_keep_boss_mp {
-                    4
+                    if is_band { 4 } else if is_supply { 6 } else { 4 }
                 } else if is_farm && farm_keep_boss_mp {
                     12
                 } else if is_survive_hold {
@@ -4156,6 +4166,7 @@ pub fn generate_unit_candidates(
                     16
                 };
                 let has_spare_mp = u.mp >= TACTIC_MP[tid as usize].saturating_add(area_mp_pad);
+                let unmaxed_area = o.level < 99 && inp.exp_weights[slot as usize] > 0.0;
                 let combat_idle_mp_ok = live_rem_turns <= 10
                     || (adj_band_here && (u.mp as u16) >= ((max_mp(o) * 60) / 100))
                     || (u.mp as u16) >= ((max_mp(o) * 82) / 100).max(TACTIC_MP[tid as usize] as u16 + 24);
@@ -4165,7 +4176,7 @@ pub fn generate_unit_candidates(
                     && attackers == 0
                     && o.level < 99
                     && ((is_tactic_burn && o.level < 99)
-                        || (is_farm && ((!farm_keep_boss_mp && (farm_phase_b || is_band || is_supply || sorc_safe_farm_area || vip)) || has_spare_mp))
+                        || (is_farm && unmaxed_area && ((!farm_keep_boss_mp && (farm_phase_b || is_band || is_supply || sorc_safe_farm_area || vip)) || has_spare_mp))
                         || is_survive_hold
                         || (has_spare_mp
                             && combat_idle_mp_ok

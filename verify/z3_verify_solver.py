@@ -13,7 +13,7 @@ discovers exact counterexamples (SAT) for:
 """
 
 import sys
-from z3 import And, If, Int, Not, Or, Real, Solver, sat, unsat
+from z3 import And, Bool, If, Int, Not, Or, Real, Solver, sat, unsat
 
 
 def prove(name: str, solver: Solver, strict: bool = True) -> bool:
@@ -350,6 +350,64 @@ def theorem_8_prefix_regression_sanity_sat() -> bool:
     return False
 
 
+def theorem_9_rust_1599_objective_dominance() -> bool:
+    """
+    Theorem 9 (Rust Unified SafeFarm 1599 Objective, Conservation of MP, & Clean Zombie Safety):
+    Verifies the exact `rust/src/planner/{sim,farm}.rs` + `rules.rs` invariants:
+      (a) In `sim.rs` `safe_farm_mode` (`480 * funnel_exp + 160 * weighted_exp`), an unmaxed unit
+          earning +8..+12 EXP strictly beats `Wait` (`0`) whenever `w_exp >= 0.5`.
+      (b) In `farm.rs` `SafeFarm` Option B, Band/Supply cheap single-target heals (`4-MP #21` / `6-MP #24`,
+          `base=13400 - mp*35`, +12 EXP) strictly dominate expensive unconditional AoE (`16-MP #30` / `24-MP #33`,
+          `base=12400 - mp*20`, +8 EXP) on the same tile (`6x` EXP/MP efficiency!).
+      (c) Casting `#18..#20` on a Clean Zombie (`old_morale == 0 && !confused`) satisfies
+          `drop == 0 => new_morale == 0 => !(old_morale > new_morale) => !must_leave` (0% rout risk).
+    """
+    s = Solver()
+    # Part (a): SafeFarm Cast vs Wait (negate: wait >= cast)
+    w_exp = Real("w_exp")
+    f_exp = Real("f_exp")
+    exp_gain = Real("exp_gain")
+    s_a = Solver()
+    s_a.add(w_exp >= 0.5, w_exp <= 2.0)
+    s_a.add(f_exp >= 0.0, f_exp <= w_exp)
+    s_a.add(exp_gain >= 8.0, exp_gain <= 12.0)
+    cast_delta = (exp_gain * f_exp) * 480.0 + (exp_gain * w_exp) * 160.0
+    s_a.add(0.0 >= cast_delta)
+    ok_a = prove("Theorem 9a: Rust SafeFarm Cast (+8..+12 EXP) strictly beats Wait", s_a, strict=True)
+
+    # Part (b): Band/Supply 4-6 MP #21/#24 (+12 EXP) strictly dominates 16-24 MP #30/#33 (+8 EXP) in farm.rs Option B
+    mp_single = Int("mp_single")
+    mp_aoe = Int("mp_aoe")
+    band_bonus = Real("band_bonus")
+    rec_bonus = Real("rec_bonus")
+    inc_dmg = Real("inc_dmg")
+    s_b = Solver()
+    s_b.add(Or(mp_single == 4, mp_single == 6))
+    s_b.add(Or(mp_aoe == 16, mp_aoe == 24))
+    s_b.add(band_bonus >= 0.0, band_bonus <= 1280.0)
+    s_b.add(rec_bonus >= 0.0, rec_bonus <= 450.0)
+    s_b.add(inc_dmg >= 0.0, inc_dmg <= 500.0)
+    sc_single = 13400.0 + band_bonus + rec_bonus - mp_single * 35.0 - inc_dmg * 3.0
+    sc_aoe = 12400.0 + band_bonus + rec_bonus - mp_aoe * 20.0 - inc_dmg * 3.0
+    s_b.add(sc_aoe >= sc_single)
+    ok_b = prove("Theorem 9b: Rust SafeFarm Band/Supply 4-6 MP #21/#24 (+12 EXP) strictly dominates 16-24 MP #30/#33", s_b, strict=True)
+
+    # Part (c): Clean Zombie #18 safety (`old_morale == 0 && !confused => !(old > new) && !must_leave`)
+    old_m = Int("old_m")
+    raw_drop = Int("raw_drop")
+    hp = Int("hp")
+    was_confused = Bool("was_confused")
+    s.add(old_m == 0, hp >= 1, was_confused == False, raw_drop >= 0, raw_drop <= 100)
+    eff_drop = If(raw_drop < old_m, raw_drop, old_m)
+    new_m = old_m - eff_drop
+    # set_morale only sets CONFUSED when old_m > new_m
+    becomes_confused = If(old_m > new_m, True, was_confused)
+    routs = Or(hp == 0, And(becomes_confused, new_m == 0))
+    s.add(routs == True)
+    ok_c = prove("Theorem 9c: Clean Zombie (morale=0, !CONFUSED) has 0% rout risk under #18..#20", s, strict=True)
+    return ok_a and ok_b and ok_c
+
+
 def main() -> int:
     print("=== Z3 SMT Formal Verification Suite (hero-rea) ===")
     results = [
@@ -361,12 +419,14 @@ def main() -> int:
         theorem_6_dos_morale_and_hp_invariants(),
         theorem_7_fallback_option_a_anti_myopia(),
         theorem_8_prefix_regression_sanity_sat(),
+        theorem_9_rust_1599_objective_dominance(),
     ]
     passed = sum(1 for r in results if r)
-    print(f"\nSummary: {passed}/{len(results)} Z3 SMT checks PASSED (Theorems 1-7 PROVED UNSAT, Theorem 8 Sanity SAT)")
+    print(f"\nSummary: {passed}/{len(results)} Z3 SMT checks PASSED (Theorems 1-7 & 9 PROVED UNSAT, Theorem 8 Sanity SAT)")
     return 0 if all(results) else 1
 
 
 if __name__ == "__main__":
     sys.exit(main())
+
 

@@ -1483,10 +1483,13 @@ pub fn evaluate_rollout(
                     continue;
                 }
                 let oo = node.sim.officer_of(os);
-                if oo.cls == CLASS_BAND || max_mp(oo) < 8 {
+                if oo.level >= 99 || inp.exp_weights[os as usize] <= 0.0 || max_mp(oo) < 8 {
                     continue;
                 }
                 for &bs in &ctx.tracked_ours {
+                    if bs == os {
+                        continue;
+                    }
                     let bu = &node.sim.units[bs as usize];
                     if bu.status == status::FIELD
                         && node.sim.officer_of(bs).cls == CLASS_BAND
@@ -1497,11 +1500,11 @@ pub fn evaluate_rollout(
                     }
                 }
             }
-            sc += (band_pairs.min(4) as f64) * 1_100.0;
+            sc += (band_pairs.min(8) as f64) * 950.0;
         }
         sc += (node.concave_hp_sum as f64) * (ctx.hp_shadow_price as f64);
         sc += (node.enemies_killed as f64) * (if ctx.init_enemy_count <= 1 { 0.0 } else { 16_000.0 });
-        sc += (node.funnel_exp_gained as f64) * 340.0;
+        sc += (node.funnel_exp_gained as f64) * 480.0 + (node.weighted_exp_gained as f64) * 160.0;
         sc -= (node.items_used as f64) * (if ctx.total_team_hp_items <= 6 { 1_800.0 } else { 500.0 });
         sc -= (node.tactic_books_used as f64) * 15.0;
         sc += (node.end_terrain_def_avg as f64) * 30.0;
