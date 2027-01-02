@@ -53,6 +53,7 @@ const trace = args.trace !== undefined;
 const useLlm = args.llm !== undefined;
 const useRl = args.rl !== undefined;
 const useAz = args.az !== undefined;
+const useMcts = args.mcts !== undefined;
 const llmFromBattle = Number(args['llm-from'] ?? 1);
 const llmPlannerModel = args['llm-planner'] ? String(args['llm-planner']) : 'gemini-4-neon';
 const llmTurnModel = args['llm-turn'] ? String(args['llm-turn']) : llmPlannerModel;
@@ -88,7 +89,7 @@ try {
           selectLedgerFormation,
           selectWave1Cohort,
         } from './src/llm/campaign-ledger.ts';
-        export { encodePlannerInput, extractNnueFeaturesWasm, planRlTurnWasm, planAlphaZeroTurnWasm } from './src/wasmplanner.ts';
+        export { encodePlannerInput, extractNnueFeaturesWasm, planRlTurnWasm, planAlphaZeroTurnWasm, planMctsTurnWasm } from './src/wasmplanner.ts';
         export { executeDirectUnit, DirectKind } from './src/direct.ts';
         export { analyzeStageIntel } from './src/stageintel.ts';
         export { maxHp, maxMp, tryCure } from './src/engine/battle/rules.ts';
@@ -1017,7 +1018,19 @@ try {
         let ph = 'DIRECT';
         let turnSummary = '';
         let shouldCheckpoint = false;
-        if (useAz) {
+        if (useMcts) {
+          const mctsP = m.planMctsTurnWasm(bs, sc.b.map.terrain, planOpts);
+          if (mctsP) {
+            chosenActions = mctsP.actions;
+            ph = 'AZ-MCTS';
+            turnSummary = mctsP.summary;
+          } else {
+            const directP = getDirectPlan();
+            chosenActions = directP.actions;
+            ph = directP.phase;
+            turnSummary = directP.summary;
+          }
+        } else if (useAz) {
           const azP = m.planAlphaZeroTurnWasm(bs, sc.b.map.terrain, planOpts);
           if (azP) {
             chosenActions = azP.actions;

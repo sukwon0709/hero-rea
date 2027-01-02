@@ -16,6 +16,7 @@ interface WasmExports {
   plan_direct_turn_abi(inPtr: number, inLen: number, outPtr: number, outCap: number): number;
   plan_rl_turn_abi(inPtr: number, inLen: number, outPtr: number, outCap: number): number;
   plan_alphazero_turn_abi(inPtr: number, inLen: number, outPtr: number, outCap: number): number;
+  plan_mcts_turn_abi(inPtr: number, inLen: number, outPtr: number, outCap: number): number;
   parity_step_abi(
     inPtr: number,
     inLen: number,
@@ -695,6 +696,57 @@ export function planAlphaZeroTurnWasm(
       sandbagSlot: NONE,
       winPct,
       summary: `[WASM·ALPHAZERO-RL] ${actions.length}부대 · 순수RL+멀티턴탐색(${simsRun}회) · 승률 ${winPct}% · 예상 +${expectedExp} EXP`,
+    };
+  } finally {
+    exp.dealloc(inPtr, bytes.length);
+    exp.dealloc(outPtr, outCap);
+  }
+}
+
+/** Runs AlphaZero Joint Policy+Value Multi-Ply PUCT/MCTS (`plan_mcts_turn_abi`) in Rust/WASM. */
+export function planMctsTurnWasm(
+  bs: BattleState,
+  mapTerrain: Uint8Array | null,
+  options: DirectPlanOptions = {},
+): DirectPlanResult | null {
+  const exp = getWasmPlannerSync();
+  if (!exp || typeof exp.plan_mcts_turn_abi !== 'function') return null;
+
+  const { bytes, officerNames } = encodePlannerInput(bs, mapTerrain, options);
+  const outCap = 256;
+  const inPtr = exp.alloc(bytes.length);
+  const outPtr = exp.alloc(outCap);
+  try {
+    new Uint8Array(exp.memory.buffer, inPtr, bytes.length).set(bytes);
+    const outLen = exp.plan_mcts_turn_abi(inPtr, bytes.length, outPtr, outCap);
+    if (outLen < 12) return null;
+    const out = new Uint8Array(exp.memory.buffer, outPtr, outLen);
+    const dv = new DataView(exp.memory.buffer, outPtr, outLen);
+    const phase = PHASE_NAMES[out[0]] ?? 'COMBAT';
+    const expectedExp = dv.getInt32(4, true);
+    const winPct = out[8];
+    const count = out[9];
+    const simsRun = dv.getUint16(10, true);
+    const actions: DirectAction[] = [];
+    for (let i = 0; i < count; i++) {
+      const o = 12 + i * 6;
+      const base = {
+        slot: out[o],
+        destX: out[o + 1],
+        destY: out[o + 2],
+        kind: out[o + 3] as DirectKind,
+        id: out[o + 4],
+        target: out[o + 5],
+      };
+      actions.push({ ...base, text: formatActionText(bs, base, officerNames) });
+    }
+    return {
+      actions,
+      phase,
+      expectedExp,
+      sandbagSlot: NONE,
+      winPct,
+      summary: `[WASM·AZ-MCTS] ${actions.length}부대 · Policy+Value PUCT/MCTS(${simsRun}회) · 승률 ${winPct}% · 예상 +${expectedExp} EXP`,
     };
   } finally {
     exp.dealloc(inPtr, bytes.length);

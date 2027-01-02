@@ -72,6 +72,24 @@ pub unsafe extern "C" fn plan_alphazero_turn_abi(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn plan_mcts_turn_abi(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let in_slice = slice::from_raw_parts(in_ptr, in_len);
+    let out_slice = slice::from_raw_parts_mut(out_ptr, out_cap);
+    let Some(inp) = abi::decode_planner_input(in_slice) else {
+        return 0;
+    };
+    let net = planner::rl_policy::RlPolicyNet::from_compiled_weights();
+    let val_net = planner::rl_value::RlValueNet::from_compiled_weights();
+    let res = planner::rl_mcts::plan_mcts_turn(&net, &val_net, &inp, planner::rl_mcts::MctsConfig::fast());
+    abi::encode_planner_output(&res, out_slice)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn parity_step_abi(
     in_ptr: *const u8,
     in_len: usize,
@@ -1046,6 +1064,26 @@ mod proptests {
             prop_assert!(r_win.is_finite() && r_alive.is_finite() && r_vip_dead.is_finite());
             prop_assert!(r_win > r_alive);
             prop_assert!(r_alive_min > r_vip_dead);
+        }
+
+        #[test]
+        fn prop_value_net_bounded_and_mcts_dominance(
+            raw in prop::collection::vec(-10.0f32..=10.0f32, 32..=32),
+            p_alive in -770.0f64..=1400.0f64,
+            alpha in 0.0f64..=0.5f64,
+        ) {
+            use crate::planner::rl_value::{blend_alive_value_eval, RlValueNet};
+            use crate::planner::rl_value_weights::{TRAINED, VAL_FEAT_DIM};
+            let mut f = [0.0f32; VAL_FEAT_DIM];
+            f.copy_from_slice(&raw);
+            let vn = RlValueNet::from_compiled_weights();
+            prop_assert!(TRAINED && vn.trained);
+            let v = vn.forward(&f);
+            prop_assert!(v.is_finite() && v >= -1.0 && v <= 1.0);
+            let blended = blend_alive_value_eval(p_alive, v, alpha);
+            prop_assert!(blended.is_finite() && blended >= -770.0 && blended <= 1400.0);
+            // Strictly inside ALIVE tier -> WIN (>=1510) > blended > VIP_DEAD (<=-900)
+            prop_assert!(1510.0 > blended && blended > -900.0);
         }
     }
 }

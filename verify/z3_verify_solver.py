@@ -731,6 +731,39 @@ def theorem_15_alphazero_horizon_3tier_dominance() -> bool:
     return ok_a and ok_b and ok_c
 
 
+def theorem_16_value_net_mcts_leaf_dominance() -> bool:
+    """
+    Proves the formal safety bounds of `blend_alive_value_eval` in `rust/src/planner/rl_value.rs`:
+      For ALL `physics_alive in [-770, +1400]`, ALL Value Network predictions `v in [-1, +1]`,
+      and ALL blend weights `alpha in [0, 0.5]` (`v_scaled = 350 + 950*v in [-600, +1300]`):
+      16a: Blended MCTS leaf value ALWAYS stays strictly inside `[-770, +1400]`, so ANY terminal
+           WIN (`>= +1510`) STRICTLY dominates ANY Value-Net-guided MCTS leaf.
+      16b: Blended MCTS leaf value ALWAYS stays strictly above ANY VIP-dead loss (`<= -900`).
+    """
+    p_alive = Real("p_alive")
+    v_pred = Real("v_pred")
+    alpha = Real("alpha")
+    v_scaled = 350 + 950 * v_pred
+    blended = (1 - alpha) * p_alive + alpha * v_scaled
+
+    # 16a: blended <= 1400 < 1510 (min WIN)
+    s1 = Solver()
+    s1.add(p_alive >= -770, p_alive <= 1400)
+    s1.add(v_pred >= -1, v_pred <= 1)
+    s1.add(alpha >= 0, alpha <= 0.5)
+    s1.add(blended >= 1510)
+    ok_a = prove("Theorem 16a: Terminal WIN (>=1510) strictly dominates ANY ValueNet-blended MCTS leaf", s1, strict=True)
+
+    # 16b: blended >= -770 > -900 (max VIP_DEAD)
+    s2 = Solver()
+    s2.add(p_alive >= -770, p_alive <= 1400)
+    s2.add(v_pred >= -1, v_pred <= 1)
+    s2.add(alpha >= 0, alpha <= 0.5)
+    s2.add(blended <= -900)
+    ok_b = prove("Theorem 16b: ANY ValueNet-blended MCTS leaf strictly dominates ANY VIP-dead loss (<=-900)", s2, strict=True)
+    return ok_a and ok_b
+
+
 def main() -> int:
     print("=== Z3 SMT Formal Verification Suite (hero-rea) ===")
     results = [
@@ -749,9 +782,10 @@ def main() -> int:
         theorem_13_band_pod_and_switch_deferral_safety(),
         theorem_14_pure_rl_reward_win_dominance(),
         theorem_15_alphazero_horizon_3tier_dominance(),
+        theorem_16_value_net_mcts_leaf_dominance(),
     ]
     passed = sum(1 for r in results if r)
-    print(f"\nSummary: {passed}/{len(results)} Z3 SMT checks PASSED (Theorems 1-7 & 9-15 PROVED UNSAT, Theorem 8 Sanity SAT)")
+    print(f"\nSummary: {passed}/{len(results)} Z3 SMT checks PASSED (Theorems 1-7 & 9-16 PROVED UNSAT, Theorem 8 Sanity SAT)")
     return 0 if all(results) else 1
 
 
