@@ -2095,9 +2095,29 @@ pub fn generate_unit_candidates(
                 if is_special_win && !is_special_runner {
                     continue;
                 }
-                let d_prev = manhattan(u.x as usize, u.y as usize, eu.x as usize, eu.y as usize) as i32;
                 let long_range_ok = d.is_defect || d.is_map_unlock || (is_special_win && d.ends_battle);
-                if d_prev > 1 && (long_range_ok || d_prev <= 10) {
+                let d_prev_manh = manhattan(u.x as usize, u.y as usize, eu.x as usize, eu.y as usize) as i32;
+                let bfs_delta_opt = if inp.directive.active
+                    && inp.directive.win_method == 2
+                    && slot == inp.directive.duel_actor_slot
+                    && d.enemy_slot == inp.directive.duel_target_slot
+                    && ctx.dir_duel_target_xy == Some((eu.x, eu.y))
+                {
+                    ctx.dir_duel_map.as_deref().and_then(|dm| {
+                        let g0 = dm[u.y as usize * st.width + u.x as usize];
+                        let g1 = dm[tidx];
+                        if g0 < 0xffff && g1 < 0xffff { Some((g0 as i32) - (g1 as i32)) } else { None }
+                    })
+                } else if is_special_win && d.ends_battle {
+                    uctx.goal_dist.and_then(|gm| {
+                        let g0 = gm[u.y as usize * st.width + u.x as usize];
+                        let g1 = gm[tidx];
+                        if g0 < 0xffff && g1 < 0xffff { Some((g0 as i32) - (g1 as i32)) } else { None }
+                    })
+                } else {
+                    None
+                };
+                if d_prev_manh > 1 && (long_range_ok || d_prev_manh <= 10) {
                     let mult = if is_nonvip_special_runner && d.ends_battle {
                         480.0
                     } else if is_special_win && (d.ends_battle || d.is_map_unlock) {
@@ -2113,7 +2133,8 @@ pub fn generate_unit_candidates(
                     } else {
                         115.0
                     };
-                    let pull = ((d_prev - d_now) as f32) * mult;
+                    let step_delta = bfs_delta_opt.unwrap_or(d_prev_manh - d_now);
+                    let pull = (step_delta.clamp(-8, 12) as f32) * mult;
                     if pull > best_duel_pull {
                         best_duel_pull = pull;
                     }
@@ -2498,9 +2519,27 @@ pub fn generate_unit_candidates(
                 && sim.units[dir.duel_target_slot as usize].status == status::FIELD
             {
                 let tu = &sim.units[dir.duel_target_slot as usize];
-                let d0 = manhattan(u.x as usize, u.y as usize, tu.x as usize, tu.y as usize) as i32;
-                let d1 = manhattan(tx, ty, tu.x as usize, tu.y as usize) as i32;
-                dir_move_adj += ((d0 - d1).clamp(-4, 10) as f32) * 420.0;
+                let bfs_opt = if ctx.dir_duel_target_xy == Some((tu.x, tu.y)) {
+                    ctx.dir_duel_map.as_deref()
+                } else if is_special_win {
+                    uctx.goal_dist
+                } else {
+                    None
+                };
+                let delta = if let Some(gm) = bfs_opt {
+                    let g0 = gm[u.y as usize * st.width + u.x as usize];
+                    let g1 = gm[tidx];
+                    if g0 < 0xffff && g1 < 0xffff {
+                        (g0 as i32) - (g1 as i32)
+                    } else {
+                        (manhattan(u.x as usize, u.y as usize, tu.x as usize, tu.y as usize) as i32)
+                            - (manhattan(tx, ty, tu.x as usize, tu.y as usize) as i32)
+                    }
+                } else {
+                    (manhattan(u.x as usize, u.y as usize, tu.x as usize, tu.y as usize) as i32)
+                        - (manhattan(tx, ty, tu.x as usize, tu.y as usize) as i32)
+                };
+                dir_move_adj += (delta.clamp(-6, 12) as f32) * 420.0;
             } else if !dir_closeout
                 && uctx.sim_turn_offset <= 2
                 && dir.phase == 0
@@ -5669,8 +5708,24 @@ pub fn generate_seed_plan_full_at_step(
         && style != PolicyStyle::BaitSafe;
     let soften_before_rank0 = combat_kill_funnel && !rank0_has_kill_now && !enemy_slots.is_empty();
     let cleanup_kill_funnel = combat_kill_funnel && enemy_slots.len() <= 6;
+    let live_no_contact = matches!(style, PolicyStyle::Assault | PolicyStyle::Phalanx | PolicyStyle::BossStrike)
+        && !enemy_slots.is_empty()
+        && !enemy_slots.iter().any(|&es| {
+            let eu = &sim.units[es as usize];
+            our_slots.iter().any(|&os| {
+                let ou = &sim.units[os as usize];
+                manhattan(eu.x as usize, eu.y as usize, ou.x as usize, ou.y as usize) <= 8
+            })
+        });
     let mut ordered = our_slots.clone();
     ordered.sort_by_key(|&s| {
+        if live_no_contact {
+            let u = &sim.units[s as usize];
+            let mt = sim.move_type_of(u);
+            let d = goal_maps[mt].as_deref().map_or(0xffffu16, |gm| gm[u.y as usize * st.width + u.x as usize]);
+            let inv_mp = 20u16.saturating_sub(move_points(sim.officer_of(s), &st.items) as u16);
+            return (0u8, d, inv_mp, s);
+        }
         let o = sim.officer_of(s);
         let vip = ctx.is_vip(s);
         let is_healer = o.cls == CLASS_BAND || o.cls == CLASS_SUPPLY;

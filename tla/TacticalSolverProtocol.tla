@@ -588,6 +588,28 @@ Inv_FallbackAlignmentAndZeroDeathPref ==
 Inv_EvadeTrappedSelfHeals ==
   (pc = "AFTER_SOLVE") => (evadeTrappedAction = "SELF_HEAL")
 
+\* 10. Surrounded routVictoryOnly + exitMap battles (enemies >= ours * 2, exit reachable)
+\*     ALWAYS pivot into CLOSEOUT with winMethod = "exit" via depletedExitPivot
+Inv_SurroundedRoutExitPivot ==
+  (pc \in {"AFTER_TRANS", "AFTER_SOLVE"}
+   /\ exitMap
+   /\ routOnly
+   /\ ~exitUnreachable
+   /\ enemies >= ours * 2) =>
+    (phase = "CLOSEOUT" /\ winMethod = "exit")
+
+\* 11. Option A Horizon Authority: on exits=0 CLOSEOUT (boss) or surrounded exit-escape,
+\*     5T-OVERRIDE NEVER overrides a VIP-safe (base5tVipDead=0) plan with a 0-win fallback
+\*     that kills an ally on Turn 0 unless it strictly rescues a multi-ally wipe
+Inv_OptionAPassiveNonHijack ==
+  (pc = "AFTER_SOLVE"
+   /\ chosenSource = "OVERRIDE"
+   /\ hasPassingBestWin
+   /\ base5tVipDead = 0
+   /\ fb5tWonPct = 0
+   /\ chosenTurn0Dead > 0) =>
+    (base5tDeaths >= 200 /\ fb5tDeaths + 125 <= base5tDeaths)
+
 \* ===========================================================================
 \* TEMPORAL LIVENESS PROPERTIES
 \* ===========================================================================

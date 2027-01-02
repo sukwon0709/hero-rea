@@ -1,6 +1,8 @@
 pub mod abi;
 pub mod engine;
 pub mod planner;
+#[cfg(kani)]
+mod kani_proofs;
 
 use core::slice;
 
@@ -822,4 +824,119 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use crate::abi::decode_planner_input;
+    use crate::engine::rules::{
+        attack_power, combat_exp, defence_power, max_hp, max_mp, morale_loss, physical_damage,
+        tactic_damage, Rng,
+    };
+    use crate::engine::types::{ItemInfo, Officer, CLASS_COUNT, NONE, UNIT_SLOTS};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn prop_lcg_rng_determinism_and_bounds(seed in any::<u32>(), n in 0i32..=65535i32) {
+            let mut r1 = Rng::new(seed);
+            let mut r2 = Rng::new(seed);
+            let v1 = r1.rand(n);
+            let v2 = r2.rand(n);
+            prop_assert_eq!(v1, v2);
+            prop_assert_eq!(r1.seed, r2.seed);
+            let m = n & 0xffff;
+            if m == 0 {
+                prop_assert_eq!(v1, 0);
+                prop_assert_eq!(r1.seed, seed);
+            } else {
+                prop_assert!(v1 >= 0 && v1 < m);
+            }
+        }
+
+        #[test]
+        fn prop_physical_damage_bounds_and_counter(
+            a_cls in 0u8..(CLASS_COUNT as u8),
+            d_cls in 0u8..(CLASS_COUNT as u8),
+            a_lv in 1u8..=99u8,
+            d_lv in 1u8..=99u8,
+            force in 1u8..=100u8,
+            lead in 1u8..=100u8,
+            intel in 1u8..=100u8,
+            morale in 0u8..=100u8,
+            terrain in 0u8..20u8,
+        ) {
+            let items = [ItemInfo::default(); 256];
+            let ao = Officer { lead, force, intel, hp: 500, cls: a_cls, level: a_lv, exp: 0, items: [NONE; 8] };
+            let do_ = Officer { lead, force, intel, hp: 500, cls: d_cls, level: d_lv, exp: 0, items: [NONE; 8] };
+            let hp = max_hp(&do_).max(1);
+            let mp = max_mp(&ao);
+            prop_assert!(mp <= 0x100);
+            let atk = attack_power(&ao, morale, &items);
+            let def = defence_power(&do_, morale, &items);
+            prop_assert!(atk >= 1 && def >= 1);
+
+            let direct = physical_damage(atk, def, a_cls, d_cls, terrain, hp, false);
+            let counter = physical_damage(atk, def, a_cls, d_cls, terrain, hp, true);
+            prop_assert!(direct >= 1 && direct <= hp);
+            prop_assert!(counter >= 1 && counter <= direct);
+        }
+
+        #[test]
+        fn prop_morale_loss_and_combat_exp(
+            kind in 0u8..=3u8,
+            hp in 1u16..=9999u16,
+            dmg_frac in 0u16..=100u16,
+            al in 1u8..=99u8,
+            dl in 1u8..=99u8,
+            morale in 0u8..=100u8,
+            slot in 0u8..(UNIT_SLOTS as u8),
+        ) {
+            let dmg = ((hp as u32 * dmg_frac as u32) / 100) as u16;
+            let loss = morale_loss(kind, dmg, hp, dl, morale);
+            prop_assert!(loss <= morale);
+            if dmg == hp {
+                prop_assert_eq!(loss, morale);
+            }
+            let hit = combat_exp(true, al, dl, false, slot);
+            let kill = combat_exp(true, al, dl, true, slot);
+            prop_assert!(hit >= 4 && hit <= 16);
+            prop_assert!(kill >= hit);
+            if slot == 15 {
+                prop_assert!(kill >= 52);
+            }
+            prop_assert_eq!(combat_exp(false, al, dl, true, slot), 0);
+        }
+
+        #[test]
+        fn prop_tactic_damage_bounded(
+            c_cls in 0u8..(CLASS_COUNT as u8),
+            t_cls in 0u8..(CLASS_COUNT as u8),
+            c_lv in 1u8..=99u8,
+            t_lv in 1u8..=99u8,
+            c_int in 0u8..=100u8,
+            t_int in 0u8..=100u8,
+            kind in 1u8..=3u8,
+            element in 0u8..=2u8,
+            power in 0u8..=3u8,
+            terrain in 0u8..20u8,
+            weather in 0u8..=5u8,
+            hp in 0u16..=9999u16,
+            seed in any::<u32>(),
+        ) {
+            let caster = Officer { lead: 50, force: 50, intel: c_int, hp: 500, cls: c_cls, level: c_lv, exp: 0, items: [NONE; 8] };
+            let target = Officer { lead: 50, force: 50, intel: t_int, hp, cls: t_cls, level: t_lv, exp: 0, items: [NONE; 8] };
+            let mut rng = Rng::new(seed);
+            let dmg = tactic_damage(&mut rng, kind, element, power, &caster, &target, terrain, weather, hp);
+            prop_assert!(dmg <= hp);
+        }
+
+        #[test]
+        fn prop_abi_decode_never_panics_on_fuzz_bytes(bytes in prop::collection::vec(any::<u8>(), 0..128)) {
+            let _ = decode_planner_input(&bytes);
+        }
+    }
+}
+
 

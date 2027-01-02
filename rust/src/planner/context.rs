@@ -888,6 +888,8 @@ pub struct BattleCtx {
     pub vip_hp_ratio: f32,
     pub progress_map: Option<Vec<u16>>,
     pub escape_map: Option<Vec<u16>>,
+    pub dir_duel_map: Option<Vec<u16>>,
+    pub dir_duel_target_xy: Option<(u8, u8)>,
     pub tracked_ours: Vec<u8>,
     pub actable_ours_count: usize,
     pub init_enemy_count: usize,
@@ -1763,6 +1765,45 @@ pub fn build_battle_ctx(inp: &PlannerInput) -> BattleCtx {
         }
     }
 
+    let mut dir_duel_map: Option<Vec<u16>> = None;
+    let mut dir_duel_target_xy: Option<(u8, u8)> = None;
+    if inp.directive.active
+        && inp.directive.win_method == 2
+        && inp.directive.duel_actor_slot != NONE
+        && inp.directive.duel_target_slot != NONE
+        && (inp.directive.duel_actor_slot as usize) < PLAYER_SLOTS
+        && (inp.directive.duel_target_slot as usize) < UNIT_SLOTS
+    {
+        let au = &sim.units[inp.directive.duel_actor_slot as usize];
+        let tu = &sim.units[inp.directive.duel_target_slot as usize];
+        if au.status == status::FIELD && tu.status == status::FIELD {
+            let dmt = sim.move_type_of(au);
+            let tx = tu.x as usize;
+            let ty = tu.y as usize;
+            let mut adj: Vec<(usize, usize)> = Vec::with_capacity(4);
+            for (dx, dy) in [(0isize, -1isize), (0, 1), (-1, 0), (1, 0)] {
+                let nx = tx as isize + dx;
+                let ny = ty as isize + dy;
+                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                    let nxu = nx as usize;
+                    let nyu = ny as usize;
+                    if move_cost(dmt, sim.terrain_at(st, nxu, nyu)) < 100 {
+                        adj.push((nxu, nyu));
+                    }
+                }
+            }
+            if adj.is_empty() {
+                adj.push((tx, ty));
+            }
+            let mut dm = distance_map_to_with_overrides(st, &sim.terrain_overrides, &adj, dmt, false, None);
+            if dm[au.y as usize * w + au.x as usize] == 0xffff {
+                dm = distance_map_to_with_overrides(st, &sim.terrain_overrides, &adj, dmt, true, None);
+            }
+            dir_duel_map = Some(dm);
+            dir_duel_target_xy = Some((tu.x, tu.y));
+        }
+    }
+
     BattleCtx {
         rem_turns,
         finish_buffer,
@@ -1804,6 +1845,8 @@ pub fn build_battle_ctx(inp: &PlannerInput) -> BattleCtx {
         vip_hp_ratio,
         progress_map,
         escape_map,
+        dir_duel_map,
+        dir_duel_target_xy,
         tracked_ours: our_slots,
         actable_ours_count,
         init_enemy_count: enemy_slots.len(),

@@ -1,0 +1,193 @@
+//! Formal Bounded Model Checking (Kani / CBMC) proof harnesses for the bit-exact MAIN.EXE engine.
+//!
+//! Run with: `cargo kani --manifest-path rust/Cargo.toml`
+//!
+//! Unlike randomized tests, each `#[kani::proof]` harness mathematically proves the property
+//! across ALL symbolic bit-vectors in the stated domain (exhaustive SAT/SMT over CBMC).
+
+use crate::engine::rules::{
+    attack_power, combat_exp, defence_power, max_hp, max_mp, morale_loss, move_points,
+    physical_damage, tactic_damage, tactic_succeeds, Rng,
+};
+use crate::engine::types::{ItemInfo, Officer, CLASS_COUNT, NONE, UNIT_SLOTS};
+
+fn any_valid_officer() -> Officer {
+    let cls: u8 = kani::any();
+    kani::assume((cls as usize) < CLASS_COUNT);
+    let level: u8 = kani::any();
+    kani::assume(level >= 1 && level <= 99);
+    let lead: u8 = kani::any();
+    kani::assume(lead <= 100);
+    let force: u8 = kani::any();
+    kani::assume(force <= 100);
+    let intel: u8 = kani::any();
+    kani::assume(intel <= 100);
+    let hp: u16 = kani::any();
+    let exp: u8 = kani::any();
+    kani::assume(exp < 100);
+    Officer {
+        lead,
+        force,
+        intel,
+        hp,
+        cls,
+        level,
+        exp,
+        items: [NONE; 8],
+    }
+}
+
+#[kani::proof]
+fn proof_lcg_rng_no_panic_and_bounded() {
+    let seed: u32 = kani::any();
+    let n: i32 = kani::any();
+    let mut rng = Rng::new(seed);
+    let r = rng.rand(n);
+    let m = n & 0xffff;
+    if m == 0 {
+        assert_eq!(r, 0);
+        // Zero-modulus rand must not advance the LCG seed (MAIN.EXE 0cf5:48c4)
+        assert_eq!(rng.seed, seed);
+    } else {
+        assert!(r >= 0 && r < m);
+    }
+}
+
+#[kani::proof]
+fn proof_officer_derived_stats_no_overflow_or_divzero() {
+    let o = any_valid_officer();
+    let morale: u8 = kani::any();
+    kani::assume(morale <= 100);
+    let items = [ItemInfo::default(); 256];
+
+    let hp = max_hp(&o);
+    let mp = max_mp(&o);
+    let atk = attack_power(&o, morale, &items);
+    let def = defence_power(&o, morale, &items);
+    let mv = move_points(&o, &items);
+
+    assert!(hp >= 300);
+    assert!(mp <= 0x100);
+    assert!(atk >= 1 && atk <= 0xffff);
+    assert!(def >= 1 && def <= 0xffff);
+    assert!(mv >= 3);
+}
+
+#[kani::proof]
+fn proof_physical_damage_bounds_and_counter_monotonicity() {
+    let attack: i32 = kani::any();
+    kani::assume(attack >= 1 && attack <= 0xffff);
+    let defence: i32 = kani::any();
+    kani::assume(defence >= 1 && defence <= 0xffff);
+    let a_cls: u8 = kani::any();
+    let d_cls: u8 = kani::any();
+    kani::assume((a_cls as usize) < CLASS_COUNT && (d_cls as usize) < CLASS_COUNT);
+    let terrain: u8 = kani::any();
+    kani::assume(terrain < 20);
+    let hp: u16 = kani::any();
+    kani::assume(hp >= 1);
+
+    let direct = physical_damage(attack, defence, a_cls, d_cls, terrain, hp, false);
+    let counter = physical_damage(attack, defence, a_cls, d_cls, terrain, hp, true);
+
+    assert!(direct >= 1 && direct <= hp);
+    assert!(counter >= 1 && counter <= hp);
+    assert!(counter <= direct);
+}
+
+#[kani::proof]
+fn proof_morale_loss_bounded_and_lethal_exact() {
+    let kind: u8 = kani::any();
+    kani::assume(kind <= 3);
+    let hp: u16 = kani::any();
+    kani::assume(hp >= 1);
+    let dmg: u16 = kani::any();
+    kani::assume(dmg <= hp);
+    let lv: u8 = kani::any();
+    kani::assume(lv >= 1 && lv <= 99);
+    let morale: u8 = kani::any();
+    kani::assume(morale <= 100);
+
+    let loss = morale_loss(kind, dmg, hp, lv, morale);
+    assert!(loss <= morale);
+    if dmg == hp {
+        assert_eq!(loss, morale);
+    }
+    if dmg > 0 && morale > 0 {
+        assert!(loss >= 1);
+    }
+}
+
+#[kani::proof]
+fn proof_combat_exp_no_divzero_and_monotonic() {
+    let is_player: bool = kani::any();
+    let al: u8 = kani::any();
+    let dl: u8 = kani::any();
+    kani::assume(al >= 1 && al <= 99 && dl >= 1 && dl <= 99);
+    let slot: u8 = kani::any();
+    kani::assume((slot as usize) < UNIT_SLOTS);
+
+    let hit = combat_exp(is_player, al, dl, false, slot);
+    let kill = combat_exp(is_player, al, dl, true, slot);
+
+    if !is_player {
+        assert_eq!(hit, 0);
+        assert_eq!(kill, 0);
+    } else {
+        assert!(hit >= 4 && hit <= 16);
+        assert!(kill >= hit);
+        if slot == 15 {
+            assert!(kill >= 52);
+        }
+    }
+}
+
+#[kani::proof]
+fn proof_tactic_damage_and_succeeds_bounded_no_panic() {
+    let caster = any_valid_officer();
+    let target = any_valid_officer();
+    let kind: u8 = kani::any();
+    kani::assume(kind >= 1 && kind <= 3);
+    let element: u8 = kani::any();
+    kani::assume(element <= 2);
+    let power: u8 = kani::any();
+    kani::assume(power <= 3);
+    let terrain: u8 = kani::any();
+    kani::assume(terrain < 20);
+    let weather: u8 = kani::any();
+    kani::assume(weather <= 5);
+    let hp: u16 = kani::any();
+    let seed: u32 = kani::any();
+    let mut rng = Rng::new(seed);
+
+    let dmg = tactic_damage(&mut rng, kind, element, power, &caster, &target, terrain, weather, hp);
+    assert!(dmg <= hp);
+
+    let divisor: u8 = kani::any();
+    kani::assume(divisor >= 1 && divisor <= 8);
+    let _ok = tactic_succeeds(&mut rng, &caster, &target, divisor);
+}
+
+#[kani::proof]
+fn proof_terrain_tables_and_tactic_terrain_no_oob() {
+    use crate::engine::rules::tactic_terrain_ok;
+    use crate::engine::types::{move_cost, terrain_defence};
+
+    let mt: usize = kani::any();
+    kani::assume(mt < 4);
+    let terrain: u8 = kani::any(); // ALL 256 possible u8 terrain bytes (including 0xff!)
+    let element: u8 = kani::any();
+    kani::assume(element < 3);
+
+    let mc = move_cost(mt, terrain);
+    let td = terrain_defence(terrain);
+    let _ok = tactic_terrain_ok(element, terrain);
+
+    // Every passable terrain has move_cost >= 1 (prevents infinite 0-cost BFS loops!)
+    assert!(mc >= 1);
+    // Out-of-table terrains (20..=254) MUST return impassable 0xff
+    if terrain >= 20 && terrain < 255 {
+        assert_eq!(mc, 0xff);
+        assert_eq!(td, 0xff);
+    }
+}

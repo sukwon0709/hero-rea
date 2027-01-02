@@ -1254,6 +1254,12 @@ pub fn run_scheduled_playout_with_state(
                     && ctx.escape_reachable
                     && !inp.escape_coords.is_empty()
                     && (inp.directive.is_closeout(((inp.turn as usize) + 1 + step) as u16) || our_len <= 2);
+                let dir_duel_closeout = inp.directive.active
+                    && inp.directive.win_method == 2
+                    && inp.directive.duel_target_slot != NONE
+                    && (inp.directive.duel_target_slot as usize) < UNIT_SLOTS
+                    && state.sim.units[inp.directive.duel_target_slot as usize].status == status::FIELD
+                    && inp.directive.is_closeout(((inp.turn as usize) + 1 + step) as u16);
                 let prefer_exit_win = (inp.exit_bonus_exp > inp.combat_bonus_exp
                     || (inp.directive.active && inp.directive.win_method == 1))
                     && ctx.escape_reachable
@@ -1263,6 +1269,8 @@ pub fn run_scheduled_playout_with_state(
                 let esc_emerg = (ctx.escape_turns_needed + 1).clamp(3, 10);
                 if dir_exit_closeout && vip_hp_r >= 0.20 {
                     (PolicyStyle::Escape, true)
+                } else if dir_duel_closeout && vip_hp_r >= 0.25 && (charging_enemies <= 2 || rem_left <= 6) {
+                    (PolicyStyle::SpecialWin, false)
                 } else if prefer_exit_win && rem_left <= esc_emerg && vip_hp_r >= 0.28 {
                     (PolicyStyle::Escape, true)
                 } else if vip_hp_r < 0.54 {

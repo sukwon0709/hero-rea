@@ -783,9 +783,12 @@ pub fn eval_candidates_rollout(inp_bytes: &[u8], cand_bytes: &[u8], out_buf: &mu
     let (mode_a, mode_b) = match mode_hint {
         1 => (PlayoutMode::EscapeFlank, PlayoutMode::FightThenEscape),
         2 => (PlayoutMode::SafeFarm, PlayoutMode::SafeFarm),
+        3 if inp.directive.active && inp.directive.win_method == 2 => {
+            (PlayoutMode::SpecialWinDirect, PlayoutMode::Combat)
+        }
         3 => (PlayoutMode::BossRush, PlayoutMode::Combat),
         4 => (PlayoutMode::Combat, PlayoutMode::SafeFarm),
-        _ => (PlayoutMode::Combat, PlayoutMode::Defense),
+        _ => (PlayoutMode::Phalanx, PlayoutMode::Combat),
     };
 
     const BASE_SEEDS: [u32; 5] = [12345, 54321, 99991, 31337, 77777];
@@ -881,6 +884,23 @@ pub fn eval_candidates_rollout(inp_bytes: &[u8], cand_bytes: &[u8], out_buf: &mu
                     r_a
                 }
             };
+            if mode_hint == 0 && (best_r.vip_dead || best_r.ally_deaths >= 2) {
+                let r_def = run_full_battle_playout(
+                    &root,
+                    Some(&acts_buf),
+                    &inp,
+                    &ctx,
+                    PlayoutMode::Defense,
+                    horizon,
+                    seed,
+                    &mut sc_buf,
+                    &mut ws,
+                    &mut sims_run,
+                );
+                if rollout_continuation_score(&r_def, mode_hint) > rollout_continuation_score(&best_r, mode_hint) {
+                    best_r = r_def;
+                }
+            }
             if mode_hint != 1
                 && mode_hint != 2
                 && ctx.escape_reachable

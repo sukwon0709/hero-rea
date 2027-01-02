@@ -1185,19 +1185,38 @@ fn directive_rollout_delta(node: &RolloutState, inp: &PlannerInput, ctx: &Battle
                 && node.sim.units[aslot].status == status::FIELD
                 && node.sim.units[tslot].status == status::FIELD
             {
-                let d0 = manhattan(
-                    inp.sim.units[aslot].x as usize,
-                    inp.sim.units[aslot].y as usize,
-                    inp.sim.units[tslot].x as usize,
-                    inp.sim.units[tslot].y as usize,
-                ) as i32;
-                let d1 = manhattan(
-                    node.sim.units[aslot].x as usize,
-                    node.sim.units[aslot].y as usize,
-                    node.sim.units[tslot].x as usize,
-                    node.sim.units[tslot].y as usize,
-                ) as i32;
-                delta += ((d0 - d1).clamp(-4, 10) as f64) * 3_200.0;
+                let delta_steps = if ctx.dir_duel_target_xy
+                    == Some((node.sim.units[tslot].x, node.sim.units[tslot].y))
+                {
+                    ctx.dir_duel_map.as_deref().and_then(|dm| {
+                        let w = inp.st.width;
+                        let g0 = dm[inp.sim.units[aslot].y as usize * w + inp.sim.units[aslot].x as usize];
+                        let g1 = dm[node.sim.units[aslot].y as usize * w + node.sim.units[aslot].x as usize];
+                        if g0 < 0xffff && g1 < 0xffff {
+                            Some((g0 as i32) - (g1 as i32))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                let gain = delta_steps.unwrap_or_else(|| {
+                    let d0 = manhattan(
+                        inp.sim.units[aslot].x as usize,
+                        inp.sim.units[aslot].y as usize,
+                        inp.sim.units[tslot].x as usize,
+                        inp.sim.units[tslot].y as usize,
+                    ) as i32;
+                    let d1 = manhattan(
+                        node.sim.units[aslot].x as usize,
+                        node.sim.units[aslot].y as usize,
+                        node.sim.units[tslot].x as usize,
+                        node.sim.units[tslot].y as usize,
+                    ) as i32;
+                    d0 - d1
+                });
+                delta += (gain.clamp(-4, 12) as f64) * 3_200.0;
             }
         }
     }
