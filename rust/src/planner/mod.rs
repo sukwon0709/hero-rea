@@ -4,6 +4,8 @@ pub mod farm;
 pub mod nnue;
 pub mod nnue_weights;
 pub mod playout;
+pub mod rl_policy;
+pub mod rl_policy_weights;
 pub mod roles;
 pub mod search;
 pub mod sim;

@@ -38,6 +38,23 @@ pub unsafe extern "C" fn plan_direct_turn_abi(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn plan_rl_turn_abi(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let in_slice = slice::from_raw_parts(in_ptr, in_len);
+    let out_slice = slice::from_raw_parts_mut(out_ptr, out_cap);
+    let Some(inp) = abi::decode_planner_input(in_slice) else {
+        return 0;
+    };
+    let net = planner::rl_policy::RlPolicyNet::from_compiled_weights();
+    let res = planner::rl_policy::plan_rl_turn(&net, &inp);
+    abi::encode_planner_output(&res, out_slice)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn parity_step_abi(
     in_ptr: *const u8,
     in_len: usize,
@@ -954,7 +971,47 @@ mod proptests {
             prop_assert!(lp >= -7_401.0 && lp <= 7_401.0);
             prop_assert!(pp >= -113_001.0 && pp <= 113_001.0);
         }
+
+        #[test]
+        fn prop_rl_policy_forward_and_reward_invariants(
+            raw in prop::collection::vec(-10.0f32..=10.0f32, 52..=52),
+            exp_w in 0i32..=4000i32,
+            exp_l in 0i32..=4000i32,
+            deaths in 0u16..=14u16,
+            vip_dead in any::<bool>(),
+            exit_hi in any::<bool>(),
+        ) {
+            use crate::planner::rl_policy::{compute_episode_reward, RlEpisodeStats, RlPolicyNet};
+            use crate::planner::rl_policy_weights::RL_FEAT_DIM;
+            let mut f = [0.0f32; RL_FEAT_DIM];
+            f.copy_from_slice(&raw);
+            let net = RlPolicyNet::from_compiled_weights();
+            let logit = net.forward(&f);
+            prop_assert!(logit.is_finite() && logit >= -1e4 && logit <= 1e4);
+
+            let win_st = RlEpisodeStats {
+                won: true,
+                raw_exp_gained: exp_w,
+                ally_deaths: deaths,
+                turns_played: 10,
+                turn_limit: 30,
+                ..Default::default()
+            };
+            let loss_st = RlEpisodeStats {
+                won: false,
+                vip_dead,
+                raw_exp_gained: exp_l,
+                ally_deaths: deaths,
+                turns_played: 10,
+                turn_limit: 30,
+                enemy_hp_removed_frac: 1.0,
+                exit_progress_frac: 1.0,
+                ..Default::default()
+            };
+            prop_assert!(compute_episode_reward(&win_st, exit_hi) > compute_episode_reward(&loss_st, exit_hi));
+        }
     }
 }
+
 
 

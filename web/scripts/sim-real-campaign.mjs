@@ -45,11 +45,13 @@ const aiMode = args.mode ?? 'direct';
 const continueOnFail = args['continue-on-fail'] !== undefined;
 const dumpSelfplayPath = args['dump-selfplay'] ? String(args['dump-selfplay']) : '';
 const dumpNnue = args['dump-nnue'] !== undefined;
+const dumpRlStartsPath = args['dump-rl-starts'] ? String(args['dump-rl-starts']) : '';
 const dumpSnapshotsPath = args['dump-snapshots'] ? String(args['dump-snapshots']) : '';
 const dumpCampaignMetaPath = args['dump-campaign-meta'] ? String(args['dump-campaign-meta']) : '';
 const verbose = args.verbose !== undefined;
 const trace = args.trace !== undefined;
 const useLlm = args.llm !== undefined;
+const useRl = args.rl !== undefined;
 const llmFromBattle = Number(args['llm-from'] ?? 1);
 const llmPlannerModel = args['llm-planner'] ? String(args['llm-planner']) : 'gemini-4-neon';
 const llmTurnModel = args['llm-turn'] ? String(args['llm-turn']) : llmPlannerModel;
@@ -85,7 +87,7 @@ try {
           selectLedgerFormation,
           selectWave1Cohort,
         } from './src/llm/campaign-ledger.ts';
-        export { extractNnueFeaturesWasm } from './src/wasmplanner.ts';
+        export { encodePlannerInput, extractNnueFeaturesWasm, planRlTurnWasm } from './src/wasmplanner.ts';
         export { executeDirectUnit, DirectKind } from './src/direct.ts';
         export { analyzeStageIntel } from './src/stageintel.ts';
         export { maxHp, maxMp, tryCure } from './src/engine/battle/rules.ts';
@@ -701,6 +703,10 @@ try {
       live.captureScreen(g.screen, false);
     };
   }
+  if (dumpRlStartsPath) {
+    writeFileSync(dumpRlStartsPath, Buffer.alloc(0));
+  }
+  const dumpedRlBattles = new Set();
   const gx = g;
   gx.afterSetup = (sc) => {
     if (battleReports.length >= maxBattles) {
@@ -929,6 +935,17 @@ try {
           allowFarm: true,
           verifySafety: true,
         };
+        if (dumpRlStartsPath && sc.b.info.turn === 0 && !dumpedRlBattles.has(curBattleIdx)) {
+          dumpedRlBattles.add(curBattleIdx);
+          const { bytes } = m.encodePlannerInput(bs, sc.b.map.terrain, planOpts, seed);
+          const nameBuf = Buffer.from(rec.name, 'utf8');
+          const hdr = Buffer.alloc(16);
+          hdr.writeUInt32LE(curBattleIdx, 0);
+          hdr.writeUInt32LE(rec.chapter ?? 0, 4);
+          hdr.writeUInt32LE(nameBuf.length, 8);
+          hdr.writeUInt32LE(bytes.length, 12);
+          appendFileSync(dumpRlStartsPath, Buffer.concat([hdr, nameBuf, Buffer.from(bytes)]));
+        }
         const pushLiveSnapshot = () => {
           if (!live) return;
           const nowExp = snapshotRosterExp(g.state);
@@ -999,7 +1016,19 @@ try {
         let ph = 'DIRECT';
         let turnSummary = '';
         let shouldCheckpoint = false;
-        if (llmCmd && curBattleIdx >= llmFromBattle) {
+        if (useRl) {
+          const rlP = m.planRlTurnWasm(bs, sc.b.map.terrain, planOpts);
+          if (rlP) {
+            chosenActions = rlP.actions;
+            ph = 'PURE-RL';
+            turnSummary = rlP.summary;
+          } else {
+            const directP = getDirectPlan();
+            chosenActions = directP.actions;
+            ph = directP.phase;
+            turnSummary = directP.summary;
+          }
+        } else if (llmCmd && curBattleIdx >= llmFromBattle) {
           try {
             const llmRes = await llmCmd.planTurn(
               bs,
