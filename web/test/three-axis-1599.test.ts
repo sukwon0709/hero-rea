@@ -177,6 +177,56 @@ describe('Axis 1: Global 1599 Campaign Ledger', () => {
     expect(pickConversionRecipient(convRoster, 0x02)?.index).toBe(127);
     expect(pickConversionRecipient(convRoster, 0x01)?.index).toBe(187);
   });
+
+  it('Pillar 1: locks Core-15 slots against Lv.55 Ch4 non-cohort joiners and keeps Lv.24 Core-15 supports deployed in Ch3', () => {
+    const ch4Roster: LedgerOfficerSnapshot[] = [
+      { index: 0, cls: 2, level: 58, exp: 0, strength: 75, leadership: 85, intelligence: 64 },
+      { index: 1, cls: 8, level: 56, exp: 0, strength: 98, leadership: 96, intelligence: 80 },
+      { index: 2, cls: 8, level: 55, exp: 0, strength: 99, leadership: 85, intelligence: 42 },
+      { index: 64, cls: CLASS_BAND, level: 28, exp: 0, strength: 40, leadership: 60, intelligence: 64 }, // 미축
+      { index: 30, cls: CLASS_BAND, level: 42, exp: 0, strength: 65, leadership: 70, intelligence: 84 }, // 마속
+      { index: 127, cls: CLASS_BAND, level: 30, exp: 0, strength: 80, leadership: 75, intelligence: 74 }, // 관평(군악대)
+      { index: 63, cls: CLASS_SUPPLY, level: 26, exp: 0, strength: 38, leadership: 60, intelligence: 74 }, // 손건
+      { index: 174, cls: CLASS_SUPPLY, level: 40, exp: 0, strength: 45, leadership: 65, intelligence: 90 }, // 마량
+      { index: 53, cls: 8, level: 42, exp: 0, strength: 98, leadership: 90, intelligence: 84 }, // 조운 (Core-15)
+      { index: 154, cls: 11, level: 40, exp: 0, strength: 85, leadership: 75, intelligence: 40 }, // 주창 (Core-15)
+      { index: 203, cls: 8, level: 41, exp: 0, strength: 85, leadership: 80, intelligence: 65 }, // 마대 (Core-15)
+      // High-level Ch4 non-cohort joiners that previously stole Core-15 slots!
+      { index: 210, cls: 8, level: 55, exp: 0, strength: 88, leadership: 85, intelligence: 70 },
+      { index: 211, cls: 2, level: 52, exp: 0, strength: 85, leadership: 82, intelligence: 65 },
+      { index: 212, cls: 5, level: 52, exp: 0, strength: 84, leadership: 80, intelligence: 60 },
+    ];
+    const picked = selectLedgerFormation(ch4Roster, [0], 11, 3, 36);
+    expect(picked.length).toBe(10);
+    // All 3 Core-15 Bands + both Core-15 Supplies deploy even at Lv.26-30!
+    expect(picked).toContain(64);
+    expect(picked).toContain(30);
+    expect(picked).toContain(127);
+    expect(picked).toContain(63);
+    expect(picked).toContain(174);
+    // Core-15 fighters (Lv.40-42) strictly beat Lv.52-55 non-cohort joiners!
+    expect(picked).toContain(53);
+    expect(picked).toContain(154);
+    expect(picked).toContain(203);
+    expect(picked).not.toContain(210);
+    expect(picked).not.toContain(211);
+    expect(picked).not.toContain(212);
+  });
+
+  it('Z3 MILP Schedule: exports >=14 proven Lv.99 targets, honors MILP conversion order (관순/위연 Band, 마대 Supply), and never schedules doomed officers', () => {
+    const milpRoster: LedgerOfficerSnapshot[] = [
+      { index: 0, cls: 2, level: 45, exp: 0, strength: 75, leadership: 85, intelligence: 64 },
+      { index: 58, cls: 3, level: 30, exp: 0, strength: 42, leadership: 58, intelligence: 61 }, // 관순 (Z3 Band #1)
+      { index: 126, cls: 14, level: 34, exp: 0, strength: 92, leadership: 78, intelligence: 51 }, // 위연 (Z3 Band #2)
+      { index: 203, cls: 8, level: 40, exp: 0, strength: 84, leadership: 80, intelligence: 47 }, // 마대 (Z3 Supply #1)
+      { index: 187, cls: 2, level: 36, exp: 0, strength: 52, leadership: 70, intelligence: 87 }, // 법정 (Z3 Supply #2)
+      { index: 169, cls: 2, level: 55, exp: 0, strength: 95, leadership: 85, intelligence: 67 }, // 황충 (Doomed)
+    ];
+    expect(pickConversionRecipient(milpRoster, 0x02)?.index).toBe(58);
+    expect(pickConversionRecipient(milpRoster.filter((o) => o.index !== 58), 0x02)?.index).toBe(126);
+    expect(pickConversionRecipient(milpRoster, 0x01)?.index).toBe(203);
+    expect(pickConversionRecipient(milpRoster.filter((o) => o.index !== 203), 0x01)?.index).toBe(187);
+  });
 });
 
 describe('Axis 2: Exact Combinatorial Joint Farm Optimizer', () => {

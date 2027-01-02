@@ -32,11 +32,12 @@ export interface BridgeCI {
   fsWriteFile(file: string, contents: Uint8Array): Promise<void>;
 }
 
-export type LlmPresetId = 'neon' | 'flash25' | 'pro25' | 'custom';
+export type LlmPresetId = 'local' | 'neon' | 'flash25' | 'pro25' | 'custom';
 export type LlmThinking = 'LOW' | 'MEDIUM' | 'HIGH';
 
 export interface LlmBridgeConfig {
   enabled: boolean;
+  solverOnly: boolean;
   apiKey: string;
   preset: LlmPresetId;
   plannerModel: string;
@@ -49,23 +50,29 @@ export const LLM_PRESETS: Record<
   Exclude<LlmPresetId, 'custom'>,
   { plannerModel: string; fastModel: string; thinkingLevel: LlmThinking; label: string }
 > = {
+  local: {
+    plannerModel: 'local-solver',
+    fastModel: 'local-solver',
+    thinkingLevel: 'LOW',
+    label: '순수 로컬 1599 솔버 (API 호출 없음 · Rust WASM + 5턴 롤아웃)',
+  },
   neon: {
     plannerModel: 'gemini-4-neon',
     fastModel: 'gemini-4-neon',
     thinkingLevel: 'LOW',
-    label: 'Option B 최적 (gemini-4-neon LOW + Rust 지시탐색·5턴 WASM)',
+    label: '선택: gemini-4-neon LOW + Rust 지시탐색·5턴 WASM',
   },
   flash25: {
     plannerModel: 'gemini-2.5-flash',
     fastModel: 'gemini-2.5-flash',
     thinkingLevel: 'LOW',
-    label: '표준 공개키 추천 (gemini-2.5-flash)',
+    label: '선택: gemini-2.5-flash (공개키 호환)',
   },
   pro25: {
     plannerModel: 'gemini-2.5-pro',
     fastModel: 'gemini-2.5-flash',
     thinkingLevel: 'LOW',
-    label: '고성능 공개키 (gemini-2.5-pro + gemini-2.5-flash)',
+    label: '선택: gemini-2.5-pro + gemini-2.5-flash',
   },
 };
 
@@ -77,22 +84,28 @@ export function resolveLlmBridgeConfig(raw: {
   customFast?: string | null;
   customThinking?: string | null;
 }): LlmBridgeConfig {
-  const presetRaw = raw.preset ?? 'neon';
+  const presetRaw = raw.preset ?? 'local';
   const preset: LlmPresetId =
-    presetRaw === 'neon' || presetRaw === 'flash25' || presetRaw === 'pro25' || presetRaw === 'custom'
+    presetRaw === 'local' ||
+    presetRaw === 'neon' ||
+    presetRaw === 'flash25' ||
+    presetRaw === 'pro25' ||
+    presetRaw === 'custom'
       ? presetRaw
-      : 'neon';
+      : 'local';
   const apiKey = (raw.apiKey ?? '').trim();
+  const solverOnly = preset === 'local' || apiKey.length === 0;
   const thinkingRaw = (raw.customThinking ?? 'LOW').toUpperCase();
   const thinkingLevel: LlmThinking =
     thinkingRaw === 'MEDIUM' || thinkingRaw === 'HIGH' ? thinkingRaw : 'LOW';
 
   if (preset === 'custom') {
-    const plannerModel = (raw.customPlanner ?? '').trim() || 'gemini-4-neon';
+    const plannerModel = (raw.customPlanner ?? '').trim() || 'gemini-2.5-flash';
     const fastModel = (raw.customFast ?? '').trim() || plannerModel;
     return {
       enabled: Boolean(raw.enabled),
-      apiKey,
+      solverOnly,
+      apiKey: solverOnly ? '' : apiKey,
       preset,
       plannerModel,
       turnModel: plannerModel,
@@ -103,7 +116,8 @@ export function resolveLlmBridgeConfig(raw: {
   const p = LLM_PRESETS[preset];
   return {
     enabled: Boolean(raw.enabled),
-    apiKey,
+    solverOnly,
+    apiKey: solverOnly ? '' : apiKey,
     preset,
     plannerModel: p.plannerModel,
     turnModel: p.plannerModel,
@@ -150,15 +164,19 @@ const loadSpeed = () => {
 };
 const saveSpeed = (mul: number) => save(SPEED_KEY, String(mul));
 
-const loadLlmConfig = (): LlmBridgeConfig =>
-  resolveLlmBridgeConfig({
-    enabled: load(LLM_ON_KEY) === '1',
+const loadLlmConfig = (): LlmBridgeConfig => {
+  const savedOn = load(LLM_ON_KEY);
+  const savedPreset = load(LLM_PRESET_KEY);
+  // Default to pure local 1599 tactical solver ON with 0 external LLM API calls!
+  return resolveLlmBridgeConfig({
+    enabled: savedOn === null ? true : savedOn === '1',
     apiKey: load(LLM_API_KEY),
-    preset: load(LLM_PRESET_KEY),
+    preset: savedPreset ?? 'local',
     customPlanner: load(LLM_PLANNER_KEY),
     customFast: load(LLM_FAST_KEY),
     customThinking: load(LLM_THINKING_KEY),
   });
+};
 
 /** Extra files for the emulator's drive C: the AI routine, the order file, speed setting, and an empty state file. */
 export function bridgeFiles(): { path: string; contents: Uint8Array }[] {
@@ -315,13 +333,13 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
         llmBadge.hidden = true;
         llmBadge.textContent = '';
         delete llmBadge.dataset.state;
-      } else if (!llmCfg.apiKey) {
+      } else if (llmCfg.solverOnly) {
         llmBadge.hidden = false;
-        llmBadge.textContent = '키 필요';
-        llmBadge.dataset.state = 'warn';
+        llmBadge.textContent = '로컬';
+        delete llmBadge.dataset.state;
       } else {
         llmBadge.hidden = false;
-        llmBadge.textContent = 'ON';
+        llmBadge.textContent = 'API';
         delete llmBadge.dataset.state;
       }
     }
@@ -379,7 +397,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     } else if (evt.type === 'api_error') {
       const msg = `[LLM API 오류 · ${evt.model ?? ''}] ${evt.error ?? '알 수 없는 오류'}`;
       setLlmStatus(msg, 'err');
-      write(`  ⚠️ ${msg} (50ms 솔버/Rust WASM으로 안전 대체)`);
+      write(`  ⚠️ ${msg} (로컬 1599 솔버/Rust WASM으로 안전 대체)`);
     }
   };
 
@@ -387,14 +405,15 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
     const battleChanged = battleKey !== lastLlmBattleKey || turn < lastLlmTurn || (turn === 0 && lastLlmTurn > 0);
     if (!llmCommander || battleChanged) {
       llmCommander = createLlmHybridCommander({
-        apiKey: llmCfg.apiKey,
+        solverOnly: llmCfg.solverOnly,
+        apiKey: llmCfg.solverOnly ? '' : llmCfg.apiKey,
         plannerModel: llmCfg.plannerModel,
         turnModel: llmCfg.turnModel,
         fastModel: llmCfg.fastModel,
         adaptive: true,
         plannerThinkingLevel: llmCfg.thinkingLevel,
         turnThinkingLevel: llmCfg.thinkingLevel,
-        maxRetries: 2,
+        maxRetries: llmCfg.solverOnly ? 0 : 2,
         onEvent: handleLlmEvent,
       });
       lastLlmBattleKey = battleKey;
@@ -418,7 +437,11 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   if (llmPresetSelect) {
     llmPresetSelect.onchange = () => {
       refreshLlmCfgFromUi();
-      setLlmStatus(`모델 변경됨: 전략=${llmCfg.plannerModel} (${llmCfg.thinkingLevel}) · 전술보조=${llmCfg.fastModel}`);
+      if (llmCfg.solverOnly) {
+        setLlmStatus('순수 로컬 1599 솔버 모드 (외부 LLM API 호출 없음 · Rust WASM + 5턴 롤아웃)', 'ok');
+      } else {
+        setLlmStatus(`외부 LLM 모델 선택됨: 전략=${llmCfg.plannerModel} (${llmCfg.thinkingLevel}) · 전술보조=${llmCfg.fastModel}`);
+      }
     };
   }
   if (llmPlannerInput) llmPlannerInput.oninput = () => refreshLlmCfgFromUi();
@@ -428,14 +451,12 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
   if (llmCheck) {
     llmCheck.onchange = () => {
       refreshLlmCfgFromUi();
-      if (llmCfg.enabled && !llmCfg.apiKey) {
-        setDrawer('llm');
-        llmKeyInput?.focus();
-        setLlmStatus('Gemini API 키를 입력하고 [연결 테스트]를 누르면 다음 전투 턴부터 LLM 지휘관이 동작합니다.');
+      if (llmCfg.enabled && llmCfg.solverOnly) {
+        write('1599 전술 솔버 켜짐 (순수 로컬 Rust WASM + 5턴 롤아웃 · API 호출 없음)');
       } else if (llmCfg.enabled) {
         write(`LLM 지휘관 켜짐 (${llmCfg.plannerModel} ${llmCfg.thinkingLevel} + Rust 지시탐색·5턴 WASM)`);
       } else {
-        write('LLM 지휘관 꺼짐 (순수 Rust WASM AI로 동작)');
+        write('1599 전술 솔버 꺼짐 (기본 Rust WASM AI로 동작)');
       }
     };
   }
@@ -712,9 +733,13 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       const items = s.itemTable ?? getFallbackItems();
       const lookup = items ? (id: number) => items[id] : undefined;
       const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const useLlm = llmCfg.enabled && llmCfg.apiKey.length > 0;
+      const useTacticalSolver = llmCfg.enabled;
       if (liveEl) {
-        liveEl.textContent = useLlm ? `${s.turn + 1}턴 LLM+50ms 수읽기 중…` : `${s.turn + 1}턴 수읽기 중…`;
+        liveEl.textContent = useTacticalSolver
+          ? llmCfg.solverOnly
+            ? `${s.turn + 1}턴 1599 로컬 솔버 수읽기 중…`
+            : `${s.turn + 1}턴 LLM+50ms 수읽기 중…`
+          : `${s.turn + 1}턴 수읽기 중…`;
         liveEl.classList.add('is-busy');
       }
 
@@ -733,7 +758,7 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
       let chosenActions = directPlan.actions;
       let llmTag = '';
       let llmReasonLine = '';
-      if (useLlm) {
+      if (useTacticalSolver) {
         try {
           await initWasmPlanner();
           const ctx = s.scriptContext;
@@ -750,18 +775,16 @@ export function startBridge(panel: HTMLElement, files: GameFiles, getCi: () => B
           if (llmRes.actions.length > 0) {
             chosenActions = llmRes.actions;
             const tierLbl = llmRes.tier ?? llmRes.source;
-            llmTag = `LLM·${tierLbl}`;
+            llmTag = llmCfg.solverOnly ? `SOLVER·${tierLbl}` : `LLM·${tierLbl}`;
             if (llmRes.reasoning) {
               llmReasonLine = `  [전략] ${llmRes.reasoning.slice(0, 220)}`;
             }
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          setLlmStatus(`[LLM 예외] ${msg} — Rust WASM으로 자동 대체됨`, 'err');
-          llmReasonLine = `  ⚠️ LLM 예외(${msg}) — Rust WASM AI로 안전 대체`;
+          setLlmStatus(`[전술 솔버 예외] ${msg} — Rust WASM으로 자동 대체됨`, 'err');
+          llmReasonLine = `  ⚠️ 전술 솔버 예외(${msg}) — Rust WASM AI로 안전 대체`;
         }
-      } else if (llmCfg.enabled && !llmCfg.apiKey && s.turn === 0) {
-        llmReasonLine = '  [안내] LLM 지휘관이 켜져 있으나 Gemini API 키가 없어 Rust WASM AI로 진행합니다 (LLM 설정 탭에서 입력)';
       }
 
       if (liveEl) liveEl.classList.remove('is-busy');

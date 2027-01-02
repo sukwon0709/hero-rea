@@ -36,7 +36,7 @@ thread_local! {
     static PREV_PLAN_CACHE: RefCell<[Option<CachedTurnPlan>; 2]> = const { RefCell::new([None, None]) };
 }
 
-/// Clean short-horizon tactical leaf evaluator (pure MAIN.EXE physics — zero stale NNUE distortion).
+/// Short-horizon tactical leaf evaluator: exact MAIN.EXE physics + bounded NNUE v2 multi-head value prior.
 #[inline]
 fn eval_leaf(
     node: &RolloutState,
@@ -46,7 +46,16 @@ fn eval_leaf(
     safe_farm_mode: bool,
     boss_rush: bool,
 ) -> f64 {
-    evaluate_rollout(node, inp, ctx, escape_committed, safe_farm_mode, boss_rush)
+    let mut sc = evaluate_rollout(node, inp, ctx, escape_committed, safe_farm_mode, boss_rush);
+    if crate::planner::nnue::IS_TRAINED
+        && !safe_farm_mode
+        && node.won_turn == 0
+        && node.vip_dead_turn == 0
+    {
+        let nv = crate::planner::nnue::evaluate_state_multi(node, inp, ctx);
+        sc += crate::planner::nnue::nnue_leaf_prior(nv);
+    }
+    sc
 }
 
 /// Adaptive closed-loop policy selector for short lookahead turns 2..D.
@@ -270,6 +279,10 @@ struct PlayoutStats {
     exp_sum: f32,
     funnel_exp_sum: f32,
     items_used_sum: u32,
+    nnue_win_sum: f32,
+    nnue_surv_sum: f32,
+    nnue_exp_sum: f32,
+    nnue_cnt: u32,
 }
 
 impl PlayoutStats {
@@ -297,7 +310,19 @@ impl PlayoutStats {
             exp_sum: 0.0,
             funnel_exp_sum: 0.0,
             items_used_sum: 0,
+            nnue_win_sum: 0.0,
+            nnue_surv_sum: 0.0,
+            nnue_exp_sum: 0.0,
+            nnue_cnt: 0,
         }
+    }
+
+    #[inline]
+    fn add_nnue(&mut self, nv: crate::planner::nnue::NnueEval) {
+        self.nnue_win_sum += nv.win_prob;
+        self.nnue_surv_sum += nv.surv_ratio;
+        self.nnue_exp_sum += nv.exp_norm;
+        self.nnue_cnt += 1;
     }
 
     fn add(&mut self, r: &PlayoutResult, full_horizon: usize) {
@@ -776,6 +801,20 @@ fn score_playout_stats(
         mc_sc * 0.50
     };
     sc += tac_contrib;
+
+    // Tier 2B: Learned NNUE v2 Multi-Head Bounded Prior (strictly in [-113k, +113k] -> Z3 Theorem 12):
+    // Guides 0%-win crisis plateaus & close ties toward high-win, high-survival cohesive lines without ever
+    // overriding a strictly higher full-horizon win count or interfering with proven SafeFarm EXP!
+    if st_res.nnue_cnt > 0 && !is_safe_farm && !proven_safe_farm {
+        let nc = st_res.nnue_cnt as f32;
+        let avg_nv = crate::planner::nnue::NnueEval {
+            win_prob: st_res.nnue_win_sum / nc,
+            surv_ratio: st_res.nnue_surv_sum / nc,
+            exp_norm: st_res.nnue_exp_sum / nc,
+        };
+        let scale = if win_rate >= 0.99 { 0.25 } else { 1.0 };
+        sc += crate::planner::nnue::nnue_playout_prior(avg_nv) * scale;
+    }
 
     // Tier 3: Real Full-Battle EXP Growth (drives Lv.99 snowball strictly on proven 100%-win plans!)
     if proven_esc_farm || (exp_win_mode && !exit_has_higher_bonus) {
@@ -4227,22 +4266,34 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     }
 
     // =========================================================================
-    // PASS 2: Unit-Level Coordinate Ascent (adaptive budget — lean on 0%-win plateaus!)
+    // PASS 2: Unit-Level Coordinate Ascent (Pillar 3 Adaptive Crisis Deep Search!)
+    // - Safe/winning turns keep fast lean budget (2 seeds, 1-2 rounds, top 2 finalists).
+    // - Crisis turns (0% wins, VIP death, VIP < 50% HP, or >= 1.5 ally deaths/seed) ESCALATE
+    //   depth, style diversity (top 3 distinct styles), and MC seed count (3 seeds) instead of shrinking!
     // =========================================================================
     let best_p1_wins = finalists.iter().map(|f| f.stats.wins).max().unwrap_or(0);
-    let ca_seeds = [seeds_7[0], seeds_7[1]];
-    let ca_rounds = if best_p1_wins == 0 {
+    let has_escape_option = ctx.escape_reachable && !inp.escape_coords.is_empty();
+    // Trigger Adaptive Combat Crisis Deep Search strictly on non-exit 0%-win crisis plateaus:
+    // NEVER force-inject passive RegroupHeal (already filtered by score_pool!) — only escalate
+    // search depth & MC seeds on score_pool's top approved finalists (fixing the inverted shrink bug!).
+    let is_crisis = best_p1_wins == 0 && !has_escape_option;
+
+    let ca_seeds: &[u32] = if is_crisis { &seeds_7[..3] } else { &seeds_7[..2] };
+    let ca_rounds = if is_crisis {
+        2
+    } else if best_p1_wins == 0 {
         1
     } else if ctx.tracked_ours.len() <= 8 {
         2
     } else {
         1
     };
-    let top_n = if best_p1_wins == 0 && !(ctx.escape_reachable && !inp.escape_coords.is_empty()) {
+    let top_n = if best_p1_wins == 0 && !is_crisis && !has_escape_option {
         finalists.len().min(1)
     } else {
         finalists.len().min(2)
     };
+    let eval_ca_seeds = if is_crisis { 3usize } else { 2usize };
     let mut ca_additions: Vec<PoolCand> = Vec::new();
     for i in 0..top_n {
         let base = &finalists[i];
@@ -4266,7 +4317,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             base.flank_esc,
             is_farm,
             is_br,
-            &ca_seeds,
+            ca_seeds,
             ca_rounds,
             &mut sc_buf,
             &mut ws,
@@ -4274,7 +4325,7 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         );
         if !finalists.iter().any(|f| f.plan == improved) && !ca_additions.iter().any(|f| f.plan == improved) {
             let mut stats = PlayoutStats::new();
-            for &sd in &seeds_7[..2] {
+            for &sd in &seeds_7[..eval_ca_seeds] {
                 let r = run_scheduled_playout(&root, Some(&improved), inp, &ctx, base.schedule, full_horizon, sd, &mut sc_buf, &mut ws, &mut sims_run);
                 stats.add(&r, full_horizon);
             }
@@ -4295,20 +4346,37 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     finalists.extend(ca_additions);
 
     // =========================================================================
-    // PASS 2B: Full-Horizon Depth-1 Multi-Unit Branching on 0%-Win Plateaus!
-    // When ALL Pass 1+2 plans score 0 wins on full playout, branch directly on VIP's 5 diverse
-    // moves PLUS top 1 key non-VIP actor (SpecialWin runner / primary hitter) evaluated by
-    // TRUE full-horizon (up to 50-turn) playouts!
+    // PASS 2B: Full-Horizon Depth-1 Multi-Unit Branching on 0%-Win Crisis Plateaus!
+    // When Pass 1+2 still has 0% wins on full playout:
+    //   - On exit-capable maps, branch [0, Escape] with VIP + primary actor (preserving clean Escape focus).
+    //   - On non-exit combat crisis maps, branch [0, best alternate combat finalist] with up to 3 key actors:
+    //     VIP + primary hitter/SpecialWin runner + primary healer/2nd hitter!
     // =========================================================================
     let best_p2_wins = finalists.iter().map(|f| f.stats.wins).max().unwrap_or(0);
-    if best_p2_wins == 0 && ctx.leader_slot != NONE && !finalists.is_empty() && full_horizon >= 4 {
+    let need_p2b = best_p2_wins == 0;
+    if need_p2b && ctx.leader_slot != NONE && !finalists.is_empty() && full_horizon >= 4 {
         let vip_slot = ctx.leader_slot;
         let mut branch_bases: Vec<usize> = vec![0];
-        if ctx.escape_reachable && !inp.escape_coords.is_empty() {
+        if has_escape_option {
             if let Some(ei) = finalists.iter().position(|f| f.style == PolicyStyle::Escape) {
                 if ei != 0 {
                     branch_bases.push(ei);
                 }
+            }
+        } else if branch_bases.len() < 2 {
+            let base_style = finalists[0].style;
+            if let Some(di) = finalists
+                .iter()
+                .enumerate()
+                .find(|(idx, f)| {
+                    *idx != 0
+                        && f.style != base_style
+                        && f.style != PolicyStyle::RegroupHeal
+                        && f.style != PolicyStyle::SafeFarm
+                })
+                .map(|(idx, _)| idx)
+            {
+                branch_bases.push(di);
             }
         }
         let mut fh_additions: Vec<PoolCand> = Vec::new();
@@ -4319,12 +4387,12 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             let plan_slots: Vec<u8> = base.plan.iter().map(|a| a.slot).collect();
             let maps = build_search_maps(inp, &root.sim, &ctx, base.style, &plan_slots, is_esc, base.flank_esc);
 
-            // Pick VIP + 1 key non-VIP actor (SpecialWin runner, else highest-ATK non-support ally)
-            let mut key_actors: Vec<(u8, usize)> = Vec::with_capacity(2);
+            // Pick VIP + primary hitter/SpecialWin runner (+ primary healer/2nd hitter on non-exit combat crisis!)
+            let mut key_actors: Vec<(u8, usize)> = Vec::with_capacity(3);
             if base.plan.iter().any(|a| a.slot == vip_slot) {
-                key_actors.push((vip_slot, 5));
+                key_actors.push((vip_slot, if is_crisis { 6 } else { 5 }));
             }
-            if let Some(nonvip_key) = base
+            let nonvip_key = base
                 .plan
                 .iter()
                 .map(|a| a.slot)
@@ -4334,9 +4402,26 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
                     let o = root.sim.officer_of(s);
                     let is_sup = o.cls == CLASS_BAND || o.cls == CLASS_SUPPLY;
                     (is_sr as i32) * 100_000 + if is_sup { 0 } else { (o.force as i32) * 100 + o.hp as i32 }
-                })
-            {
-                key_actors.push((nonvip_key, 4));
+                });
+            if let Some(k1) = nonvip_key {
+                key_actors.push((k1, 4));
+            }
+            if is_crisis {
+                let healer_or_second = base
+                    .plan
+                    .iter()
+                    .map(|a| a.slot)
+                    .filter(|&s| s != vip_slot && Some(s) != nonvip_key)
+                    .max_by_key(|&s| {
+                        let o = root.sim.officer_of(s);
+                        let u = &root.sim.units[s as usize];
+                        let is_healer = o.cls == CLASS_SUPPLY || o.cls == CLASS_BAND || o.cls == 15;
+                        let heal_score = if is_healer && u.mp >= 4 { 50_000 + (o.intel as i32) * 100 } else { 0 };
+                        heal_score + (o.force as i32) * 100 + o.hp as i32
+                    });
+                if let Some(k2) = healer_or_second {
+                    key_actors.push((k2, 3));
+                }
             }
 
             let base_alive_avg = (base.stats.vip_alive_turns_sum as f32) / (base.stats.seeds_run.max(1) as f32);
@@ -4435,8 +4520,10 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
             if let Some((_, best_plan, r0)) = best_branch {
                 let mut stats = PlayoutStats::new();
                 stats.add(&r0, full_horizon);
-                let r1 = run_scheduled_playout(&root, Some(&best_plan), inp, &ctx, base.schedule, full_horizon, seeds_7[1], &mut sc_buf, &mut ws, &mut sims_run);
-                stats.add(&r1, full_horizon);
+                for &sd in &seeds_7[1..3] {
+                    let rn = run_scheduled_playout(&root, Some(&best_plan), inp, &ctx, base.schedule, full_horizon, sd, &mut sc_buf, &mut ws, &mut sims_run);
+                    stats.add(&rn, full_horizon);
+                }
                 fh_additions.push(PoolCand {
                     style: base.style,
                     flank_esc: base.flank_esc,
@@ -4502,8 +4589,15 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
         f.v_dead = v_dead;
         f.min_vhp = min_vhp;
         f.exp_g = exp_g;
+        if crate::planner::nnue::IS_TRAINED && f.stats.nnue_cnt == 0 {
+            let post_node = step_full_turn(&root, &f.plan, inp, &ctx, &mut sc_buf, seeds_7[0]);
+            if post_node.won_turn == 0 && post_node.vip_dead_turn == 0 {
+                let nv = crate::planner::nnue::evaluate_state_multi(&post_node, inp, &ctx);
+                f.stats.add_nnue(nv);
+            }
+        }
 
-        // Extend already-run 2 full-battle seeds -> 5 full-battle seeds (ZERO wasted duplicate seeds!)
+        // Extend already-run 2..3 full-battle seeds -> 5 full-battle seeds (ZERO wasted duplicate seeds!)
         let start_s = (f.stats.seeds_run as usize).min(base_playout_seeds);
         for &sd in &seeds_7[start_s..base_playout_seeds] {
             let r = run_scheduled_playout(&root, Some(&f.plan), inp, &ctx, f.schedule, full_horizon, sd, &mut sc_buf, &mut ws, &mut sims_run);
@@ -4512,14 +4606,16 @@ pub fn plan_direct_turn(inp: &PlannerInput) -> PlannerOutput {
     }
     score_pool(&mut finalists);
 
-    // Statistical Tie-Breaker Upgrade: if top 2 finalists are close in wins or VIP is risky, extend top 2 from 5 -> 7 seeds!
+    // Statistical Tie-Breaker Upgrade: if crisis turn, close wins, or risky VIP, extend top 2-3 finalists from 5 -> 7 seeds!
     if finalists.len() >= 2 {
         let close_wins = finalists[0].stats.wins.abs_diff(finalists[1].stats.wins) <= 1;
         let risky_vip = finalists[0].min_vhp < 0.45 || finalists[0].stats.vip_dead > 0;
-        if close_wins || risky_vip {
-            for k in 0..2 {
+        if is_crisis || close_wins || risky_vip {
+            let tie_k = if is_crisis { finalists.len().min(3) } else { 2 };
+            for k in 0..tie_k {
                 let f = &mut finalists[k];
-                for &sd in &seeds_7[base_playout_seeds..] {
+                let start_s = (f.stats.seeds_run as usize).max(base_playout_seeds);
+                for &sd in &seeds_7[start_s..] {
                     let r = run_scheduled_playout(&root, Some(&f.plan), inp, &ctx, f.schedule, full_horizon, sd, &mut sc_buf, &mut ws, &mut sims_run);
                     f.stats.add(&r, full_horizon);
                 }

@@ -936,6 +936,24 @@ mod proptests {
         fn prop_abi_decode_never_panics_on_fuzz_bytes(bytes in prop::collection::vec(any::<u8>(), 0..128)) {
             let _ = decode_planner_input(&bytes);
         }
+
+        #[test]
+        fn prop_nnue_v2_forward_finite_and_bounded(
+            raw in prop::collection::vec(-10.0f32..=10.0f32, 48..=48)
+        ) {
+            use crate::planner::nnue::{evaluate_features_multi, nnue_leaf_prior, nnue_playout_prior, FEAT_DIM, IS_TRAINED};
+            let mut f = [0.0f32; FEAT_DIM];
+            f.copy_from_slice(&raw);
+            let nv = evaluate_features_multi(&f);
+            prop_assert!(IS_TRAINED);
+            prop_assert!(nv.win_prob.is_finite() && nv.win_prob >= 0.0 && nv.win_prob <= 1.0);
+            prop_assert!(nv.surv_ratio.is_finite() && nv.surv_ratio >= 0.0 && nv.surv_ratio <= 1.0);
+            prop_assert!(nv.exp_norm.is_finite() && nv.exp_norm >= 0.0 && nv.exp_norm <= 1.0);
+            let lp = nnue_leaf_prior(nv);
+            let pp = nnue_playout_prior(nv);
+            prop_assert!(lp >= -7_401.0 && lp <= 7_401.0);
+            prop_assert!(pp >= -113_001.0 && pp <= 113_001.0);
+        }
     }
 }
 

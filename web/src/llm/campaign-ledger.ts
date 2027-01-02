@@ -5,6 +5,16 @@
 // receiving only generic per-slot `expWeights` and `priorityOfficers`).
 
 import { CLASS_BAND, CLASS_SUPPLY } from '../engine/battle/types';
+import {
+  MILP_BAND_CONVERSIONS,
+  MILP_BATTLE_PICKS,
+  MILP_LV99_TARGETS,
+  MILP_OVERFLOW_TARGETS,
+  MILP_PROVEN_LV99_COUNT,
+  MILP_SUPPLY_CONVERSIONS,
+} from './milp-schedule';
+
+export { MILP_PROVEN_LV99_COUNT };
 
 export interface LedgerOfficerSnapshot {
   index: number;
@@ -20,48 +30,53 @@ export interface LedgerOfficerSnapshot {
 export const DOOMED_OFFICER_IDS: ReadonlySet<number> = new Set([169, 202]);
 
 /**
- * Locked 15-officer 1599 Core Cohort (verified against BAKDATA.R3 officer indices):
- * - Core Trio (3): 유비(0), 관우(1), 장비(2)
- * - Band MP Battery (3): 미축(64), 마속(30), 관평(127, 여남 고취구 -> Band) [+ 법정(187)/황권(23) 공안 고취구]
- * - Supply Healers (2): 손건(63), 마량(174)
- * - Sorcerers (2): 제갈량(125), 방통(132)
- * - Permanent High-Value Climbers (5): 조운(53), 주창(154), 황권(23), 법정(187), 마대(203)
- * - Bench overflow (if any core member hits Lv.99 early): 위연(126), 왕평(251), 간옹(82), 관순(58), 마초(189)
+ * Z3 MILP Primary 15-Officer Lv.99 Cohort (14 mathematically proven Lv.99 + #15 마대 at Lv.97.7+):
+ *   Core Four: 유비(0), 관우(1), 장비(2), 조운(53)
+ *   Native Supports (+12 EXP): 미축(64), 손건(63), 마속(30), 마량(174)
+ *   MILP Converted Supports (+12 EXP): 관순(58, 여남 고취구->Band), 위연(126, 공안 고취구->Band), 마대(203, 정군산 청랑서->Supply)
+ *   Sorcerer & Early Permanent Climbers: 제갈량(125), 간옹(82), 유벽(247), 번궁(220)
  */
+export const MILP_PRIMARY_15_SET: ReadonlySet<number> = new Set([...MILP_LV99_TARGETS, 203]);
+
+/** Full prioritized cohort (Primary Z3 MILP 15 + secondary iconic Shu backups when primary members are absent/maxed). */
 export const CORE_1599_COHORT_ORDER: readonly number[] = [
-  1,   // 관우 (tightest Ch1-Ch3 schedule before Jingzhou absence!)
-  0,   // 유비 (mandatory VIP)
-  2,   // 장비 (Core Trio)
-  64,  // 미축 (Ch1 native Band, +12 EXP)
-  63,  // 손건 (Ch1 native Supply, +12 EXP)
-  53,  // 조운 (별동대 + 서릉/이릉 불참 -> needs consistent Ch2-Ch3 EXP)
-  127, // 관평 (여남 고취구 -> Band #2, +12 EXP!)
-  125, // 제갈량 (Sorcerer, #30/#33/+8 unconditional)
-  30,  // 마속 (Ch3 native Band, Ch4 main-army sole native Band!)
-  174, // 마량 (Ch3 native Supply, +12 EXP)
-  187, // 법정 (공안 고취구 -> Band #3 or 정군산 청랑서 -> Supply #3!)
-  132, // 방통 (Sorcerer, 별동대)
-  23,  // 황권 (high-INT permanent climber / backup Band)
-  154, // 주창 (high-force Bandit/적병 climber)
-  203, // 마대 (permanent Cav climber, doesn't join 별동대!)
+  ...MILP_LV99_TARGETS,
+  203, // 마대 (정군산 청랑서 -> Supply #3)
+  127, // 관평 (backup Band / Ch2-Ch3)
+  187, // 법정 (양양 청랑서 -> Supply backup)
+  132, // 방통 (Sorcerer backup)
+  154, // 주창 (Bandit backup)
+  23,  // 황권 (high-INT backup)
 ];
 
 export const CORE_1599_COHORT_SET: ReadonlySet<number> = new Set(CORE_1599_COHORT_ORDER);
 
-/** Overflow permanent climbers rotated in immediately once a Core-15 member hits Lv.99. */
-export const OVERFLOW_CLIMBER_IDS: readonly number[] = [126, 251, 82, 58, 189, 243, 33, 37];
+/** Overflow permanent climbers rotated in immediately once a primary cohort member hits Lv.99. */
+export const OVERFLOW_CLIMBER_IDS: readonly number[] = [
+  ...MILP_OVERFLOW_TARGETS.filter((id) => !CORE_1599_COHORT_SET.has(id)),
+  251,
+  189,
+  243,
+  33,
+  37,
+];
 
 /** Officers dispatched to the Ch4 별동대 (lose ~102-150 turns across 양양/신야2/완1/완2). */
 const DETACHMENT_OFFICER_IDS: ReadonlySet<number> = new Set([53, 64, 82, 126, 132, 187, 189]);
 
-/** Preferred recipients of 고취구 (0x02 -> CLASS_BAND) in priority order (never Core Trio or doomed officers). */
-export const BAND_CONVERSION_ORDER: readonly number[] = [127, 187, 23, 82, 58];
+/** Preferred recipients of 고취구 (0x02 -> CLASS_BAND): Z3 MILP optimal [관순 58, 위연 126] -> fallbacks [관평 127, 법정 187, 간옹 82]. */
+export const BAND_CONVERSION_ORDER: readonly number[] = [...MILP_BAND_CONVERSIONS, 127, 187, 23, 82];
 
-/** Preferred recipients of 청랑서 (0x01 -> CLASS_SUPPLY) in priority order. */
-export const SUPPLY_CONVERSION_ORDER: readonly number[] = [187, 203, 23, 251, 58];
+/** Preferred recipients of 청랑서 (0x01 -> CLASS_SUPPLY): Z3 MILP optimal [마대 203, 법정 187] -> fallbacks [황권 23, 왕평 251, 관순 58]. */
+export const SUPPLY_CONVERSION_ORDER: readonly number[] = [...MILP_SUPPLY_CONVERSIONS, 23, 251, 58];
 
 /** Preferred recipients of 돈갑천서 (0x00 -> Sorcerer cls=15) once 제갈량 is high level. */
 export const SORCERER_CONVERSION_ORDER: readonly number[] = [23, 187, 82, 58];
+
+/** Returns the Z3 MILP scheduled non-fixed priority picks for a given 1-based battle index. */
+export function getMilpBattlePicks(battleIdx: number): ReadonlySet<number> {
+  return new Set(MILP_BATTLE_PICKS[battleIdx] ?? []);
+}
 
 /** True when an officer is effectively maxed (Lv.99, or intel=94 lv>=98 integer-cap guard). */
 export function isOfficerMaxed(o: Pick<LedgerOfficerSnapshot, 'level' | 'intelligence'>): boolean {
@@ -230,32 +245,42 @@ export function selectLedgerFormation(
   const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.cls === CLASS_BAND).length;
   const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.cls === CLASS_SUPPLY).length;
   // 1599 optimal Band/Supply counts by deployment size:
-  //   - <=9 slots: 1 Band, 1 Supply (preserve strong combat frontline on Ch1-Ch3 assault maps!)
-  //   - 10..11 slots: 2 Bands, 1 Supply (Dual-Band MP loop + 7..8 combat fighters)
-  //   - >=12 slots: up to 3 Bands, 2 Supplies once supports are combat-ready (never benching Lv.35+ tanks for Lv.18 supports!)
-  const maxBands = totalSlots >= 12 ? 3 : totalSlots >= 9 ? 2 : 1;
-  const maxSupplies = totalSlots >= 12 ? 2 : 1;
+  //   - <=7 slots: 1 Band, 1 Supply (preserve strong combat frontline on small assault maps)
+  //   - 8..10 slots: up to 2 Bands, 1 Supply (2nd Band only once Lv.24+ AoE-ready!)
+  //   - >=11 slots: up to 3 Bands, 2 Supplies (continuous +12 EXP/turn Core-15 support ladder!)
+  const maxBands = totalSlots >= 11 ? 3 : totalSlots >= 8 ? 2 : 1;
+  const maxSupplies = totalSlots >= 11 ? 2 : 1;
 
   const topFighterLv =
     pool
       .filter((o) => o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY && !DOOMED_OFFICER_IDS.has(o.index) && !isOfficerMaxed(o))
       .map((o) => o.level)
       .sort((a, b) => b - a)[0] ?? 1;
-  // 2nd Supply deploys only once combat-ready (within 15 levels of top fighters);
-  // 3rd Band deploys at Lv.40+ & combat-ready (keeps Dual-Band MP battery intact in Ch2-Ch3!).
-  const extraSupMinLv = Math.max(chapter >= 3 ? 45 : 24, topFighterLv - 10);
-  const extraBandMinLv = Math.max(40, topFighterLv - 15);
-  const cohortCombatReadyLv = Math.max(18, chapter * 10);
+  // Core-15 2nd/3rd Bands & 2nd Supply deploy once Lv.24+ (#30/#33 unlocked & durable) on <=11-slot maps,
+  // or Lv.20+ on >=12-slot large maps — independent of topFighterLv so Core Trio never locks them out!
+  const extraCoreSupMinLv = totalSlots >= 12 ? 20 : 24;
+  const extraCoreBandMinLv = totalSlots >= 12 ? 20 : 24;
+  const extraNonCoreSupMinLv = Math.max(chapter >= 3 ? 42 : 24, topFighterLv - 12);
+  const extraNonCoreBandMinLv = Math.max(38, topFighterLv - 14);
+  const cohortCombatReadyLv = Math.min(Math.max(14, chapter * 9), Math.max(14, topFighterLv - 22));
+  const cohortCatchupLv = Math.max(12, topFighterLv - 28);
+  const milpPicks = getMilpBattlePicks(battleIdx);
 
   const fighterScore = (o: LedgerOfficerSnapshot, e: OfficerLedgerEntry): number => {
+    // Decisive Core-15 + Z3 MILP deployment lock: prevents brand-new Ch4 non-cohort joiners (Lv.48-55) from
+    // displacing combat-ready MILP/Core-15 climbers (Lv.35-46) until they actually hit Lv.99!
+    const isPrimaryMilp = MILP_PRIMARY_15_SET.has(o.index);
+    const isScheduledNow = milpPicks.has(o.index);
     const cohortBoost =
       !e.inCohort
         ? 0
         : o.index <= 2 || o.cls === 15
-          ? 70
+          ? 300
           : o.level >= cohortCombatReadyLv
-            ? 45
-            : 18;
+            ? 260 + (isPrimaryMilp ? 75 : 0) + (isScheduledNow ? 45 : 0)
+            : o.level >= cohortCatchupLv
+              ? 120 + (isPrimaryMilp ? 35 : 0) + (isScheduledNow ? 25 : 0)
+              : 18;
     return (
       o.level * 2.5 +
       (o.level >= 35 ? (o.level - 34) * 3.0 : 0) +
@@ -327,13 +352,15 @@ export function selectLedgerFormation(
   };
 
   take(trioUnmaxed, trioUnmaxed.length);
-  // Primary Band/Supply core (up to 2 Bands + 1 Supply); 2nd Supply & 3rd Band deploy once combat-ready!
-  const baseBandCap = Math.max(0, Math.min(2, maxBands) - fixedBands);
-  const extraBandCap = Math.max(0, maxBands - Math.max(2, fixedBands));
+  // Primary Band/Supply core (1 Band + 1 Supply unconditionally); 2nd/3rd Bands & 2nd Supply deploy once combat-ready!
+  const baseBandCap = Math.max(0, 1 - fixedBands);
+  const extraBandCap = Math.max(0, maxBands - Math.max(1, fixedBands));
   take(bandCandidates, baseBandCap);
   if (extraBandCap > 0) {
     take(
-      bandCandidates.filter((o) => o.level >= extraBandMinLv),
+      bandCandidates.filter((o) =>
+        o.level >= (CORE_1599_COHORT_SET.has(o.index) ? extraCoreBandMinLv : extraNonCoreBandMinLv),
+      ),
       extraBandCap,
     );
   }
@@ -342,7 +369,9 @@ export function selectLedgerFormation(
   take(suppliesUnmaxed, baseSupCap);
   if (extraSupCap > 0) {
     take(
-      suppliesUnmaxed.filter((o) => o.level >= extraSupMinLv),
+      suppliesUnmaxed.filter((o) =>
+        o.level >= (CORE_1599_COHORT_SET.has(o.index) ? extraCoreSupMinLv : extraNonCoreSupMinLv),
+      ),
       extraSupCap,
     );
   }
@@ -423,12 +452,12 @@ export function selectWave1Cohort(
     .filter((o) => o.cls === 15)
     .sort((a, b) => b.level - a.level || (CORE_1599_COHORT_SET.has(b.index) ? 1 : 0) - (CORE_1599_COHORT_SET.has(a.index) ? 1 : 0) || b.exp - a.exp || a.index - b.index);
   for (const sr of sorcs.slice(0, 1)) add(sr.index);
-  // 5) Fill remaining slots with highest-level unmaxed climbers (preserving frontline combat weight!)
+  // 5) Fill remaining slots with Core-15 unmaxed climbers first before non-cohort overflow
   const rem = unmaxed
     .filter((o) => !out.has(o.index))
     .sort((a, b) => {
-      const sa = a.level * 2.5 + (CORE_1599_COHORT_SET.has(a.index) ? 20 : 0) + (a.level >= 50 ? (a.level - 49) * 4 : 0);
-      const sb = b.level * 2.5 + (CORE_1599_COHORT_SET.has(b.index) ? 20 : 0) + (b.level >= 50 ? (b.level - 49) * 4 : 0);
+      const sa = a.level * 2.5 + (CORE_1599_COHORT_SET.has(a.index) ? 200 : 0) + (a.level >= 50 ? (a.level - 49) * 4 : 0);
+      const sb = b.level * 2.5 + (CORE_1599_COHORT_SET.has(b.index) ? 200 : 0) + (b.level >= 50 ? (b.level - 49) * 4 : 0);
       if (Math.abs(sb - sa) > 0.5) return sb - sa;
       return b.level - a.level || b.exp - a.exp || a.index - b.index;
     });

@@ -599,7 +599,7 @@ export function planDirectTurnWasm(
   }
 }
 
-/** Extracts exact 32-dim NNUE feature vector from Rust/WASM for Phase 3 self-play training. */
+/** Extracts exact 48-dim NNUE v2 feature vector from Rust/WASM for multi-head self-play training. */
 export function extractNnueFeaturesWasm(
   bs: BattleState,
   mapTerrain: Uint8Array | null,
@@ -608,7 +608,7 @@ export function extractNnueFeaturesWasm(
   const exp = getWasmPlannerSync();
   if (!exp) return null;
   const { bytes } = encodePlannerInput(bs, mapTerrain, options);
-  const outCap = 32 * 4;
+  const outCap = 48 * 4;
   const inPtr = exp.alloc(bytes.length);
   const outPtr = exp.alloc(outCap);
   try {

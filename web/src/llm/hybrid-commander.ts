@@ -106,6 +106,8 @@ export interface LlmLiveEvent {
 }
 
 export interface LlmHybridOptions {
+  /** When true (default in pure local solver mode), NEVER reads GEMINI_API_KEY or makes any LLM API calls. */
+  solverOnly?: boolean;
   apiKey?: string;
   plannerModel?: string;
   turnModel?: string;
@@ -2426,15 +2428,16 @@ RULES FOR YOUR JSON OUTPUT:
 - Every proposed turn is verified by our exact 5-seed Rust WASM simulator BEFORE execution; if the verifier rejects a plan, fix EVERY reported threat immediately (or set "use_rust_plan": true if Rust's baseline is safer).`;
 
 export function createLlmHybridCommander(opts: LlmHybridOptions = {}) {
-  const envKey = typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : undefined;
-  const apiKey = opts.apiKey ?? envKey ?? '';
-  const plannerModel = opts.plannerModel ?? 'gemini-4-neon';
-  const turnModel = opts.turnModel ?? 'gemini-4-neon';
-  const fastModel = opts.fastModel ?? plannerModel;
-  const adaptive = Boolean(opts.adaptive);
+  const solverOnly = Boolean(opts.solverOnly);
+  const envKey = !solverOnly && typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : undefined;
+  const apiKey = solverOnly ? '' : (opts.apiKey ?? envKey ?? '');
+  const plannerModel = solverOnly ? 'local-solver' : (opts.plannerModel ?? 'gemini-2.5-flash');
+  const turnModel = solverOnly ? 'local-solver' : (opts.turnModel ?? plannerModel);
+  const fastModel = solverOnly ? 'local-solver' : (opts.fastModel ?? plannerModel);
+  const adaptive = solverOnly ? true : Boolean(opts.adaptive);
   const plannerThinkingLevel = opts.plannerThinkingLevel ?? (adaptive ? 'LOW' : 'HIGH');
   const turnThinkingLevel = opts.turnThinkingLevel ?? 'HIGH';
-  const maxRetries = opts.maxRetries ?? (adaptive ? 1 : 2);
+  const maxRetries = solverOnly ? 0 : (opts.maxRetries ?? (adaptive ? 1 : 2));
   const verbose = Boolean(opts.verbose);
   const cache = opts.cache;
   const onEvent = opts.onEvent;
