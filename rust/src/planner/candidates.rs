@@ -4285,7 +4285,7 @@ pub fn generate_unit_candidates(
                                     false
                                 }
                             });
-                        if exit_wins_now && !a_vip {
+                        if (exit_wins_now || (is_escape && can_exit && !hold_exit_soft)) && !a_vip {
                             continue;
                         }
                         let a_on_rec = if aslot == slot {

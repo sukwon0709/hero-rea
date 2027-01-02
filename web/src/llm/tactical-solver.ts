@@ -548,10 +548,11 @@ export function isChargingBossDangerous(
   if (bs.enemies.length >= 3) {
     const vipU = bs.ours.find((u) => u.slot === bs.leader);
     const vipHpPct = vipU ? (vipU.troops * 100) / Math.max(1, vipU.maxTroops) : avgHpPct;
+    const hasConvChest = Boolean(intel?.treasures?.some((t) => t.itemIds.some((id) => id <= 2)));
     const bossThreatCap = hasHealer ? Math.max(460, refAllyHp * 0.74) : Math.max(410, refAllyHp * 0.65);
     let mitigatedNonLethal = false;
     const notSwarmed = chargingFoes <= bs.ours.length + (bs.ours.length >= 8 ? 4 : 2);
-    if (bo.level >= 25 && bs.ours.length >= 6 && hasHealer && avgHpPct >= 76 && vipHpPct >= 68 && notSwarmed) {
+    if (bo.level >= 25 && bs.ours.length >= 6 && hasHealer && avgHpPct >= 75 && vipHpPct >= 68 && notSwarmed) {
       const dmgs = bs.ours.map((u) => {
         const au = ai.units[u.slot];
         const ao = ai.officers[au.officer];
@@ -567,16 +568,22 @@ export function isChargingBossDangerous(
       });
       dmgs.sort((a, b) => a - b);
       const medianDmg = dmgs[Math.floor(dmgs.length / 2)] ?? bossAtk;
-      const dmgRatioCap = chargingFoes <= 5 && bs.ours.length >= 8 && avgHpPct >= 78 && vipHpPct >= 75 ? 0.54 : 0.45;
-      mitigatedNonLethal = medianDmg < refAllyHp * dmgRatioCap && minAllyHpPct >= 46;
+      const dmgRatioCap =
+        bs.ours.length >= 7 && avgHpPct >= 75 && vipHpPct >= 70 && chargingFoes <= bs.ours.length + 2
+          ? 0.56
+          : chargingFoes <= 5 && bs.ours.length >= 8 && avgHpPct >= 78 && vipHpPct >= 75
+            ? 0.54
+            : 0.45;
+      const minHpFloor = bs.ours.length >= 7 && avgHpPct >= 75 && vipHpPct >= 70 ? 35 : 46;
+      mitigatedNonLethal = medianDmg < refAllyHp * dmgRatioCap && minAllyHpPct >= minHpFloor;
     }
     const healthyFullSquad =
       bs.ours.length >= 5 &&
       chargingFoes < Math.max(14, Math.ceil(bs.ours.length * 1.6)) &&
-      avgHpPct >= 76 &&
+      avgHpPct >= 75 &&
       vipHpPct >= 66 &&
-      (bossAtk < bossThreatCap || mitigatedNonLethal) &&
-      (minDist > bossMov + 1 || (hasHealer && avgHpPct >= 80 && minAllyHpPct >= 45));
+      (bossAtk < bossThreatCap || mitigatedNonLethal || (hasConvChest && hasHealer && avgHpPct >= 74 && vipHpPct >= 70 && chargingFoes <= bs.ours.length + 2)) &&
+      (minDist > bossMov + 1 || (hasHealer && avgHpPct >= 76 && minAllyHpPct >= 35));
     const dominatingNonLethal =
       healthyFullSquad ||
       (bs.ours.length >= 4 &&
@@ -732,8 +739,17 @@ export function buildDefaultDirective(
       : null;
 
   const hasExits = (intel?.exits?.length ?? 0) > 0 || exitBonus > combatBonus;
-  const winMethod: StrategicDirective['winMethod'] =
-    exitBonus > combatBonus && hasExits
+  // Immediate Turn-0 exit-survival pivot (mirrors evaluateDirectiveTransition's depletedExitPivot!):
+  // When <=6 allies start surrounded by >=15 enemies on a rout-or-exit battle, break out immediately on Turn 0!
+  const t0SurroundedExitCrisis = Boolean(
+    hasExits &&
+      intel?.routVictoryOnly &&
+      bs.ours.length <= 6 &&
+      bs.enemies.length >= Math.max(15, Math.ceil(bs.ours.length * 2.5)),
+  );
+  const winMethod: StrategicDirective['winMethod'] = t0SurroundedExitCrisis
+    ? 'exit'
+    : exitBonus > combatBonus && hasExits
       ? 'exit'
       : endingEvent && duelActorSlot !== null && duelTargetSlot !== null
         ? 'duel'
@@ -750,16 +766,19 @@ export function buildDefaultDirective(
     bossSlot !== NONE && !intel?.routVictoryOnly && !chargingBossThreat ? [bossSlot] : [];
 
   return {
-    phase: focusTargets.length > 0 ? 'CLEAR_THREATS' : 'CLOSEOUT',
-    summary: 'Default two-phase clear & maximize Lv.99 EXP directive',
+    phase: t0SurroundedExitCrisis || focusTargets.length === 0 ? 'CLOSEOUT' : 'CLEAR_THREATS',
+    summary: t0SurroundedExitCrisis
+      ? `Turn-0 surrounded exit survival pivot (${bs.ours.length} vs ${bs.enemies.length})`
+      : 'Default two-phase clear & maximize Lv.99 EXP directive',
     focusTargets,
     keepAliveSlots,
     sandbagSlot: null,
     sandbagRecTile: null,
     killPrioritySlots,
     forbidEarlyEnd:
-      (hasExits && effLimit - bs.turn >= 5) ||
-      (!intel?.routVictoryOnly && !chargingBossThreat && (winMethod === 'exit' || effLimit - bs.turn >= 5)),
+      !t0SurroundedExitCrisis &&
+      ((hasExits && effLimit - bs.turn >= 5) ||
+        (!intel?.routVictoryOnly && !chargingBossThreat && (winMethod === 'exit' || effLimit - bs.turn >= 5))),
     allowAmbush: false,
     collectTreasures: true,
     saveConsumables: true,
@@ -2347,6 +2366,8 @@ export interface FreeCastUpgradeOpts {
   forbidConfuseSlots?: ReadonlySet<number>;
   zeroWeightSlots?: ReadonlySet<number>;
   slotExpWeights?: ReadonlyMap<number, number>;
+  /** Slots whose destination tiles must NOT be altered by Band docking or 0-threat Move-to-Cast (e.g. switch/exit runners). */
+  skipMoveSlots?: ReadonlySet<number>;
 }
 
 function hasBlockingOrderOnAi(ai: AiState, seq: readonly DirectAction[]): boolean {
@@ -2842,6 +2863,7 @@ export function upgradePlanFreeCasts(
   const protectedSlots = opts.protectedSlots ?? new Set<number>();
   const exitSet = opts.exitSet ?? new Set<number>();
   const blockedTileSet = opts.blockedTileSet ?? new Set<number>();
+  const skipMoveSlots = opts.skipMoveSlots ?? new Set<number>();
   const reservedTileKey = opts.reservedTileKey ?? -1;
 
   // Phase 0: Lossless MP-Economy Sanitizer on existing support casts
@@ -2963,6 +2985,7 @@ export function upgradePlanFreeCasts(
           return sc;
         };
         for (const b of bandEntries) {
+          if (skipMoveSlots.has(b.slot)) continue;
           const bIsRelocAoe = isRelocatableAoeCast(b);
           if (b.kind !== DirectKind.Wait && !bIsRelocAoe) continue;
           const bIdx = work.indexOf(b);
@@ -3021,6 +3044,7 @@ export function upgradePlanFreeCasts(
           ? work
               .map((a, idx) => ({ a, idx, isRelocAoe: isRelocatableAoeCast(a) }))
               .filter(({ a, isRelocAoe }) => {
+                if (skipMoveSlots.has(a.slot)) return false;
                 if (a.kind !== DirectKind.Wait && !isRelocAoe) return false;
                 const u = ai.units[a.slot];
                 if (!u || u.status !== Status.Field) return false;
@@ -3679,7 +3703,7 @@ export function upgradePlanFreeCasts(
     // Safe 0-Threat Move-to-Cast: if no in-place cheap cast (#21/#24/#18/#15/#19/#27) is in range,
     // step onto a strictly 0-threat reachable tile (within d<=4 of planned dest) in 3x3 (or 5x5 for #19/#16/#22/#25)
     // of a scratched ally or eligible enemy!
-    if (chosenTid < 0 && runMoveToCast && reachGrid) {
+    if (chosenTid < 0 && runMoveToCast && !skipMoveSlots.has(act.slot) && reachGrid) {
       const allowExtAlly5 = isBandOrSup || u.mp >= 24;
       const wantsAllyHeal3 = canSpendMp(21) || canSpendMp(24) || canSpendMp(27);
       const wantsAllyHeal5 = allowExtAlly5 && (canSpendMp(22) || canSpendMp(25));
@@ -3771,18 +3795,22 @@ export function upgradePlanFreeCasts(
     // - When linked orthogonally to 1-2 Bands (adjBandMp = sum(floor(lv/10)+1) MP/turn!) -> fire continuously
     //   using exact net MP drain so Dual/Triple-Band batteries cast #30/#33 every single turn without running dry!
     // - When SOLO (0 MP regen) during early CLEAR_THREATS -> protect 3.0 EXP/MP #21 & 2.0 EXP/MP #24 heals
-    //   and only burn provable surplus MP above remTurnsOpt * cheapRate (up to 80% maxMp floor)!
+    //   and conserve MP when another friendly Band exists on the field so solo Bands/Supplies dock before draining!
     if (chosenTid < 0) {
       let adjBandCount = 0;
       let adjBandMp = 0;
+      let hasOtherBandOnField = false;
       for (const w of work) {
         if (w.slot === act.slot) continue;
         const wu = ai.units[w.slot];
         if (!wu || wu.status !== Status.Field) continue;
         const wo = ai.officers[wu.officer];
-        if (wo?.cls === CLASS_BAND && Math.abs(w.destX - tx) + Math.abs(w.destY - ty) === 1) {
-          adjBandCount++;
-          adjBandMp += Math.floor(wo.level / 10) + 1;
+        if (wo?.cls === CLASS_BAND) {
+          hasOtherBandOnField = true;
+          if (Math.abs(w.destX - tx) + Math.abs(w.destY - ty) === 1) {
+            adjBandCount++;
+            adjBandMp += Math.floor(wo.level / 10) + 1;
+          }
         }
       }
       const adjOtherBand = adjBandCount > 0;
@@ -3801,14 +3829,20 @@ export function upgradePlanFreeCasts(
           if (adjBandMp >= 4) return u.mp >= cost;
           if (adjBandMp > 0 && u.mp + adjBandMp >= capMp) return u.mp >= cost + 4;
           const drain = Math.max(0, 4 - adjBandMp);
-          const soloRes = Math.min(12, remTurnsOpt * drain + 4) + (preserveHealMp ? 4 : 0);
+          const linkupReserve =
+            adjBandMp === 0 && hasOtherBandOnField && remTurnsOpt > 12 ? Math.min(36, Math.floor(capMp * 0.4)) : 0;
+          const soloRes = Math.max(linkupReserve, Math.min(12, remTurnsOpt * drain + 4)) + (preserveHealMp ? 4 : 0);
           return u.mp >= cost + soloRes;
         }
         if (o.cls === CLASS_SUPPLY) {
           if (adjBandMp >= 6) return u.mp >= cost;
           if (adjBandMp > 0 && u.mp + adjBandMp >= capMp) return u.mp >= cost + 6;
           const drain = Math.max(0, 6 - adjBandMp);
-          const res = Math.min(Math.floor(capMp * 0.32), remTurnsOpt * drain + 6) + (preserveHealMp ? 6 : 0);
+          const linkupReserve =
+            adjBandMp === 0 && hasOtherBandOnField && remTurnsOpt > 12 ? Math.min(40, Math.floor(capMp * 0.42)) : 0;
+          const res =
+            Math.max(linkupReserve, Math.min(Math.floor(capMp * 0.32), remTurnsOpt * drain + 6)) +
+            (preserveHealMp ? 6 : 0);
           return u.mp >= cost + res;
         }
         return u.mp >= cost + (adjOtherBand ? 0 : preserveHealMp ? 16 : 8);
@@ -3874,7 +3908,7 @@ export function upgradePlanFreeCasts(
 
     let chosenBookIdx = -1;
     let chosenBookTarget = NONE;
-    if (chosenTid < 0 && hasTacticBook) {
+    const findBookAt = (cx: number, cy: number): { idx: number; target: number } | null => {
       for (let idx = 0; idx < o.items.length; idx++) {
         const iid = o.items[idx];
         const btid =
@@ -3896,16 +3930,65 @@ export function upgradePlanFreeCasts(
           if (!tacticTerrainOk(elem, terrainAt(sim, eu.x, eu.y))) continue;
           const distOk =
             pw === 0
-              ? Math.max(Math.abs(tx - eu.x), Math.abs(ty - eu.y)) <= 1
-              : Math.abs(tx - eu.x) + Math.abs(ty - eu.y) <= 2;
+              ? Math.max(Math.abs(cx - eu.x), Math.abs(cy - eu.y)) <= 1
+              : Math.abs(cx - eu.x) + Math.abs(cy - eu.y) <= 2;
           if (!distOk) continue;
           const eo = sim.officers[eu.officer];
           if (protectedSlots.has(es) && eo.hp <= 260) continue;
-          chosenBookIdx = idx;
-          chosenBookTarget = es;
+          return { idx, target: es };
+        }
+      }
+      return null;
+    };
+    if (chosenTid < 0 && hasTacticBook) {
+      const inPlaceBook = findBookAt(tx, ty);
+      if (inPlaceBook) {
+        chosenBookIdx = inPlaceBook.idx;
+        chosenBookTarget = inPlaceBook.target;
+      } else if (runMoveToCast && !skipMoveSlots.has(act.slot) && reachGrid) {
+        // Safe 0-threat step (within d<=4) to fire an owned tactic book (+4 EXP) instead of sitting idle at Wait!
+        const candKeys = new Set<number>();
+        const candTiles: { x: number; y: number; dOrig: number }[] = [];
+        for (let es = PLAYER_SLOTS; es < UNIT_SLOTS; es++) {
+          const eu = sim.units[es];
+          if (!eu || eu.status !== Status.Field) continue;
+          if (skipPassiveEnemies && eu.mode === 2) continue;
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const nx = eu.x + dx;
+              const ny = eu.y + dy;
+              if (nx < 0 || ny < 0 || nx >= sim.width || ny >= sim.height) continue;
+              const nk = ny * sim.width + nx;
+              if (candKeys.has(nk)) continue;
+              candKeys.add(nk);
+              if (nx === tx && ny === ty) continue;
+              const dOrig = Math.abs(nx - tx) + Math.abs(ny - ty);
+              if (dOrig > 4) continue;
+              if (reachGrid[nk] === NONE) continue;
+              if (destMap.has(nk) || exitSet.has(nk) || blockedTileSet.has(nk) || nk === reservedTileKey) continue;
+              const occ = unitAt(sim, nx, ny);
+              if (occ !== NONE && occ !== act.slot) continue;
+              if (!isZeroThreatTile(nx, ny)) continue;
+              candTiles.push({ x: nx, y: ny, dOrig });
+            }
+          }
+        }
+        candTiles.sort((a, b) => a.dOrig - b.dOrig);
+        for (const ct of candTiles) {
+          const found = findBookAt(ct.x, ct.y);
+          if (!found) continue;
+          const trial = work.map((w, idx) => (idx === i ? { ...w, destX: ct.x, destY: ct.y } : w));
+          if (hasBlockingOrderOnAi(ai, trial)) continue;
+          const oldK = ty * sim.width + tx;
+          destMap.delete(oldK);
+          destMap.set(ct.y * sim.width + ct.x, act.slot);
+          tx = ct.x;
+          ty = ct.y;
+          chosenBookIdx = found.idx;
+          chosenBookTarget = found.target;
+          bandSnaps++;
           break;
         }
-        if (chosenBookIdx >= 0) break;
       }
     }
 
@@ -3999,6 +4082,16 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   const prioOffSet = new Set<number>(priorityOfficers ?? []);
   const treasureSet = new Set<number>(unvisitedTreasures.map(([x, y]) => y * ai.width + x));
   const exitSet = new Set<number>(exitCoords.map(([x, y]) => y * ai.width + x));
+  const conversionChestCoords: [number, number][] = [];
+  const conversionTreasureSet = new Set<number>();
+  for (const tr of intel?.treasures ?? []) {
+    if (!tr.itemIds.some((id) => id <= 2)) continue;
+    const k = tr.y1 * ai.width + tr.x1;
+    if (treasureSet.has(k)) {
+      conversionTreasureSet.add(k);
+      conversionChestCoords.push([tr.x1, tr.y1]);
+    }
+  }
 
   // Count actively charging enemies & compute cohesive squad anchor around VIP / army centroid
   const activeChargingFoes = bs.enemies.filter((e) => {
@@ -4006,6 +4099,42 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     return eu && eu.status === Status.Field && (eu.mode === 0 || eu.mode === 1);
   }).length;
   const vipUnit = ai.units[vipSlot]?.status === Status.Field ? ai.units[vipSlot] : null;
+  const squadAvgHpPctNow =
+    bs.ours.length > 0
+      ? bs.ours.reduce((sum, u) => sum + (u.troops * 100) / Math.max(1, u.maxTroops), 0) / bs.ours.length
+      : 100;
+  const vipHpPctNow = vipUnit
+    ? (ai.officers[vipUnit.officer].hp * 100) / Math.max(1, maxHp(ai.officers[vipUnit.officer]))
+    : squadAvgHpPctNow;
+  // Assign 1 fast safe runner to loot uncollected class-conversion manuals (고취구/청랑서/기병서) before battle ends!
+  let convChestRunnerSlot = NONE;
+  if (
+    directive.collectTreasures &&
+    conversionChestCoords.length > 0 &&
+    !isCloseout &&
+    squadAvgHpPctNow >= 70 &&
+    vipHpPctNow >= 68
+  ) {
+    let bestRunner = NONE;
+    let bestEta = 1e9;
+    for (const s of activeSlots) {
+      const au = ai.units[s];
+      if (!au || au.status !== Status.Field) continue;
+      const ao = ai.officers[au.officer];
+      if (!ao || ao.cls === CLASS_BAND || ao.cls === CLASS_SUPPLY) continue;
+      const hpPct = (ao.hp * 100) / Math.max(1, maxHp(ao));
+      if (hpPct < 65) continue;
+      const mov = Math.max(3, movePoints(ao, ai.items));
+      if (s === vipSlot && (mov < 7 || vipHpPctNow < 82 || activeChargingFoes > 6)) continue;
+      const minD = Math.min(...conversionChestCoords.map(([cx, cy]) => manhattan(au.x, au.y, cx, cy)));
+      const eta = minD / mov + (s === vipSlot ? 1.5 : 0);
+      if (eta < bestEta) {
+        bestEta = eta;
+        bestRunner = s;
+      }
+    }
+    convChestRunnerSlot = bestRunner;
+  }
   const vipExitMpAtStart =
     vipUnit && exitCoords.length > 0
       ? computeExitMp(ai, vipUnit.x, vipUnit.y, ai.officers[vipUnit.officer].cls, exitCoords)
@@ -4398,6 +4527,18 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
   // endsBattle mapSwitches AND any MAP_CHIP gate/drawbridge switches blocking the victory objective,
   // assigning fastest terrain-capable runners hardest-first while routing around switch-expiring ambushes!)
   const activeVictorySwitches = (intel?.mapSwitches ?? []).filter((sw) => sw.endsBattle);
+  // When only 1 battle-ending victory switch remains and our healthy squad has ample clock or an uncollected
+  // class-conversion chest (e.g. 고취구), defer stepping onto that final switch until CLOSEOUT / remTurns<=10 / HP dip!
+  const deferFinalVictorySwitch =
+    activeVictorySwitches.length === 1 &&
+    directive.forbidEarlyEnd &&
+    !isCloseout &&
+    remTurns > 10 &&
+    bs.ours.length >= 5 &&
+    squadAvgHpPctNow >= 75 &&
+    vipHpPctNow >= 70 &&
+    (conversionTreasureSet.size > 0 || (bs.enemies.length >= 3 && remTurns >= 14));
+  const runnableVictorySwitches = deferFinalVictorySwitch ? [] : activeVictorySwitches;
   const vipUnitNow = ai.units[vipSlot]?.status === Status.Field ? ai.units[vipSlot] : null;
   const exitCurrentlyUnreachable = Boolean(
     exitCoords.length > 0 &&
@@ -4422,7 +4563,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         (bs.enemies.length <= 14 || remTurns <= 16) &&
         (sw.mapChips?.some((mc) => moveCost(0, terrainAt(ai, mc.x, mc.y)) >= 0xff) ?? false)),
   );
-  const activeObjectiveSwitches = [...activeVictorySwitches, ...activeGateSwitches];
+  const activeObjectiveSwitches = [...runnableVictorySwitches, ...activeGateSwitches];
   const victorySwitchSet = new Set<number>();
   const expiringAmbushRects =
     activeVictorySwitches.length > 0
@@ -5435,20 +5576,27 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         directive.winMethod === 'exit' &&
         exitCoords.length > 0 &&
         (slot === vipSlot || bs.enemies.length >= bs.ours.length * 2);
+      const useConvChestTarget =
+        directive.collectTreasures &&
+        slot === convChestRunnerSlot &&
+        conversionChestCoords.length > 0 &&
+        mode !== 'closeout';
       const targetCache = useExitEscortTarget
         ? distCacheExit
         : useBossClockTarget
           ? distCacheBoss
-          : directive.collectTreasures && mode === 'farm' && unvisitedTreasures.length > 0
+          : useConvChestTarget || (directive.collectTreasures && mode === 'farm' && unvisitedTreasures.length > 0)
             ? distCacheTreas
             : distCacheFocus;
       const targetGoals = useExitEscortTarget
         ? exitCoords
         : useBossClockTarget
           ? bossAdjCoords
-          : directive.collectTreasures && mode === 'farm' && unvisitedTreasures.length > 0
-            ? unvisitedTreasures
-            : focusCoords;
+          : useConvChestTarget
+            ? conversionChestCoords
+            : directive.collectTreasures && mode === 'farm' && unvisitedTreasures.length > 0
+              ? unvisitedTreasures
+              : focusCoords;
 
       const isFragileOrSupport =
         slot === vipSlot ||
@@ -8705,7 +8853,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           ? sanRust.actions
           : kf0.actions;
     pushSwitchPlans();
-    if (!isOutnumberedSurviveVictory) {
+    if (!isOutnumberedSurviveVictory && !(bs.enemies.length >= 10 && activeChargingFoes <= 1)) {
       const clearBattPlan = buildClearBatteryPlan(clearBattBase);
       if (clearBattPlan) rawCandidates.push(clearBattPlan);
       if (activeChargingFoes >= 4 && activeChargingFoes <= 7) {
@@ -8990,11 +9138,25 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     for (const act of cand.actions) finalPosBySlot.set(act.slot, [act.destX, act.destY]);
 
     for (const act of cand.actions) {
-      if (directive.collectTreasures && treasureSet.has(act.destY * ai.width + act.destX)) {
+      const destKeyAct = act.destY * ai.width + act.destX;
+      if (directive.collectTreasures && treasureSet.has(destKeyAct)) {
         // Don't reward chasing a distant treasure while VIP is in danger under heavy enemy swarm!
-        sc += activeChargingFoes >= 4 && vipCurHpPct < 70 ? 25 : 130;
+        const isConvChest = conversionTreasureSet.has(destKeyAct);
+        sc += activeChargingFoes >= 4 && vipCurHpPct < 70 ? (isConvChest ? 120 : 25) : isConvChest ? 700 : 130;
+      } else if (
+        directive.collectTreasures &&
+        act.slot === convChestRunnerSlot &&
+        conversionChestCoords.length > 0 &&
+        !(activeChargingFoes >= 4 && vipCurHpPct < 70)
+      ) {
+        const uCur = ai.units[act.slot];
+        if (uCur && uCur.status === Status.Field) {
+          const dBefore = Math.min(...conversionChestCoords.map(([cx, cy]) => manhattan(uCur.x, uCur.y, cx, cy)));
+          const dAfter = Math.min(...conversionChestCoords.map(([cx, cy]) => manhattan(act.destX, act.destY, cx, cy)));
+          if (dAfter < dBefore) sc += Math.min(8, dBefore - dAfter) * 35;
+        }
       }
-      if (victorySwitchSet.has(act.destY * ai.width + act.destX)) {
+      if (victorySwitchSet.has(destKeyAct)) {
         sc += 4500;
       }
       const swRun = switchRunnerPlan.get(act.slot);
@@ -9435,6 +9597,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           entry.cand.name === 'CLEAR-BATTERY' &&
           activeVictorySwitches.length === 0 &&
           !(bs.enemies.length >= 14 && activeChargingFoes >= 6) &&
+          (activeChargingFoes >= 2 || (r5 && r5.killsAvg >= 0.5)) &&
           (!r5 ||
             (r5.vipDeadPct === 0 &&
               (!rustCombatAnchor.r5 ||
@@ -9446,8 +9609,19 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       }
       if (r5) {
         const isFarmMode = rolloutModeHint === 2;
+        const is5tExitOverrun = Boolean(
+          !isFarmMode &&
+            exitCoords.length > 0 &&
+            r5.wonPct === 0 &&
+            r5.killsAvg < 0.5 &&
+            r5.allyDeathsAvg >= 2.0 &&
+            r5.finalEscapeDist < 0xffff,
+        );
         totalScore -= (r5.vipDeadPct / 100) * 10000;
-        totalScore -= r5.allyDeathsAvg * (isSurroundedExitEscape ? 450 : 1700);
+        totalScore -= r5.allyDeathsAvg * (isSurroundedExitEscape ? 450 : is5tExitOverrun ? 750 : 1700);
+        if (is5tExitOverrun && !(isCloseout && directive.winMethod === 'exit')) {
+          totalScore -= Math.min(80, r5.finalEscapeDist) * 120;
+        }
         if (r5.vipMinHpPct < 35) {
           totalScore -= (35 - r5.vipMinHpPct) * 65; // Non-linear VIP critical-HP cliff penalty!
         }
@@ -9471,8 +9645,15 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           const rustProvenVsZeroKillStall = Boolean(
             rustCombatAnchor && rustCombatAnchor.winPct >= 50 && r5.killsAvg < 0.5,
           );
+          const isSmallHealerlessExitMap = Boolean(
+            exitCoords.length > 0 &&
+              intel?.routVictoryOnly &&
+              bs.ours.length <= 6 &&
+              !bs.ours.some((u) => u.cls === CLASS_BAND || u.cls === CLASS_SUPPLY),
+          );
           const allowPassiveAllyExemption =
             !isSurroundedExitEscape &&
+            !isSmallHealerlessExitMap &&
             !rustProvenVsZeroKillStall &&
             r5.allyDeathsAvg <= 1.0 &&
             Boolean(
@@ -9907,6 +10088,13 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
     (rustR5Pre.vipDeadPct === bestWin.r5.vipDeadPct &&
       (rustR5Pre.wonPct > bestWin.r5.wonPct ||
         rustR5Pre.allyDeathsAvg + 0.5 <= bestWin.r5.allyDeathsAvg ||
+        (bestWin.cand.name === 'EVADE-HEAL' &&
+          bestWin.r5.vipMinHpPct < 25 &&
+          bestWin.r5.killsAvg < 0.5 &&
+          exitCoords.length > 0 &&
+          rustR5Pre.vipMinHpPct >= bestWin.r5.vipMinHpPct + 15 &&
+          rustR5Pre.finalEscapeDist < 0xffff &&
+          rustR5Pre.finalEscapeDist + 4 <= bestWin.r5.finalEscapeDist) ||
         (rustR5Pre.allyDeathsAvg <= bestWin.r5.allyDeathsAvg + 0.5 &&
           (rustR5Pre.killsAvg >= bestWin.r5.killsAvg + 1.5 ||
             (bestWin.cand.name === 'EVADE-HEAL' &&
@@ -9926,7 +10114,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       ((bestWin.r5.vipMinHpPct < 25 && bestWin.r5.allyDeathsAvg >= 2.0) ||
         (!isCloseout && bestWin.r5.vipMinHpPct < 22 && bestWin.r5.allyDeathsAvg >= 1.0 && bestWin.r5.killsAvg < 1.0) ||
         (bestWin.r5.allyDeathsAvg >= (!isCloseout ? 2.5 : 3.5) &&
-          bestWin.r5.killsAvg < bestWin.r5.allyDeathsAvg * 0.5)),
+          bestWin.r5.killsAvg < bestWin.r5.allyDeathsAvg * 0.5) ||
+        (bestWin.r5.allyDeathsAvg >= 4.0 && bestWin.r5.allyDeathsAvg > bestWin.r5.killsAvg)),
   );
   if (bestWin && !is5tVipDead && !is5tHeuristicCollapse) {
     let finalActions = bestWin.cand.actions;
@@ -9937,23 +10126,38 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       directive.phase === 'CLEAR_THREATS' && activeChargingFoes >= 6 && bs.enemies.length >= bs.ours.length + 6;
     const isFarmSnapOk = directive.phase === 'FARM_CLOCK' || directive.phase === 'HERD_SANDBAG';
     const isCalmClearSnap = directive.phase === 'CLEAR_THREATS' && !isHeavyOutnumberedClear && activeChargingFoes <= 10;
-    const clearForwardGoal: [number, number] | undefined =
-      !isFarmSnapOk && !isCloseout && focusCoords.length > 0 ? focusCoords[0] : undefined;
+    const isCloseoutMarchCritical =
+      isCloseout && (objClockTight || exitDeadlineUrgent || duelDeadlineUrgent || remTurns <= 10);
+    const clearForwardGoal: [number, number] | undefined = !isFarmSnapOk
+      ? isCloseout
+        ? (bossAdjCoords[0] ?? focusCoords[0])
+        : focusCoords[0]
+      : undefined;
     const isOutnumberedCloseoutCrisis =
       isOutnumberedSurviveVictory ||
-      (isCloseout && bs.enemies.length >= Math.max(8, Math.ceil(bs.ours.length * 1.5)));
+      (isCloseout &&
+        (directive.winMethod === 'exit' || remTurns <= 8) &&
+        bs.enemies.length >= Math.max(8, Math.ceil(bs.ours.length * 1.5)));
+    const skipMoveSlots = new Set<number>();
+    for (const s of switchRunnerPlan.keys()) skipMoveSlots.add(s);
+    if (convChestRunnerSlot !== NONE) skipMoveSlots.add(convChestRunnerSlot);
+    if (directive.winMethod === 'exit') skipMoveSlots.add(vipSlot);
+    if (isCloseout && directive.winMethod === 'duel' && directive.duelActorSlot !== null) {
+      skipMoveSlots.add(directive.duelActorSlot);
+    }
     const tryUpgrade = (
       allowBandSnap: boolean,
       allowReorder: boolean,
       allowBandMagnet = allowBandSnap,
       allowBandLinkup = false,
+      allowMoveToCastOpt = false,
     ): boolean => {
       if (isOutnumberedCloseoutCrisis) return false;
-      const canMoveOrReorder = !isHeavyOutnumberedClear;
-      const effBandSnap = !isCloseout && canMoveOrReorder && allowBandSnap;
-      const effBandMagnet = !isCloseout && canMoveOrReorder && allowBandMagnet;
-      const effBandLinkup = !isCloseout && allowBandLinkup;
-      const effReorder = canMoveOrReorder && allowReorder;
+      const effBandSnap = !isCloseout && (!isHeavyOutnumberedClear || isFarmSnapOk) && allowBandSnap;
+      const effBandMagnet = !isCloseoutMarchCritical && allowBandMagnet;
+      const effBandLinkup = !isCloseoutMarchCritical && allowBandLinkup;
+      const effReorder = !isCloseoutMarchCritical && allowReorder;
+      const effMoveToCast = !isCloseout && allowMoveToCastOpt;
       const up = upgradePlanFreeCasts(ai, bestWin.cand.actions, {
         protectedSlots: protectedSet,
         exitSet,
@@ -9961,7 +10165,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         allowBandSnap: effBandSnap,
         allowBandMagnet: effBandMagnet,
         allowBandLinkup: effBandLinkup,
-        allowMoveToCast: (isFarmSnapOk || isCalmClearSnap) && effBandSnap,
+        allowMoveToCast: effMoveToCast,
         allowReorder: effReorder,
         remTurns: isFarmSnapOk ? 0 : remTurns,
         forwardGoal: clearForwardGoal,
@@ -9971,6 +10175,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         forbidConfuseSlots: farmNoConfuseSet,
         zeroWeightSlots,
         slotExpWeights,
+        skipMoveSlots,
       });
       if (up.upgradedCount === 0 && up.bandSnaps === 0 && up.mpSaved === 0) return false;
       if (!isCloseout && hasProtectedMoraleRoutRisk(ai, up.actions, protectedSet)) return false;
@@ -9998,7 +10203,7 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
         upPreservesSwitches &&
         (upVer.expAvg > bestWin.ver.expAvg ||
           (up.mpSaved > 0 && upVer.expAvg >= bestWin.ver.expAvg) ||
-          (up.bandSnaps > 0 && upVer.expAvg + 1.5 >= bestWin.ver.expAvg))
+          (!isCloseout && up.bandSnaps > 0 && upVer.expAvg + 1.5 >= bestWin.ver.expAvg))
       ) {
         finalActions = up.actions;
         finalVer = upVer;
@@ -10011,14 +10216,29 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
       bestWin.cand.name === 'CLEAR-BATTERY' ||
       bestWin.cand.name === 'FARM-POD' ||
       bestWin.cand.name === 'JOINT-FARM-OPT';
-    const allowMagnetNow = !isCloseout && !isLockedPodCand && (isFarmSnapOk || isCalmClearSnap || activeChargingFoes <= 5);
-    const allowLinkupNow = !isCloseout && !isLockedPodCand && bs.ours.length >= 4;
-    if (isHeavyOutnumberedClear || isLockedPodCand) {
-      if (!tryUpgrade(false, false, false, allowLinkupNow)) {
-        tryUpgrade(false, false, false, false);
+    const allowMagnetNow = !isCloseoutMarchCritical && !isLockedPodCand;
+    const allowLinkupNow = !isCloseoutMarchCritical && !isLockedPodCand && bs.ours.length >= 4;
+    if (isLockedPodCand || isCloseoutMarchCritical) {
+      tryUpgrade(false, false, false, false, false);
+    } else if (isHeavyOutnumberedClear) {
+      // Strictly 0-threat rear-line Band-Pod docking, +12 EXP handover reorder, & 0-threat Move-to-Cast — all 5-seed verified!
+      if (!tryUpgrade(false, true, allowMagnetNow, allowLinkupNow, true)) {
+        if (!tryUpgrade(false, false, allowMagnetNow, allowLinkupNow, false)) {
+          tryUpgrade(false, false, false, false, false);
+        }
       }
-    } else if (!tryUpgrade(!isCloseout && (isFarmSnapOk || isCalmClearSnap), true, allowMagnetNow, allowLinkupNow)) {
-      tryUpgrade(false, false, false, false);
+    } else if (
+      !tryUpgrade(
+        !isCloseout && (isFarmSnapOk || isCalmClearSnap),
+        !isCloseout,
+        allowMagnetNow,
+        allowLinkupNow,
+        !isCloseout && (isFarmSnapOk || isCalmClearSnap),
+      )
+    ) {
+      if (!tryUpgrade(false, false, allowMagnetNow, allowLinkupNow, false)) {
+        tryUpgrade(false, false, false, false, false);
+      }
     }
     // Axis 3: Non-blocking legal action-order rotation ONLY on Zombie-creation turns (#18..#20 on 0 < morale <= 45)
     let rotTag = '';
@@ -10185,6 +10405,14 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           ) {
             fsc -= 450;
           }
+          if (
+            isSurroundedExitEscapeFb &&
+            !f.ver.triggeredExit &&
+            (f.cand.name === 'SAFE-DEFENSE' || f.cand.name === 'EVADE-HEAL') &&
+            vipNavExitMpAtStart - nextNav <= 2
+          ) {
+            fsc -= 1800;
+          }
         }
       }
       if (
@@ -10278,7 +10506,8 @@ export function solveDirectiveTurn(ctx: TacticalSolveContext): TacticalSolveResu
           (f.cand.name === 'EVADE-HEAL' ||
             f.cand.name === 'SAFE-DEFENSE' ||
             f.cand.name === 'PHALANX-HOLD' ||
-            f.cand.name === 'CLOSEOUT-MARCH') &&
+            f.cand.name === 'CLOSEOUT-MARCH' ||
+            (isSurroundedExitEscapeFb && f.cand.name === 'CLOSEOUT-FINISH')) &&
           r5.vipDeadPct >= anchorR5.vipDeadPct &&
           (isSurroundedExitEscapeFb ||
             isNoExitBossCloseoutFb ||

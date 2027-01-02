@@ -64,8 +64,8 @@ export const OVERFLOW_CLIMBER_IDS: readonly number[] = [
 /** Officers dispatched to the Ch4 별동대 (lose ~102-150 turns across 양양/신야2/완1/완2). */
 const DETACHMENT_OFFICER_IDS: ReadonlySet<number> = new Set([53, 64, 82, 126, 132, 187, 189]);
 
-/** Preferred recipients of 고취구 (0x02 -> CLASS_BAND): Z3 MILP optimal [관순 58, 위연 126] -> fallbacks [관평 127, 법정 187, 간옹 82]. */
-export const BAND_CONVERSION_ORDER: readonly number[] = [...MILP_BAND_CONVERSIONS, 127, 187, 23, 82];
+/** Preferred recipients of 고취구 (0x02 -> CLASS_BAND): Z3 MILP optimal [관순 58, 위연 126] -> Ch3 permanent high-INT [법정 187, 간옹 82, 황권 23] -> 관평 127. */
+export const BAND_CONVERSION_ORDER: readonly number[] = [...MILP_BAND_CONVERSIONS, 187, 82, 23, 127];
 
 /** Preferred recipients of 청랑서 (0x01 -> CLASS_SUPPLY): Z3 MILP optimal [마대 203, 법정 187] -> fallbacks [황권 23, 왕평 251, 관순 58]. */
 export const SUPPLY_CONVERSION_ORDER: readonly number[] = [...MILP_SUPPLY_CONVERSIONS, 23, 251, 58];
@@ -245,10 +245,11 @@ export function selectLedgerFormation(
   const fixedBands = allRoster.filter((o) => fixedSet.has(o.index) && o.cls === CLASS_BAND).length;
   const fixedSupplies = allRoster.filter((o) => fixedSet.has(o.index) && o.cls === CLASS_SUPPLY).length;
   // 1599 optimal Band/Supply counts by deployment size:
-  //   - <=7 slots: 1 Band, 1 Supply (preserve strong combat frontline on small assault maps)
-  //   - 8..10 slots: up to 2 Bands, 1 Supply (2nd Band only once Lv.24+ AoE-ready!)
-  //   - >=11 slots: up to 3 Bands, 2 Supplies (continuous +12 EXP/turn Core-15 support ladder!)
-  const maxBands = totalSlots >= 11 ? 3 : totalSlots >= 8 ? 2 : 1;
+  //   - <=7 slots: 1 Band, 1 Supply
+  //   - 8..10 slots: up to 2 Bands, 1 Supply (preserves >=7 frontline fighters on 10-slot maps!)
+  //   - 11..13 slots: up to 2 Bands, 2 Supplies (preserves >=67% combat frontline!)
+  //   - >=14 slots: up to 3 Bands, 2 Supplies (Triple-Band + Dual-Supply Ch4 Lv.99 ladder!)
+  const maxBands = totalSlots >= 14 ? 3 : totalSlots >= 8 ? 2 : 1;
   const maxSupplies = totalSlots >= 11 ? 2 : 1;
 
   const topFighterLv =
@@ -256,10 +257,10 @@ export function selectLedgerFormation(
       .filter((o) => o.cls !== CLASS_BAND && o.cls !== CLASS_SUPPLY && !DOOMED_OFFICER_IDS.has(o.index) && !isOfficerMaxed(o))
       .map((o) => o.level)
       .sort((a, b) => b - a)[0] ?? 1;
-  // Core-15 2nd/3rd Bands & 2nd Supply deploy once Lv.24+ (#30/#33 unlocked & durable) on <=11-slot maps,
-  // or Lv.20+ on >=12-slot large maps — independent of topFighterLv so Core Trio never locks them out!
-  const extraCoreSupMinLv = totalSlots >= 12 ? 20 : 24;
-  const extraCoreBandMinLv = totalSlots >= 12 ? 20 : 24;
+  // Core-15 2nd/3rd Bands & 2nd Supply deploy once Lv.18+ on >=8-slot maps so Dual/Triple-Band infinite-MP
+  // pods form immediately instead of benching Mi Zhu / Sun Qian / newly converted Bands at Lv.18-23!
+  const extraCoreSupMinLv = totalSlots >= 8 ? 18 : 24;
+  const extraCoreBandMinLv = totalSlots >= 8 ? 18 : 24;
   const extraNonCoreSupMinLv = Math.max(chapter >= 3 ? 42 : 24, topFighterLv - 12);
   const extraNonCoreBandMinLv = Math.max(38, topFighterLv - 14);
   const cohortCombatReadyLv = Math.min(Math.max(14, chapter * 9), Math.max(14, topFighterLv - 22));
@@ -357,12 +358,23 @@ export function selectLedgerFormation(
   const extraBandCap = Math.max(0, maxBands - Math.max(1, fixedBands));
   take(bandCandidates, baseBandCap);
   if (extraBandCap > 0) {
+    const secondBandCap = Math.min(1, extraBandCap);
     take(
       bandCandidates.filter((o) =>
         o.level >= (CORE_1599_COHORT_SET.has(o.index) ? extraCoreBandMinLv : extraNonCoreBandMinLv),
       ),
-      extraBandCap,
+      secondBandCap,
     );
+    const thirdBandCap = extraBandCap - secondBandCap;
+    if (thirdBandCap > 0) {
+      const thirdCoreBandMinLv = Math.max(26, topFighterLv - 22);
+      take(
+        bandCandidates.filter((o) =>
+          o.level >= (CORE_1599_COHORT_SET.has(o.index) ? thirdCoreBandMinLv : extraNonCoreBandMinLv),
+        ),
+        thirdBandCap,
+      );
+    }
   }
   const baseSupCap = Math.max(0, 1 - fixedSupplies);
   const extraSupCap = Math.max(0, maxSupplies - Math.max(1, fixedSupplies));
@@ -490,6 +502,19 @@ export function pickConversionRecipient(
     o.level < 90 &&
     (itemId !== 0x00 || o.intelligence >= 65);
 
+  const maxRosterLv = roster.reduce((m, o) => Math.max(m, o.level), 1);
+  const combatReadyFloor = Math.max(15, maxRosterLv - 18);
+  // First pass: immediately deployable combat-ready non-frontline-tank recipients (preserve Str>=85 melee carries like 위연!)
+  for (const prefId of order) {
+    const hit = roster.find((o) => o.index === prefId && eligible(o) && o.level >= combatReadyFloor && o.strength < 85);
+    if (hit) return hit;
+  }
+  // Second pass: any combat-ready priority recipient
+  for (const prefId of order) {
+    const hit = roster.find((o) => o.index === prefId && eligible(o) && o.level >= combatReadyFloor);
+    if (hit) return hit;
+  }
+  // Third pass: any priority recipient regardless of level (e.g. Ch2 early conversion)
   for (const prefId of order) {
     const hit = roster.find((o) => o.index === prefId && eligible(o));
     if (hit) return hit;
